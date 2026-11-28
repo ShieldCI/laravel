@@ -1170,6 +1170,219 @@ TEXT;
         $this->assertStringContainsString('npm audit timed out after 1s', $result->getMessage());
     }
 
+    public function test_warns_when_audit_times_out_after_partial_output(): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 1);
+
+        // Output that has started arriving does not hold the timeout off.
+        $result = $this->analyzeWithFakeTool('npm', '', 0, '', $analyzer, "printf '{\"auditReportVersion\": 2,'\nexec /bin/sleep 10");
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(0, $result);
+        $this->assertStringContainsString('npm audit timed out after 1s', $result->getMessage());
+    }
+
+    public function test_parses_a_large_audit_report_printed_well_within_the_timeout(): void
+    {
+        $report = $this->largeNpmAuditReport();
+        $this->assertGreaterThan(1024 * 1024, strlen($report));
+
+        $analyzer = $this->createAnalyzer();
+        // The tool prints the report at once, so reading it must not use up the limit.
+        $this->setAuditTimeout($analyzer, 3);
+
+        $result = $this->analyzeWithFakeTool('npm', $report, 1, '', $analyzer);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Prototype pollution in example-widget', $result);
+        $this->assertHasIssueContaining('Regular expression denial of service in example-number', $result);
+    }
+
+    /**
+     * @dataProvider leftoverProcessProvider
+     */
+    #[DataProvider('leftoverProcessProvider')]
+    public function test_parses_the_report_when_a_leftover_process_holds_a_pipe_open(string $redirect): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 2);
+        $pidFile = $this->createTempDirectory(['.keep' => '']).'/leftover.pid';
+
+        // The tool exits after printing its report, but a process it started keeps a pipe
+        // open past the limit. A complete report is not a timeout.
+        $body = "/bin/cat '{bin}/stdout.txt'\n/bin/sleep 30 ".$redirect." &\necho \$! > '".$pidFile."'\nexit 1";
+
+        try {
+            $result = $this->analyzeWithFakeTool('npm', $this->singleFindingReport(), 1, '', $analyzer, $body);
+        } finally {
+            $this->killRecordedProcess($pidFile);
+        }
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Prototype pollution in example-widget', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function leftoverProcessProvider(): array
+    {
+        return [
+            'stdout held open' => ['2> /dev/null'],
+            'stderr held open' => ['> /dev/null'],
+        ];
+    }
+
+    /**
+     * @dataProvider closedOutputProvider
+     */
+    #[DataProvider('closedOutputProvider')]
+    public function test_parses_a_complete_report_when_the_tool_keeps_running_after_printing_it(string $close): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 2);
+
+        // The tool prints its whole report and closes its output, then does not exit. The
+        // report still counts, and the tool is stopped at the limit rather than waited out.
+        $body = "/bin/cat '{bin}/stdout.txt'\n".$close."\nexec /bin/sleep 30";
+
+        $start = hrtime(true);
+        $result = $this->analyzeWithFakeTool('npm', $this->singleFindingReport(), 1, '', $analyzer, $body);
+        $elapsed = (hrtime(true) - $start) / 1e9;
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Prototype pollution in example-widget', $result);
+        $this->assertLessThan(15, $elapsed, 'The audit waited for the tool to exit instead of stopping it at the limit');
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function closedOutputProvider(): array
+    {
+        return [
+            'stdout closed' => ['exec 1>&-'],
+            'stdout and stderr closed' => ['exec 1>&- 2>&-'],
+        ];
+    }
+
+    public function test_cut_off_report_still_times_out(): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 1);
+
+        // Half a report on a closed stdout is not a complete report.
+        $result = $this->analyzeWithFakeTool('npm', '', 0, '', $analyzer, "printf '{\"auditReportVersion\": 2,'\nexec 1>&-\nexec /bin/sleep 30");
+
+        $this->assertWarning($result);
+        $this->assertStringContainsString('npm audit timed out after 1s', $result->getMessage());
+    }
+
+    public function test_stops_a_tool_that_ignores_sigterm_at_the_timeout(): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 1);
+        $pidFile = $this->createTempDirectory(['.keep' => '']).'/leftover.pid';
+
+        $body = "trap '' TERM\n/bin/sleep 30 &\necho \$! > '".$pidFile."'\nwait";
+
+        $start = hrtime(true);
+        try {
+            $result = $this->analyzeWithFakeTool('npm', '', 0, '', $analyzer, $body);
+        } finally {
+            $elapsed = (hrtime(true) - $start) / 1e9;
+            $this->killRecordedProcess($pidFile);
+        }
+
+        $this->assertWarning($result);
+        $this->assertStringContainsString('npm audit timed out after 1s', $result->getMessage());
+        $this->assertLessThan(15, $elapsed, 'The audit waited for a tool that ignores SIGTERM instead of killing it');
+    }
+
+    public function test_a_limit_reached_while_starting_the_tool_is_a_timeout(): void
+    {
+        $analyzer = $this->createAnalyzer();
+        // Shorter than starting any process takes, so the limit is already past when the
+        // tool has just been started.
+        $this->setAuditTimeout($analyzer, 0.0001);
+
+        $result = $this->analyzeWithFakeTool('npm', '', 0, '', $analyzer, 'exec /bin/sleep 30');
+
+        $this->assertWarning($result);
+        $this->assertStringContainsString('npm audit timed out after 0s', $result->getMessage());
+        $this->assertStringNotContainsString('could not be started', $result->getMessage());
+    }
+
+    public function test_variables_set_with_putenv_reach_the_tool(): void
+    {
+        // A registry or proxy setting applied at runtime must reach npm as it did before.
+        putenv('SHIELDCI_EXAMPLE_PROBE=example-probe-value');
+
+        try {
+            $result = $this->analyzeWithFakeTool('npm', '', 1, '', null, "echo \"probe=\$SHIELDCI_EXAMPLE_PROBE\" >&2\nexit 1");
+        } finally {
+            putenv('SHIELDCI_EXAMPLE_PROBE');
+        }
+
+        $this->assertWarning($result);
+        $this->assertStringContainsString('probe=example-probe-value', $result->getMessage());
+    }
+
+    public function test_the_live_path_wins_over_a_startup_env_copy(): void
+    {
+        // Under variables_order=EGPCS, $_ENV holds the PATH the process started with; the
+        // tool must still be looked up on the PATH as it is now.
+        $hadPath = array_key_exists('PATH', $_ENV);
+        $originalPath = $_ENV['PATH'] ?? null;
+        $_ENV['PATH'] = '/nonexistent-example-dir';
+
+        try {
+            $result = $this->analyzeWithFakeTool('npm', $this->singleFindingReport(), 1);
+        } finally {
+            if ($hadPath) {
+                $_ENV['PATH'] = $originalPath;
+            } else {
+                unset($_ENV['PATH']);
+            }
+        }
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Prototype pollution in example-widget', $result);
+    }
+
+    public function test_stderr_written_after_stdout_closes_reaches_the_message(): void
+    {
+        $body = "exec 1>&-\necho 'npm error example audit failure' >&2\nexit 1";
+
+        $result = $this->analyzeWithFakeTool('npm', '', 1, '', null, $body);
+
+        $this->assertWarning($result);
+        $this->assertStringContainsString('npm audit produced no output (exit code 1)', $result->getMessage());
+        $this->assertStringContainsString('example audit failure', $result->getMessage());
+    }
+
+    public function test_large_stderr_printed_before_the_report_does_not_stall_the_audit(): void
+    {
+        $output = $this->npmAuditReport([
+            'example-widget' => $this->npmVulnerability('example-widget', 'high', 'Prototype pollution in example-widget'),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 3);
+
+        // 512 KB of warnings, eight times a pipe buffer, before the first byte of the report.
+        $stderr = str_repeat("npm warn deprecated example-legacy@1.0.0: this package is no longer supported\n", 6600);
+        $body = "/bin/cat '{bin}/stderr.txt' >&2\n/bin/cat '{bin}/stdout.txt'\nexit 1";
+
+        $result = $this->analyzeWithFakeTool('npm', $output, 1, $stderr, $analyzer, $body);
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Prototype pollution in example-widget', $result);
+    }
+
     public function test_fails_on_high_vulnerability_from_npm_audit(): void
     {
         $output = (string) json_encode([
@@ -1656,7 +1869,8 @@ SH;
      * PATH holds only the fake tool, so no test reaches the host's npm or yarn or the network.
      * "{base}" in $stdout or $stderr is replaced with the project directory, to model a tool
      * that echoes the path it ran in, and "{bin}" in $body with the fake tool's directory,
-     * which holds stdout.txt and stderr.txt. Without $projectFiles the project declares
+     * which holds stdout.txt and stderr.txt. $body sees the tool's arguments after "audit" as
+     * "$@". Without $projectFiles the project declares
      * example-widget and has a lock file for $tool that holds it.
      *
      * @param  array<string, string>|null  $projectFiles  path => contents, relative to the project
@@ -1687,8 +1901,12 @@ SH;
             $binDir,
             $exitCode
         );
-        file_put_contents($binDir.'/'.$tool, "#!/bin/sh\n".$script."\n");
-        chmod($binDir.'/'.$tool, 0755);
+        // The tool is /bin/sh itself and the script is the "audit" file in the project, where
+        // the analyzer runs it, so "<tool> audit ..." runs "sh audit ...". A freshly written
+        // executable would instead block its first run on a macOS Gatekeeper scan, which can
+        // take longer than the timeouts these tests set.
+        file_put_contents($projectDir.'/audit', $script."\n");
+        symlink('/bin/sh', $binDir.'/'.$tool);
 
         $analyzer ??= $this->createAnalyzer();
         $analyzer->setBasePath($projectDir);
@@ -1790,6 +2008,59 @@ SH;
             'vulnerabilities' => (object) $vulnerabilities,
             'metadata' => ['vulnerabilities' => $counts],
         ]);
+    }
+
+    /**
+     * An npm v7+ audit report over 1 MB: two direct advisories and enough transitive-only
+     * entries, which the analyzer skips, to model a large dependency tree.
+     */
+    private function largeNpmAuditReport(): string
+    {
+        $vulnerabilities = [
+            'example-widget' => $this->npmVulnerability('example-widget', 'high', 'Prototype pollution in example-widget', 9101),
+            'example-number' => $this->npmVulnerability('example-number', 'moderate', 'Regular expression denial of service in example-number', 9102),
+        ];
+
+        for ($i = 0; $i < 6000; $i++) {
+            $name = sprintf('example-transitive-%05d', $i);
+            $vulnerabilities[$name] = [
+                'name' => $name,
+                'severity' => 'moderate',
+                'isDirect' => false,
+                'via' => ['example-number'],
+                'effects' => [],
+                'range' => '>=1.0.0 <1.0.1',
+                'nodes' => ['node_modules/example-parent/node_modules/'.$name],
+                'fixAvailable' => true,
+            ];
+        }
+
+        return $this->npmAuditReport($vulnerabilities);
+    }
+
+    private function singleFindingReport(): string
+    {
+        return $this->npmAuditReport([
+            'example-widget' => $this->npmVulnerability('example-widget', 'high', 'Prototype pollution in example-widget'),
+        ]);
+    }
+
+    /**
+     * Kill a process a fake tool left running, whose pid it wrote to $pidFile.
+     */
+    private function killRecordedProcess(string $pidFile): void
+    {
+        $pid = is_file($pidFile) ? (int) trim((string) file_get_contents($pidFile)) : 0;
+        if ($pid > 0) {
+            @exec('/bin/kill -9 '.$pid.' 2>/dev/null');
+        }
+    }
+
+    private function setAuditTimeout(AnalyzerInterface $analyzer, int|float $seconds): void
+    {
+        $property = (new \ReflectionClass($analyzer))->getProperty('auditTimeoutSeconds');
+        $property->setAccessible(true);
+        $property->setValue($analyzer, $seconds);
     }
 
     /**

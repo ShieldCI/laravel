@@ -14,6 +14,10 @@ use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\AnalyzersCore\ValueObjects\Location;
 use ShieldCI\Concerns\DetectsDeploymentPlatform;
+use Symfony\Component\Process\Exception\ProcessSignaledException;
+use Symfony\Component\Process\Exception\ProcessTimedOutException;
+use Symfony\Component\Process\Exception\RuntimeException as ProcessRuntimeException;
+use Symfony\Component\Process\Process;
 
 /**
  * Detects vulnerable frontend dependencies (npm/yarn) with known security issues.
@@ -41,9 +45,10 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
 
     /**
      * How long the audit may run before it is abandoned. A property rather than a literal so
-     * the timeout path can be tested without waiting a minute.
+     * the timeout path can be tested without waiting a minute; a float so a test can set a
+     * limit shorter than starting the tool takes.
      */
-    private int $auditTimeoutSeconds = 60;
+    private float $auditTimeoutSeconds = 60.0;
 
     public function __construct(
         private Config $config
@@ -321,62 +326,51 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
                 ? 'npm audit --json --ignore-scripts --offline=false --include-workspace-root=true'
                 : 'yarn audit --json --no-progress';
 
-            // Use proc_open for timeout control
-            $descriptors = [
-                0 => ['pipe', 'r'],  // stdin
-                1 => ['pipe', 'w'],  // stdout
-                2 => ['pipe', 'w'],  // stderr
-            ];
+            // exec hands the shell's process to the tool, so the signals that stop it at the
+            // timeout reach the tool itself. Through the shell, a missing tool still exits 127.
+            // getenv() is passed explicitly: by default Symfony drops variables set only with
+            // putenv() (a registry or proxy setting, say) and lets a startup $_ENV copy win over
+            // the live value. Symfony still adds $_ENV entries that getenv() lacks.
+            $process = Process::fromShellCommandline(('\\' === DIRECTORY_SEPARATOR ? '' : 'exec ').$command, null, getenv());
+            $process->setTimeout($this->auditTimeoutSeconds);
 
-            $process = proc_open($command, $descriptors, $pipes);
+            // Symfony Process drains stdout and stderr together, so a chatty tool cannot fill
+            // stderr and stall, and a failure can say what the tool printed. At the timeout it
+            // sends SIGTERM and, if the tool ignores that, SIGKILL, so a hung tool cannot hold
+            // the analysis past the limit. A process the tool left running that holds a pipe
+            // open can keep the audit waiting until the limit on symfony/process before 6.2.13,
+            // and only briefly after that.
+            $timedOut = false;
 
-            if (! is_resource($process)) {
+            try {
+                $process->start();
+            } catch (ProcessTimedOutException) {
+                // start() checks the limit once the tool is running, so it can time out too.
+                // That is a timeout like any other, not a tool that could not be started.
+                $timedOut = true;
+            } catch (ProcessRuntimeException) {
                 return sprintf('%s could not be started', $tool);
             }
 
-            // Close stdin
-            fclose($pipes[0]);
-
-            $start = time();
-            $output = '';
-            $errorOutput = '';
-
-            // Read output with timeout. stderr is drained alongside stdout so a chatty tool
-            // cannot fill that pipe and stall, and so a failure can say what the tool printed.
-            stream_set_blocking($pipes[1], false);
-            stream_set_blocking($pipes[2], false);
-            while (! feof($pipes[1])) {
-                if (time() - $start > $this->auditTimeoutSeconds) {
-                    // Timeout - kill process
-                    proc_terminate($process);
-                    fclose($pipes[1]);
-                    fclose($pipes[2]);
-                    proc_close($process);
-
-                    return sprintf('%s audit timed out after %ds', $tool, $this->auditTimeoutSeconds);
+            if (! $timedOut) {
+                try {
+                    $process->wait();
+                } catch (ProcessTimedOutException) {
+                    $timedOut = true;
+                } catch (ProcessSignaledException) {
+                    // Killed by a signal it was not sent: judged by what it printed, as before.
                 }
-
-                $chunk = fread($pipes[1], 8192);
-                if ($chunk !== false) {
-                    $output .= $chunk;
-                }
-
-                $errorChunk = fread($pipes[2], 8192);
-                if ($errorChunk !== false) {
-                    $errorOutput .= $errorChunk;
-                }
-
-                usleep(100000); // 0.1 second
             }
 
-            $errorChunk = stream_get_contents($pipes[2]);
-            if ($errorChunk !== false) {
-                $errorOutput .= $errorChunk;
+            // A tool that printed its whole report and then failed to exit has still reported;
+            // only a report cut short says nothing.
+            if ($timedOut && ! $this->isCompleteReport($tool, $process->getOutput())) {
+                return sprintf('%s audit timed out after %ds', $tool, $this->auditTimeoutSeconds);
             }
 
-            fclose($pipes[1]);
-            fclose($pipes[2]);
-            $exitCode = proc_close($process);
+            $output = $process->getOutput();
+            $errorOutput = $process->getErrorOutput();
+            $exitCode = $process->getExitCode() ?? -1;
 
             if (trim($output) === '') {
                 // 127 is the shell's "command not found"
@@ -414,6 +408,28 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             // Always restore the original directory
             @chdir($currentDir);
         }
+    }
+
+    /**
+     * Whether a run stopped at the timeout had already printed a whole report.
+     *
+     * An npm report is one JSON document, so a cut-off one does not decode. A yarn v1 audit
+     * ends with its auditSummary line, so output without one may be missing advisories.
+     */
+    private function isCompleteReport(string $tool, string $output): bool
+    {
+        if ($tool === 'npm') {
+            return is_array(json_decode($output, true));
+        }
+
+        foreach (explode("\n", $output) as $line) {
+            $decoded = json_decode($line, true);
+            if (is_array($decoded) && ($decoded['type'] ?? null) === 'auditSummary') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

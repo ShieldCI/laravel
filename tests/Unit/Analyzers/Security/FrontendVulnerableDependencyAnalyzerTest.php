@@ -226,6 +226,420 @@ class FrontendVulnerableDependencyAnalyzerTest extends AnalyzerTestCase
         $this->assertStringContainsString('package-lock.json is out of date', $result->getMessage());
     }
 
+    // ==================== pnpm Tests ====================
+
+    public function test_audits_pnpm_project_instead_of_reporting_a_missing_lock_file(): void
+    {
+        // The fake pnpm answers with a report only when asked for a JSON audit, so a pass
+        // proves the analyzer ran "pnpm audit --json" rather than skipping the audit.
+        $body = <<<'SH'
+case "$0 $*" in
+  audit*--json*) /bin/cat '{bin}/stdout.txt'; exit 0 ;;
+  *) echo "unexpected arguments: $0 $*" >&2; exit 2 ;;
+esac
+SH;
+
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), body: $body, projectFiles: [
+            'package.json' => '{"packageManager":"pnpm@9.12.0","devDependencies":{"example-bundler":"^5.0.0"}}',
+            'pnpm-lock.yaml' => $this->pnpmLock(['example-bundler']),
+        ]);
+
+        $this->assertPassed($result);
+        $this->assertIssueCount(0, $result);
+        $this->assertSame('No vulnerable frontend dependencies detected', $result->getMessage());
+    }
+
+    public function test_fails_on_advisory_from_pnpm_audit(): void
+    {
+        $report = $this->pnpmAuditReport([
+            $this->pnpmAdvisory(9200, 'example-widget', 'high', 'Prototype pollution in example-widget'),
+        ]);
+
+        $result = $this->analyzeWithFakeTool('pnpm', $report, 1);
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Frontend package "example-widget" has a known vulnerability: Prototype pollution in example-widget', $result);
+
+        $issue = $result->getIssues()[0];
+        $this->assertSame(Severity::High, $issue->severity);
+        $this->assertNotNull($issue->location);
+        $this->assertSame('pnpm-lock.yaml', $issue->location->file);
+        $this->assertSame('https://github.com/advisories/GHSA-xxxx-9200', $issue->metadata['advisory_url'] ?? null);
+        $this->assertSame('Upgrade to version 1.0.1 or later', $issue->recommendation);
+    }
+
+    public function test_respects_ignored_advisories_for_pnpm(): void
+    {
+        $report = $this->pnpmAuditReport([
+            $this->pnpmAdvisory(9200, 'example-widget', 'high', 'Prototype pollution in example-widget'),
+        ]);
+
+        $result = $this->analyzeWithFakeTool('pnpm', $report, 1, analyzer: $this->createAnalyzer(['ignored_advisories' => ['9200']]));
+
+        $this->assertPassed($result);
+    }
+
+    public function test_pnpm_summary_issue_recommends_pnpm_audit(): void
+    {
+        // pnpm never writes a "total"; this report carries one only to reach the summary issue,
+        // so it covers the recommendation wording and nothing else.
+        $report = (string) json_encode([
+            'advisories' => (object) [],
+            'metadata' => ['vulnerabilities' => ['info' => 0, 'low' => 0, 'moderate' => 0, 'high' => 2, 'critical' => 0, 'total' => 2]],
+        ]);
+
+        $result = $this->analyzeWithFakeTool('pnpm', $report, 1);
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $recommendation = $result->getIssues()[0]->recommendation;
+        $this->assertStringContainsString('"pnpm audit"', $recommendation);
+        $this->assertStringNotContainsString('npm audit fix', $recommendation);
+    }
+
+    /**
+     * @dataProvider pnpmMutedAdvisoriesExitCodeProvider
+     */
+    #[DataProvider('pnpmMutedAdvisoriesExitCodeProvider')]
+    public function test_passes_when_pnpm_muted_every_advisory(int $exitCode): void
+    {
+        // pnpm drops the advisories that pnpm.auditConfig ignoreCves or ignoreGhsas mutes from
+        // the report but leaves them in the per-severity counts, so the counts are no finding.
+        $report = (string) json_encode([
+            'actions' => [],
+            'advisories' => (object) [],
+            'muted' => [],
+            'metadata' => [
+                'vulnerabilities' => ['info' => 0, 'low' => 0, 'moderate' => 4, 'high' => 4, 'critical' => 1],
+                'dependencies' => 2,
+                'devDependencies' => 0,
+                'optionalDependencies' => 0,
+                'totalDependencies' => 2,
+            ],
+        ]);
+
+        $result = $this->analyzeWithFakeTool('pnpm', $report, $exitCode);
+
+        $this->assertPassed($result);
+        $this->assertIssueCount(0, $result);
+    }
+
+    /**
+     * pnpm 10 and later exit 0 when every advisory is muted; pnpm 9 exits 1.
+     *
+     * @return array<string, array{int}>
+     */
+    public static function pnpmMutedAdvisoriesExitCodeProvider(): array
+    {
+        return [
+            'pnpm 10' => [0],
+            'pnpm 9' => [1],
+        ];
+    }
+
+    /**
+     * @dataProvider pnpmLockKeyOutsideAllowListProvider
+     */
+    #[DataProvider('pnpmLockKeyOutsideAllowListProvider')]
+    public function test_pnpm_lock_with_a_key_outside_the_allow_list_is_no_evidence(string $declared, string $block): void
+    {
+        // Overrides, ignoredOptionalDependencies, a .pnpmfile.cjs hook and keys pnpm has yet to
+        // invent can each leave a declared dependency out of the importers, so a lock holding any
+        // of them cannot show that the lock is out of date.
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '1.0.0', $declared => '7.0.0']),
+            'pnpm-lock.yaml' => $this->pnpmLockWithTopLevelBlock($block),
+        ]);
+
+        $this->assertPassed($result);
+        $this->assertSame('No vulnerable frontend dependencies detected', $result->getMessage());
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function pnpmLockKeyOutsideAllowListProvider(): array
+    {
+        return [
+            'override to "-", single-quoted as pnpm writes it' => ['example-number', "overrides:\n  example-number: '-'"],
+            'override to "-", double-quoted' => ['example-number', "overrides:\n  example-number: \"-\""],
+            'override to "-", unquoted' => ['example-number', "overrides:\n  example-number: -"],
+            'override with a major version selector' => ['example-number', "overrides:\n  example-number@7: '-'"],
+            'override with an exact version selector' => ['example-number', "overrides:\n  example-number@7.0.0: '-'"],
+            'override with a >= range selector' => ['example-number', "overrides:\n  example-number@>=7: '-'"],
+            'override with a space-separated range selector' => ['example-number', "overrides:\n  example-number@<8 >6: '-'"],
+            'override with an || range selector' => ['example-number', "overrides:\n  example-number@^6 || >6: '-'"],
+            'override of a scoped name' => ['@example/scoped', "overrides:\n  '@example/scoped': '-'"],
+            'override of a scoped name with a range selector' => ['@example/scoped', "overrides:\n  '@example/scoped@>6': '-'"],
+            'override to a link' => ['example-number', "overrides:\n  example-number: link:./localdir"],
+            'override with a parent selector' => ['example-number', "overrides:\n  example-odd>example-number: '-'"],
+            'ignoredOptionalDependencies' => ['example-number', "ignoredOptionalDependencies:\n  - example-number"],
+            'pnpmfileChecksum' => ['example-number', 'pnpmfileChecksum: sha256-x'],
+            'packageExtensionsChecksum' => ['example-number', 'packageExtensionsChecksum: sha256-x'],
+            'an unknown top-level key' => ['example-number', 'someFutureKey: true'],
+        ];
+    }
+
+    /**
+     * @param  array<string, string>  $dependencies
+     *
+     * @dataProvider pnpmLockLayoutWithoutEvidenceProvider
+     */
+    #[DataProvider('pnpmLockLayoutWithoutEvidenceProvider')]
+    public function test_pnpm_lock_settings_or_layout_outside_the_known_shape_is_no_evidence(array $dependencies, string $lock): void
+    {
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson($dependencies),
+            'pnpm-lock.yaml' => $lock,
+            'localdir/package.json' => '{"name":"localdir","version":"1.0.0"}',
+        ]);
+
+        $this->assertPassed($result);
+        $this->assertSame('No vulnerable frontend dependencies detected', $result->getMessage());
+    }
+
+    /**
+     * Locks in the shape pnpm writes when excludeLinksFromLockfile drops linked dependencies,
+     * with a setting the reader does not know, or re-indented with four spaces.
+     *
+     * @return array<string, array{array<string, string>, string}>
+     */
+    public static function pnpmLockLayoutWithoutEvidenceProvider(): array
+    {
+        return [
+            'pnpm 10 path dependency with excludeLinksFromLockfile' => [
+                ['example-widget' => '1.0.0', 'example-local' => './localdir'],
+                "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: true\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  example-widget@1.0.0: {}\n",
+            ],
+            'pnpm 8 path dependency with excludeLinksFromLockfile' => [
+                ['example-widget' => '1.0.0', 'example-local' => '../frontend-audit-project/localdir'],
+                "lockfileVersion: '6.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: true\n\ndependencies:\n  example-widget:\n    specifier: 1.0.0\n    version: 1.0.0\n\npackages:\n\n  /example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
+            ],
+            'pnpm 8 workspace package by plain range with excludeLinksFromLockfile' => [
+                ['example-widget' => '1.0.0', 'example-ws' => '^1.0.0'],
+                "lockfileVersion: '6.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: true\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\n  packages/example-ws: {}\n\npackages:\n\n  /example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n    dev: false\n",
+            ],
+            'an unknown setting' => [
+                ['example-widget' => '1.0.0', 'example-number' => '7.0.0'],
+                "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  someFutureSetting: true\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n",
+            ],
+            'lockfileVersion 6.0 without importers, indented with four spaces' => [
+                ['example-widget' => '1.0.0'],
+                "lockfileVersion: '6.0'\n\nsettings:\n    autoInstallPeers: true\n    excludeLinksFromLockfile: false\n\ndependencies:\n    example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n    /example-widget@1.0.0:\n        resolution: {integrity: sha512-x}\n        dev: false\n",
+            ],
+            'lockfileVersion 5.4 without importers, indented with four spaces' => [
+                ['example-widget' => '1.0.0'],
+                "lockfileVersion: 5.4\n\nspecifiers:\n    example-widget: 1.0.0\n\ndependencies:\n    example-widget: 1.0.0\n",
+            ],
+            'lockfileVersion 6.0 workspace, indented with four spaces' => [
+                ['example-widget' => '1.0.0'],
+                "lockfileVersion: '6.0'\n\nimporters:\n\n    .:\n        dependencies:\n            example-widget:\n                specifier: 1.0.0\n                version: 1.0.0\n",
+            ],
+        ];
+    }
+
+    /**
+     * @param  array<string, string>  $hookFiles
+     *
+     * @dataProvider pnpmfileHookProvider
+     */
+    #[DataProvider('pnpmfileHookProvider')]
+    public function test_pnpm_project_with_a_pnpmfile_hook_is_no_evidence(array $hookFiles, string $lock): void
+    {
+        // A readPackage hook can delete a declared dependency before it is locked, and pnpm 7
+        // and 8 leave no trace of the hook in the lock.
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '1.0.0', 'example-number' => '7.0.0']),
+            'pnpm-lock.yaml' => $lock,
+        ] + $hookFiles);
+
+        $this->assertPassed($result);
+        $this->assertSame('No vulnerable frontend dependencies detected', $result->getMessage());
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, string}>
+     */
+    public static function pnpmfileHookProvider(): array
+    {
+        $hook = "module.exports = { hooks: { readPackage(pkg) { if (pkg.dependencies) delete pkg.dependencies['example-number']; return pkg; } } };\n";
+        $v5 = "lockfileVersion: 5.4\n\nspecifiers:\n  example-widget: 1.0.0\n\ndependencies:\n  example-widget: 1.0.0\n\npackages:\n\n  /example-widget/1.0.0:\n    resolution: {integrity: sha512-x}\n    dev: false\n";
+        $v6 = "lockfileVersion: '6.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\ndependencies:\n  example-widget:\n    specifier: 1.0.0\n    version: 1.0.0\n\npackages:\n\n  /example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n    dev: false\n";
+        $v9 = "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  example-widget@1.0.0: {}\n";
+
+        return [
+            'pnpm 7 with .pnpmfile.cjs' => [['.pnpmfile.cjs' => $hook], $v5],
+            'pnpm 8 with .pnpmfile.cjs' => [['.pnpmfile.cjs' => $hook], $v6],
+            'pnpm 8 with .pnpmfile.mjs' => [['.pnpmfile.mjs' => 'export const hooks = {};'], $v6],
+            'pnpm 7 with pnpmfile in .npmrc' => [['.npmrc' => "pnpmfile=hooks/h.cjs\n", 'hooks/h.cjs' => $hook], $v5],
+            'pnpmfile in .npmrc with spaces around =' => [['.npmrc' => "registry=https://registry.example.test/\n  pnpmfile = hooks/h.cjs\n", 'hooks/h.cjs' => $hook], $v6],
+            'pnpm 8 with global-pnpmfile in .npmrc' => [['.npmrc' => "global-pnpmfile=/opt/example/global.cjs\n"], $v6],
+            'pnpm 9 with global-pnpmfile in .npmrc' => [['.npmrc' => "global-pnpmfile=/opt/example/global.cjs\n"], $v9],
+            'pnpmfile in pnpm-workspace.yaml' => [['pnpm-workspace.yaml' => "packages:\n  - packages/*\npnpmfile: hooks/h.cjs\n", 'hooks/h.cjs' => $hook], $v9],
+            'globalPnpmfile in pnpm-workspace.yaml' => [['pnpm-workspace.yaml' => "globalPnpmfile: /opt/example/global.cjs\n"], $v9],
+        ];
+    }
+
+    public function test_commented_out_pnpmfile_settings_keep_the_lock_evidence(): void
+    {
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '1.0.0', 'example-number' => '7.0.0']),
+            'pnpm-lock.yaml' => $this->pnpmLock(['example-widget']),
+            '.npmrc' => "; pnpmfile=hooks/h.cjs\n# global-pnpmfile=/opt/example/global.cjs\n",
+            'pnpm-workspace.yaml' => "# pnpmfile: hooks/h.cjs\npackages:\n  - packages/*\n",
+        ]);
+
+        $this->assertWarning($result);
+        $this->assertStringContainsString('pnpm-lock.yaml is out of date and has no entry for example-number', $result->getMessage());
+    }
+
+    public function test_pnpm_audit_overrides_audit_level(): void
+    {
+        // pnpm 10 filters the JSON report's advisories by audit-level from .npmrc or the
+        // environment. Only an explicit --audit-level=low on the command line overrides both,
+        // so this fake pnpm answers with the full report only when it is passed.
+        $report = $this->pnpmAuditReport([
+            $this->pnpmAdvisory(9300, 'example-widget', 'high', 'Command injection in example-widget'),
+        ]);
+        $body = <<<'SH'
+case "$*" in
+  *--audit-level=low*) /bin/cat '{bin}/stdout.txt'; exit 1 ;;
+  *) echo '{"actions":[],"advisories":{},"muted":[],"metadata":{"vulnerabilities":{"info":0,"low":0,"moderate":0,"high":0,"critical":0}}}'; exit 0 ;;
+esac
+SH;
+
+        $result = $this->analyzeWithFakeTool('pnpm', $report, body: $body, projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '1.0.0']),
+            '.npmrc' => "audit-level=critical\n",
+            'pnpm-lock.yaml' => $this->pnpmLock(['example-widget']),
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Command injection in example-widget', $result);
+    }
+
+    /**
+     * @dataProvider pnpmLockMissingDependencyProvider
+     */
+    #[DataProvider('pnpmLockMissingDependencyProvider')]
+    public function test_warns_when_pnpm_lock_misses_a_declared_dependency(string $lock): void
+    {
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '1.0.0'], ['example-number' => '7.0.0']),
+            'pnpm-lock.yaml' => $lock,
+        ]);
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(0, $result);
+        $this->assertSame(
+            'Frontend dependency audit did not cover the declared dependencies: pnpm-lock.yaml is out of date and has no entry for example-number; run "pnpm install" to update it',
+            $result->getMessage()
+        );
+    }
+
+    /**
+     * Each lock records example-widget only, as it would before example-number was added.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function pnpmLockMissingDependencyProvider(): array
+    {
+        return [
+            'lockfileVersion 9.0' => ["lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  example-number@7.0.0:\n    resolution: {integrity: sha512-x}\n\n  example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  example-number@7.0.0: {}\n\n  example-widget@1.0.0: {}\n"],
+            'lockfileVersion 6.0 without importers' => ["lockfileVersion: '6.0'\n\ndependencies:\n  example-widget:\n    specifier: 1.0.0\n    version: 1.0.0\n\npackages:\n\n  /example-number@7.0.0:\n    resolution: {integrity: sha512-x}\n"],
+            'lockfileVersion 5.4 without importers' => ["lockfileVersion: 5.4\n\nspecifiers:\n  example-number: 7.0.0\n  example-widget: 1.0.0\n\ndependencies:\n  example-widget: 1.0.0\n\npackages:\n\n  /example-number/7.0.0:\n    resolution: {integrity: sha512-x}\n"],
+            'lockfileVersion 9.0 with catalogs, patchedDependencies and time' => ["lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\ncatalogs:\n  default:\n    example-widget:\n      specifier: 1.0.0\n      version: 1.0.0\n\npatchedDependencies:\n  example-widget:\n    hash: abc\n    path: patches/example-widget.patch\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 'catalog:'\n        version: 1.0.0\n\npackages:\n\n  example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  example-widget@1.0.0: {}\n\ntime:\n  /example-widget@1.0.0: '2024-01-01T00:00:00.000Z'\n"],
+            'lockfileVersion 9.0 with both harmless settings' => ["lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  example-widget@1.0.0: {}\n"],
+            'lockfileVersion 6.0 with onlyBuiltDependencies' => ["lockfileVersion: '6.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nonlyBuiltDependencies:\n  - example-builder\n\ndependencies:\n  example-widget:\n    specifier: 1.0.0\n    version: 1.0.0\n\npackages:\n\n  /example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n    dev: false\n"],
+            'lockfileVersion 6.0 with neverBuiltDependencies' => ["lockfileVersion: '6.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nneverBuiltDependencies:\n  - example-builder\n\ndependencies:\n  example-widget:\n    specifier: 1.0.0\n    version: 1.0.0\n\npackages:\n\n  /example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n    dev: false\n"],
+            'workspace importers record it only for another importer' => ["lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\n  packages/a:\n    devDependencies:\n      example-number:\n        specifier: 7.0.0\n        version: 7.0.0\n"],
+        ];
+    }
+
+    /**
+     * @dataProvider pnpmLockCoversDeclaredDependenciesProvider
+     */
+    #[DataProvider('pnpmLockCoversDeclaredDependenciesProvider')]
+    public function test_passes_when_pnpm_lock_covers_or_cannot_be_read(string $lock): void
+    {
+        $result = $this->analyzeWithFakeTool('pnpm', $this->pnpmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson(['@example/scoped' => '1.0.0'], ['example-number' => '7.0.0']),
+            'pnpm-lock.yaml' => $lock,
+        ]);
+
+        $this->assertPassed($result);
+        $this->assertSame('No vulnerable frontend dependencies detected', $result->getMessage());
+    }
+
+    /**
+     * Locks that record both declared dependencies, and locks this reader does not recognise,
+     * which are no evidence of a missing entry.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function pnpmLockCoversDeclaredDependenciesProvider(): array
+    {
+        $v9Importers = "importers:\n\n  .:\n    dependencies:\n      '@example/scoped':\n        specifier: 1.0.0\n        version: 1.0.0\n    devDependencies:\n      example-number:\n        specifier: 7.0.0\n        version: 7.0.0\n";
+
+        return [
+            'lockfileVersion 9.0' => ["lockfileVersion: '9.0'\n\n".$v9Importers],
+            'lockfileVersion 9.0 after an env lockfile document' => ["---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n\n---\nlockfileVersion: '9.0'\n\n".$v9Importers],
+            'lockfileVersion 6.0 without importers' => ["lockfileVersion: '6.0'\n\ndependencies:\n  '@example/scoped':\n    specifier: 1.0.0\n    version: 1.0.0\n\ndevDependencies:\n  example-number:\n    specifier: 7.0.0\n    version: 7.0.0\n"],
+            'lockfileVersion 5.4 without importers' => ["lockfileVersion: 5.4\n\nspecifiers:\n  '@example/scoped': 1.0.0\n  example-number: 7.0.0\n\ndependencies:\n  '@example/scoped': 1.0.0\n\ndevDependencies:\n  example-number: 7.0.0\n"],
+            'unknown lockfileVersion' => ["lockfileVersion: '12.0'\n\nimporters:\n\n  .:\n    dependencies: {}\n"],
+            'lockfileVersion 9.0 without importers' => ["lockfileVersion: '9.0'\n\npackages: {}\n"],
+            'importers without the root project' => ["lockfileVersion: '9.0'\n\nimporters:\n\n  packages/a:\n    dependencies:\n      example-odd:\n        specifier: 1.0.0\n        version: 1.0.0\n"],
+            'no lockfileVersion' => ["importers:\n\n  .:\n    dependencies: {}\n"],
+        ];
+    }
+
+    public function test_prefers_package_lock_over_pnpm_lock(): void
+    {
+        // Only npm is on PATH: had the analyzer chosen pnpm it would warn that pnpm is missing.
+        $result = $this->analyzeWithFakeTool('npm', $this->npmAuditReport(), projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '^1.0.0']),
+            'package-lock.json' => $this->npmLock(['example-widget']),
+            'pnpm-lock.yaml' => $this->pnpmLock(['example-widget']),
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_prefers_yarn_lock_over_pnpm_lock(): void
+    {
+        // Only yarn is on PATH: had the analyzer chosen pnpm it would warn that pnpm is missing.
+        $summary = '{"type":"auditSummary","data":{"vulnerabilities":{"info":0,"low":0,"moderate":0,"high":0,"critical":0},"dependencies":1}}'."\n";
+
+        $result = $this->analyzeWithFakeTool('yarn', $summary, projectFiles: [
+            'package.json' => $this->packageJson(['example-widget' => '^1.0.0']),
+            'yarn.lock' => $this->yarnLock(['example-widget@^1.0.0']),
+            'pnpm-lock.yaml' => $this->pnpmLock(['example-widget']),
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_missing_lock_file_recommendation_mentions_pnpm(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'package.json' => $this->packageJson(['example-widget' => '^1.0.0']),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(1, $result);
+        $issue = $result->getIssues()[0];
+        $this->assertSame('No package-lock.json or yarn.lock found', $issue->message);
+        $this->assertSame(Severity::Medium, $issue->severity);
+        $this->assertStringContainsString('"pnpm install"', $issue->recommendation);
+    }
+
     // ==================== Configuration Tests ====================
 
     public function test_accepts_config_repository_dependency(): void
@@ -1062,6 +1476,16 @@ TEXT;
         $this->assertStringContainsString('yarn was not found on PATH', $result->getMessage());
     }
 
+    public function test_warns_when_pnpm_is_not_installed(): void
+    {
+        $result = $this->analyzeWithoutTool('pnpm-lock.yaml', "lockfileVersion: '9.0'\n");
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(0, $result);
+        $this->assertStringContainsString('Frontend dependency audit did not run', $result->getMessage());
+        $this->assertStringContainsString('pnpm was not found on PATH', $result->getMessage());
+    }
+
     /**
      * @param  array<int, string>  $expectedFragments
      *
@@ -1130,6 +1554,34 @@ TEXT;
                 1,
                 ['npm audit produced no output (exit code 1)', 'npm ERR! code ECONNREFUSED in .'],
             ],
+            'pnpm error JSON' => [
+                'pnpm',
+                '{"error":{"code":"ERR_PNPM_AUDIT_BAD_RESPONSE","message":"The audit endpoint (at https://registry.example.test/-/npm/v1/security/audits) responded with 500"}}',
+                '',
+                1,
+                ['pnpm audit returned ERR_PNPM_AUDIT_BAD_RESPONSE', 'responded with 500'],
+            ],
+            'pnpm error JSON without a code' => [
+                'pnpm',
+                '{"error":{"message":"audit endpoint returned an error"}}',
+                '',
+                1,
+                ['pnpm audit returned an error', 'audit endpoint returned an error'],
+            ],
+            'pnpm JSON that is not an audit report' => [
+                'pnpm',
+                '{"name":"example-app","version":"1.0.0"}',
+                '',
+                0,
+                ['pnpm audit output was not an audit report'],
+            ],
+            'pnpm empty stdout with stderr' => [
+                'pnpm',
+                '',
+                " ERR_PNPM_FETCH_500 in {base}\n",
+                1,
+                ['pnpm audit produced no output (exit code 1)', 'ERR_PNPM_FETCH_500 in .'],
+            ],
             'yarn error-only output' => [
                 'yarn',
                 "{\"type\":\"error\",\"data\":\"Error: https://registry.example.test/-/npm/v1/security/audits: Request failed \\\"404 Not Found\\\"\"}\n",
@@ -1152,6 +1604,15 @@ TEXT;
                 ['yarn audit output had no audit summary'],
             ],
         ];
+    }
+
+    public function test_npm_error_with_an_empty_summary_names_only_the_code(): void
+    {
+        // npm's explanation is "summary"; a "message" beside an empty summary is not quoted.
+        $result = $this->analyzeWithFakeTool('npm', '{"error":{"code":"E400","summary":"","message":"bad request"}}', 1);
+
+        $this->assertWarning($result);
+        $this->assertSame('Frontend dependency audit did not run: npm audit returned E400', $result->getMessage());
     }
 
     public function test_warns_when_audit_times_out(): void
@@ -1266,6 +1727,23 @@ TEXT;
             'stdout closed' => ['exec 1>&-'],
             'stdout and stderr closed' => ['exec 1>&- 2>&-'],
         ];
+    }
+
+    public function test_parses_a_complete_pnpm_report_when_pnpm_keeps_running_after_printing_it(): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->setAuditTimeout($analyzer, 2);
+
+        // pnpm prints one JSON document, like npm, so a whole one counts at the limit.
+        $report = $this->pnpmAuditReport([
+            $this->pnpmAdvisory(9200, 'example-widget', 'high', 'Prototype pollution in example-widget'),
+        ]);
+        $body = "/bin/cat '{bin}/stdout.txt'\nexec 1>&-\nexec /bin/sleep 30";
+
+        $result = $this->analyzeWithFakeTool('pnpm', $report, 1, '', $analyzer, $body);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Prototype pollution in example-widget', $result);
     }
 
     public function test_cut_off_report_still_times_out(): void
@@ -1864,7 +2342,7 @@ SH;
     }
 
     /**
-     * Analyze a project against a fake npm or yarn that prints canned output.
+     * Analyze a project against a fake npm, yarn or pnpm that prints canned output.
      *
      * PATH holds only the fake tool, so no test reaches the host's npm or yarn or the network.
      * "{base}" in $stdout or $stderr is replaced with the project directory, to model a tool
@@ -1886,9 +2364,11 @@ SH;
     ): ResultInterface {
         $projectDir = $this->createProject($projectFiles ?? [
             'package.json' => $this->packageJson(['example-widget' => '1.0.0']),
-            $tool === 'npm' ? 'package-lock.json' : 'yarn.lock' => $tool === 'npm'
-                ? $this->npmLock(['example-widget'])
-                : $this->yarnLock(['example-widget@1.0.0']),
+            ...match ($tool) {
+                'npm' => ['package-lock.json' => $this->npmLock(['example-widget'])],
+                'pnpm' => ['pnpm-lock.yaml' => $this->pnpmLock(['example-widget'])],
+                default => ['yarn.lock' => $this->yarnLock(['example-widget@1.0.0'])],
+            },
         ]);
 
         $binDir = $this->createTempDirectory([
@@ -1985,6 +2465,89 @@ SH;
         }
 
         return $lock;
+    }
+
+    /**
+     * A pnpm-lock.yaml (lockfileVersion 9.0) whose root importer depends on each package.
+     *
+     * @param  array<int, string>  $names
+     */
+    private function pnpmLock(array $names): string
+    {
+        $lock = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n";
+        foreach ($names as $name) {
+            $lock .= sprintf("      %s:\n        specifier: 1.0.0\n        version: 1.0.0\n", $name);
+        }
+
+        return $lock;
+    }
+
+    /**
+     * A pnpm-lock.yaml (lockfileVersion 9.0) whose root importer records example-widget only,
+     * with $block added as a top-level section.
+     */
+    private function pnpmLockWithTopLevelBlock(string $block): string
+    {
+        return "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\n"
+            .$block."\n\n"
+            ."importers:\n\n  .:\n    dependencies:\n      example-widget:\n        specifier: 1.0.0\n        version: 1.0.0\n\n"
+            ."packages:\n\n  example-widget@1.0.0:\n    resolution: {integrity: sha512-x}\n\nsnapshots:\n\n  example-widget@1.0.0: {}\n";
+    }
+
+    /**
+     * A pnpm audit --json report, which keeps npm v6's shape: an "advisories" map keyed by
+     * advisory id and a metadata.vulnerabilities breakdown without a total.
+     *
+     * @param  array<int, array<string, mixed>>  $advisories
+     */
+    private function pnpmAuditReport(array $advisories = []): string
+    {
+        $counts = ['info' => 0, 'low' => 0, 'moderate' => 0, 'high' => 0, 'critical' => 0];
+        $keyed = [];
+        foreach ($advisories as $advisory) {
+            $severity = $advisory['severity'] ?? null;
+            if (is_string($severity) && isset($counts[$severity])) {
+                $counts[$severity]++;
+            }
+            $id = $advisory['id'] ?? null;
+            $keyed[is_int($id) ? (string) $id : (string) count($keyed)] = $advisory;
+        }
+
+        return (string) json_encode([
+            'actions' => [],
+            'advisories' => (object) $keyed,
+            'muted' => [],
+            'metadata' => [
+                'vulnerabilities' => $counts,
+                'dependencies' => 1,
+                'devDependencies' => 0,
+                'optionalDependencies' => 0,
+                'totalDependencies' => 1,
+            ],
+        ]);
+    }
+
+    /**
+     * One advisory entry of a pnpm audit --json report.
+     *
+     * @return array<string, mixed>
+     */
+    private function pnpmAdvisory(int $id, string $package, string $severity, string $title): array
+    {
+        return [
+            'findings' => [['version' => '1.0.0', 'paths' => ['.>'.$package]]],
+            'id' => $id,
+            'title' => $title,
+            'module_name' => $package,
+            'vulnerable_versions' => '<1.0.1',
+            'patched_versions' => '>=1.0.1',
+            'severity' => $severity,
+            'cves' => [],
+            'cwe' => ['CWE-1321'],
+            'github_advisory_id' => 'GHSA-xxxx-'.$id,
+            'recommendation' => 'Upgrade to version 1.0.1 or later',
+            'url' => 'https://github.com/advisories/GHSA-xxxx-'.$id,
+        ];
     }
 
     /**

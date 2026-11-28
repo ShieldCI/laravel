@@ -20,11 +20,12 @@ use Symfony\Component\Process\Exception\RuntimeException as ProcessRuntimeExcept
 use Symfony\Component\Process\Process;
 
 /**
- * Detects vulnerable frontend dependencies (npm/yarn) with known security issues.
+ * Detects vulnerable frontend dependencies (npm/yarn/pnpm) with known security issues.
  *
  * Checks for:
  * - NPM packages with known CVEs
  * - Yarn packages with security vulnerabilities
+ * - pnpm packages with security vulnerabilities
  * - Outdated frontend packages with security patches
  */
 class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
@@ -50,6 +51,28 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
      */
     private float $auditTimeoutSeconds = 60.0;
 
+    /**
+     * Top-level pnpm-lock.yaml keys whose presence alone never leaves a declared dependency out
+     * of the importers (or, for lockfileVersion 5 and 6 without workspaces, the top-level
+     * dependency maps). The values under "settings" are checked separately.
+     */
+    private const PNPM_LOCK_KNOWN_KEYS = [
+        'lockfileVersion',
+        'settings',
+        'importers',
+        'packages',
+        'snapshots',
+        'catalogs',
+        'patchedDependencies',
+        'time',
+        'onlyBuiltDependencies',
+        'neverBuiltDependencies',
+        'dependencies',
+        'devDependencies',
+        'optionalDependencies',
+        'specifiers',
+    ];
+
     public function __construct(
         private Config $config
     ) {}
@@ -59,10 +82,10 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
         return new AnalyzerMetadata(
             id: 'frontend-vulnerable-dependencies',
             name: 'Frontend Vulnerable Dependencies Analyzer',
-            description: 'Scans npm/yarn dependencies for known security vulnerabilities',
+            description: 'Scans npm/yarn/pnpm dependencies for known security vulnerabilities',
             category: Category::Security,
             severity: Severity::Critical,
-            tags: ['dependencies', 'npm', 'yarn', 'vulnerabilities', 'frontend', 'javascript'],
+            tags: ['dependencies', 'npm', 'yarn', 'pnpm', 'vulnerabilities', 'frontend', 'javascript'],
             timeToFix: 60
         );
     }
@@ -215,19 +238,29 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
 
         $issues = [];
 
-        // Check if package-lock.json or yarn.lock exists
-        $packageLock = $this->buildPath('package-lock.json');
-        $yarnLock = $this->buildPath('yarn.lock');
-        $hasPackageLock = file_exists($packageLock);
-        $hasYarnLock = file_exists($yarnLock);
+        // The first lock file found picks the tool: package-lock.json, then yarn.lock, then
+        // pnpm-lock.yaml
+        $lockFile = null;
+        $tool = null;
+        foreach (['package-lock.json' => 'npm', 'yarn.lock' => 'yarn', 'pnpm-lock.yaml' => 'pnpm'] as $candidate => $candidateTool) {
+            $path = $this->buildPath($candidate);
+            if (file_exists($path)) {
+                $lockFile = $path;
+                $tool = $candidateTool;
 
-        if (! $hasPackageLock && ! $hasYarnLock) {
+                break;
+            }
+        }
+
+        if ($lockFile === null || $tool === null) {
             $packageJson = $this->buildPath('package.json');
+            // The message is part of the baseline fingerprint, so it keeps naming only the
+            // original two lock files; the recommendation is free to name all three tools.
             $issues[] = $this->createIssue(
                 message: 'No package-lock.json or yarn.lock found',
                 location: new Location($this->getRelativePath($packageJson)),
                 severity: Severity::Medium,
-                recommendation: 'Run "npm install" or "yarn install" to generate lock file for dependency tracking',
+                recommendation: 'Run "npm install", "yarn install" or "pnpm install" to generate lock file for dependency tracking',
                 metadata: [
                     'issue_type' => 'missing_lock_file',
                 ]
@@ -239,9 +272,8 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             );
         }
 
-        // Run npm audit or yarn audit
+        // Run npm audit, yarn audit or pnpm audit
         $basePath = $this->getBasePath();
-        $tool = $hasPackageLock ? 'npm' : 'yarn';
 
         $auditResults = $this->runAuditCommand($basePath, $tool);
 
@@ -252,12 +284,11 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             return $this->warning(sprintf('Frontend dependency audit did not run: %s', $auditResults));
         }
 
-        $lockFile = $hasPackageLock ? $packageLock : $yarnLock;
-
-        if ($hasPackageLock) {
-            $this->parseNpmAuditResults($auditResults, $issues, $packageLock);
+        if ($tool === 'yarn') {
+            $this->parseYarnAuditResults($auditResults, $issues, $lockFile);
         } else {
-            $this->parseYarnAuditResults($auditResults, $issues, $yarnLock);
+            // pnpm audit --json prints npm v6's report shape
+            $this->parseNpmAuditResults($auditResults, $issues, $lockFile, $tool);
         }
 
         // The audit covers only what the lock file holds. A clean audit of a lock that lacks a
@@ -294,7 +325,7 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Run audit command (npm or yarn) with timeout protection.
+     * Run audit command (npm, yarn or pnpm) with timeout protection.
      *
      * Returns the decoded audit result, or a string saying why there is none. The two must
      * stay apart: a tool that is missing, refused by its registry or cut off by the timeout
@@ -322,9 +353,16 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             // --include-workspace-root=true because workspaces=true or workspace=<name> in the
             // same places audits only the workspaces and drops the root's dependencies; it is
             // harmless without workspaces, unlike --workspaces=false, which would drop theirs.
-            $command = $tool === 'npm'
-                ? 'npm audit --json --ignore-scripts --offline=false --include-workspace-root=true'
-                : 'yarn audit --json --no-progress';
+            // pnpm audits every importer in pnpm-lock.yaml, the root included.
+            // --audit-level=low because pnpm 10 drops the advisories below audit-level in .npmrc
+            // or the environment from its JSON report and exits 0; only a command-line flag
+            // overrides both. It is not given --ignore-registry-errors, which would let a failed
+            // registry request print a clean report.
+            $command = match ($tool) {
+                'npm' => 'npm audit --json --ignore-scripts --offline=false --include-workspace-root=true',
+                'pnpm' => 'pnpm audit --json --audit-level=low',
+                default => 'yarn audit --json --no-progress',
+            };
 
             // exec hands the shell's process to the tool, so the signals that stop it at the
             // timeout reach the tool itself. Through the shell, a missing tool still exits 127.
@@ -386,11 +424,11 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             }
 
             // Parse based on tool
-            if ($tool === 'npm') {
-                return $this->parseNpmOutput($output, $basePath);
+            if ($tool === 'yarn') {
+                return $this->parseYarnOutput($output, $basePath);
             }
 
-            return $this->parseYarnOutput($output, $basePath);
+            return $this->parseNpmOutput($output, $basePath, $tool);
         } catch (\Throwable $e) {
             // Log failure if logger is available
             if (function_exists('logger')) {
@@ -413,12 +451,12 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
     /**
      * Whether a run stopped at the timeout had already printed a whole report.
      *
-     * An npm report is one JSON document, so a cut-off one does not decode. A yarn v1 audit
-     * ends with its auditSummary line, so output without one may be missing advisories.
+     * An npm or pnpm report is one JSON document, so a cut-off one does not decode. A yarn v1
+     * audit ends with its auditSummary line, so output without one may be missing advisories.
      */
     private function isCompleteReport(string $tool, string $output): bool
     {
-        if ($tool === 'npm') {
+        if ($tool !== 'yarn') {
             return is_array(json_decode($output, true));
         }
 
@@ -433,26 +471,28 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Parse npm output (JSON or plain text fallback).
+     * Parse npm or pnpm output (JSON or plain text fallback).
      *
-     * npm audit exits non-zero whenever it finds a vulnerability, so the exit code cannot tell
-     * a report from a failure; the payload has to.
+     * npm audit and pnpm audit exit non-zero whenever they find a vulnerability, so the exit
+     * code cannot tell a report from a failure; the payload has to.
      *
+     * @param  string  $tool  'npm' or 'pnpm', whose JSON report keeps npm v6's shape
      * @return array<array-key, mixed>|string the audit result, or why there is none
      */
-    private function parseNpmOutput(string $output, string $basePath): array|string
+    private function parseNpmOutput(string $output, string $basePath, string $tool = 'npm'): array|string
     {
         // Try to decode JSON output
         $result = json_decode($output, true);
 
         if (json_last_error() === JSON_ERROR_NONE && is_array($result)) {
-            // npm reports a failed audit (ENOAUDIT, E403, ENOLOCK, ...) as {"error": {...}}
+            // npm reports a failed audit (ENOAUDIT, E403, ENOLOCK, ...) as {"error": {...}}, and
+            // pnpm as {"error": {"code": "ERR_PNPM_...", "message": ...}}
             if (array_key_exists('error', $result)) {
-                return $this->describeNpmError($result['error'], $basePath);
+                return $this->describeNpmError($result['error'], $basePath, $tool);
             }
 
             if (! $this->isNpmAuditReport($result)) {
-                return 'npm audit output was not an audit report';
+                return sprintf('%s audit output was not an audit report', $tool);
             }
 
             return $result;
@@ -460,7 +500,7 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
 
         // Fallback to plain text parsing
         return $this->parseNpmPlainTextAudit($output)
-            ?? $this->withToolExcerpt('npm audit output could not be parsed', $output, $basePath);
+            ?? $this->withToolExcerpt(sprintf('%s audit output could not be parsed', $tool), $output, $basePath);
     }
 
     /**
@@ -490,20 +530,23 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Describe the error object npm prints in place of an audit report.
+     * Describe the error object npm or pnpm prints in place of an audit report. npm puts the
+     * explanation in "summary", pnpm in "message"; each tool's own key is read.
      */
-    private function describeNpmError(mixed $error, string $basePath): string
+    private function describeNpmError(mixed $error, string $basePath, string $tool = 'npm'): string
     {
         $code = is_array($error) && isset($error['code']) && is_string($error['code']) && $error['code'] !== ''
             ? $error['code']
             : null;
-        $summary = is_array($error) && isset($error['summary']) && is_string($error['summary'])
-            ? $error['summary']
+
+        $key = $tool === 'pnpm' ? 'message' : 'summary';
+        $summary = is_array($error) && isset($error[$key]) && is_string($error[$key])
+            ? $error[$key]
             : '';
 
         $reason = $code !== null
-            ? sprintf('npm audit returned %s', $this->toolExcerpt($code, $basePath))
-            : 'npm audit returned an error';
+            ? sprintf('%s audit returned %s', $tool, $this->toolExcerpt($code, $basePath))
+            : sprintf('%s audit returned an error', $tool);
 
         return $this->withToolExcerpt($reason, $summary, $basePath);
     }
@@ -658,9 +701,20 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             return [];
         }
 
-        $locked = $tool === 'npm'
-            ? $this->npmLockedPaths($lockContents)
-            : $this->yarnLockedPaths($lockContents);
+        // A pnpmfile readPackage hook can delete a declared dependency before it is locked, and
+        // pnpm 7 and 8 record no trace of the hook in the lock
+        if ($tool === 'pnpm' && $this->configuresPnpmfile()) {
+            return [];
+        }
+
+        // For pnpm only the root project is checked: its workspaces are listed in
+        // pnpm-workspace.yaml, whose package list is not read, so their package.json files are
+        // unknown.
+        $locked = match ($tool) {
+            'npm' => $this->npmLockedPaths($lockContents),
+            'pnpm' => $this->pnpmLockedPaths($lockContents),
+            default => $this->yarnLockedPaths($lockContents),
+        };
         if ($locked === null) {
             return [];
         }
@@ -854,6 +908,192 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * Whether the project has a pnpmfile: .pnpmfile.cjs or .pnpmfile.mjs in its folder, or a
+     * pnpmfile or global-pnpmfile setting in its .npmrc (pnpmfile or globalPnpmfile in
+     * pnpm-workspace.yaml), whatever the value.
+     */
+    private function configuresPnpmfile(): bool
+    {
+        if (file_exists($this->buildPath('.pnpmfile.cjs')) || file_exists($this->buildPath('.pnpmfile.mjs'))) {
+            return true;
+        }
+
+        $npmrc = @file_get_contents($this->buildPath('.npmrc'));
+        if (is_string($npmrc) && preg_match('/^[ \t]*(?:global-)?pnpmfile[ \t]*=/m', $npmrc) === 1) {
+            return true;
+        }
+
+        $workspace = @file_get_contents($this->buildPath('pnpm-workspace.yaml'));
+
+        return is_string($workspace)
+            && preg_match('/^([\'"]?)(?:pnpmfile|globalPnpmfile)\1[ \t]*:/m', $workspace) === 1;
+    }
+
+    /**
+     * Install paths for the direct dependencies pnpm-lock.yaml records, as "node_modules/<name>"
+     * for the root project and "<importer>/node_modules/<name>" for a workspace importer. Read
+     * line by line rather than with a YAML parser, from the shapes pnpm writes with two-space
+     * indentation:
+     *
+     * - an "importers" map keyed by project path ("." for the root), each holding
+     *   "dependencies", "devDependencies" and "optionalDependencies" maps keyed by name
+     *   (lockfileVersion 5.x and 6.x workspaces, and every 9.0 lock)
+     * - those three maps at the top level for the root project (lockfileVersion 5.x and 6.x
+     *   without workspaces)
+     *
+     * Only the last YAML document counts: pnpm 10 can write an env lockfile document first.
+     * That document's top-level keys must all be ones whose effect on the importers is known
+     * (PNPM_LOCK_KNOWN_KEYS), its settings only autoInstallPeers and
+     * excludeLinksFromLockfile: false, and its dependency maps must use pnpm's own indentation.
+     * Overrides, ignoredOptionalDependencies and other mechanisms can leave a declared
+     * dependency out of the importers, so a lock with any other key is no evidence either way.
+     * A pnpmfile hook is checked separately, by configuresPnpmfile().
+     *
+     * Null, meaning no evidence either way, for such a lock, for any other lockfileVersion, for a
+     * 9.0 lock without importers, and for importers that do not include the root project.
+     *
+     * @return array<string, true>|null
+     */
+    private function pnpmLockedPaths(string $lockContents): ?array
+    {
+        $sections = ['dependencies', 'devDependencies', 'optionalDependencies'];
+        $major = null;
+        $importers = [];
+        $importerPaths = [];
+        $topLevelPaths = [];
+        $noEvidence = false;
+        $top = null;
+        $importer = null;
+        $section = null;
+        $sectionSeen = false;
+        $nameSeen = false;
+
+        foreach (preg_split('/\R/', $lockContents) ?: [] as $line) {
+            $trimmed = ltrim($line, ' ');
+            if (trim($trimmed) === '' || $trimmed[0] === '#') {
+                continue;
+            }
+
+            $indent = strlen($line) - strlen($trimmed);
+
+            if ($indent === 0 && rtrim($trimmed) === '---') {
+                // A new document starts: only the last one, the project's lock, is read
+                $major = null;
+                $importers = [];
+                $importerPaths = [];
+                $topLevelPaths = [];
+                $noEvidence = false;
+                $top = null;
+                $importer = null;
+                $section = null;
+                $sectionSeen = false;
+                $nameSeen = false;
+
+                continue;
+            }
+
+            $key = $this->pnpmLockKey($trimmed);
+
+            if ($indent === 0) {
+                $top = $key;
+                $importer = null;
+                $section = null;
+                $sectionSeen = false;
+                $nameSeen = false;
+
+                if ($key === null || ! in_array($key, self::PNPM_LOCK_KNOWN_KEYS, true)) {
+                    $noEvidence = true;
+                }
+
+                if ($key === 'lockfileVersion') {
+                    $value = trim(substr($trimmed, strlen('lockfileVersion:')), " \t'\"");
+                    $major = preg_match('/^(\d+)(\.\d+)?$/', $value, $matches) === 1 ? (int) $matches[1] : null;
+                }
+
+                continue;
+            }
+
+            // excludeLinksFromLockfile: true leaves linked dependencies (path dependencies, and
+            // workspace packages declared with a plain range) out of the importers, and any other
+            // setting may do the same, so only the two known harmless settings keep the evidence.
+            if ($top === 'settings') {
+                if ($indent !== 2 || ! ($key === 'autoInstallPeers'
+                    || ($key === 'excludeLinksFromLockfile' && preg_match('/:\s*([\'"]?)false\1\s*$/', $trimmed) === 1))) {
+                    $noEvidence = true;
+                }
+
+                continue;
+            }
+
+            // The dependency maps must have pnpm's exact two-space layout: a lock re-indented any
+            // other way would put every name at a depth this reader does not look at.
+            if ($top === 'importers') {
+                if ($indent === 2 && $key !== null) {
+                    $importer = $key;
+                    $importers[$key] = true;
+                    $section = null;
+                    $sectionSeen = false;
+                    $nameSeen = false;
+                } elseif ($indent === 4 && $importer !== null) {
+                    $section = in_array($key, $sections, true) ? $key : null;
+                    $sectionSeen = true;
+                    $nameSeen = false;
+                } elseif ($indent === 6 && $sectionSeen) {
+                    if ($section !== null && $key !== null) {
+                        $prefix = $importer === '.' ? '' : rtrim((string) $importer, '/').'/';
+                        $importerPaths[$prefix.'node_modules/'.$key] = true;
+                    }
+                    $nameSeen = true;
+                } elseif (! ($indent === 8 && $nameSeen)) {
+                    $noEvidence = true;
+                }
+
+                continue;
+            }
+
+            if (in_array($top, $sections, true)) {
+                if ($indent === 2 && $key !== null) {
+                    $topLevelPaths['node_modules/'.$key] = true;
+                    $nameSeen = true;
+                } elseif (! ($indent === 4 && $nameSeen)) {
+                    $noEvidence = true;
+                }
+            }
+        }
+
+        if ($noEvidence) {
+            return null;
+        }
+
+        if ($importers !== []) {
+            return $major !== null && $major >= 5 && $major <= 9 && isset($importers['.']) ? $importerPaths : null;
+        }
+
+        return $major === 5 || $major === 6 ? $topLevelPaths : null;
+    }
+
+    /**
+     * The key of a "key:" or "key: value" YAML line with its indentation removed, unquoted;
+     * null when the line is not a mapping entry.
+     */
+    private function pnpmLockKey(string $line): ?string
+    {
+        if (preg_match('/^(?:\'((?:[^\']|\'\')*)\'|"([^"]*)"|([^\s\'"#-][^:]*?))\s*:(?:\s|$)/', $line, $matches) !== 1) {
+            return null;
+        }
+
+        if ($matches[1] !== '') {
+            return str_replace("''", "'", $matches[1]);
+        }
+
+        if (($matches[2] ?? '') !== '') {
+            return $matches[2];
+        }
+
+        return ($matches[3] ?? '') !== '' ? $matches[3] : null;
+    }
+
+    /**
      * Install paths, as "node_modules/<name>", for the package names with an entry in a yarn v1
      * lock file. Each entry starts with an unindented line listing its "name@range" keys, comma
      * separated and quoted when they hold special characters, such as
@@ -885,12 +1125,13 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Parse npm audit results.
+     * Parse npm audit results, or pnpm's, which keep npm v6's shape.
      *
      * @param  array<int, Issue>  &$issues
      * @param  array<array-key, mixed>  $results
+     * @param  string  $tool  'npm' or 'pnpm', named in the summary issue's recommendation
      */
-    private function parseNpmAuditResults(array $results, array &$issues, string $packageLock): void
+    private function parseNpmAuditResults(array $results, array &$issues, string $packageLock, string $tool = 'npm'): void
     {
         if (empty($results)) {
             return;
@@ -957,7 +1198,9 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
                     message: sprintf('Found %d frontend package vulnerabilities', $total),
                     location: new Location($this->getRelativePath($packageLock)),
                     severity: $severity,
-                    recommendation: 'Run "npm audit" to see details and "npm audit fix" to automatically fix vulnerabilities',
+                    recommendation: $tool === 'pnpm'
+                        ? 'Run "pnpm audit" to see details and upgrade vulnerable packages'
+                        : 'Run "npm audit" to see details and "npm audit fix" to automatically fix vulnerabilities',
                     metadata: [
                         'total_vulnerabilities' => $total,
                         'issue_type' => 'summary',

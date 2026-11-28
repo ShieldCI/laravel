@@ -125,7 +125,82 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
 
         // Merge config with defaults, ensuring no duplicates
         $this->ignoredPackages = array_values(array_unique(array_filter(array_merge($defaultIgnoredPackages, $configIgnoredPackages), 'is_string')));
-        $this->ignoredAdvisories = array_values(array_unique(array_filter(array_merge($defaultIgnoredAdvisories, $configIgnoredAdvisories), 'is_string')));
+
+        // A numeric advisory id may be written as an integer, so it is kept as its string form.
+        $ignoredAdvisories = [];
+        foreach (array_merge($defaultIgnoredAdvisories, $configIgnoredAdvisories) as $entry) {
+            if (is_int($entry)) {
+                $entry = (string) $entry;
+            }
+
+            if (is_string($entry) && trim($entry) !== '') {
+                $ignoredAdvisories[] = trim($entry);
+            }
+        }
+
+        $this->ignoredAdvisories = array_values(array_unique($ignoredAdvisories));
+    }
+
+    /**
+     * Every identifier an advisory carries: its numeric id (npm 6, yarn v1) or `source`
+     * (npm 7+), its `github_advisory_id`, and the GHSA id in its url, which is the only
+     * GHSA id an npm 7+ `via` entry has.
+     *
+     * @param  array<array-key, mixed>  $advisory
+     * @return array<int, string>
+     */
+    private function advisoryIdentifiers(array $advisory): array
+    {
+        $identifiers = [];
+
+        foreach (['id', 'source', 'github_advisory_id'] as $key) {
+            $value = $advisory[$key] ?? null;
+            if (is_int($value) || (is_string($value) && $value !== '')) {
+                $identifiers[] = (string) $value;
+            }
+        }
+
+        $ghsaFromUrl = $this->ghsaIdFromUrl($advisory);
+        if ($ghsaFromUrl !== null) {
+            $identifiers[] = $ghsaFromUrl;
+        }
+
+        return $identifiers;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $advisory
+     */
+    private function ghsaIdFromUrl(array $advisory): ?string
+    {
+        $url = $advisory['url'] ?? null;
+
+        if (is_string($url) && preg_match('~/advisories/(GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4})~i', $url, $matches) === 1) {
+            return $matches[1];
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $advisory
+     */
+    private function isIgnoredAdvisory(array $advisory): bool
+    {
+        if ($this->ignoredAdvisories === []) {
+            return false;
+        }
+
+        // GHSA ids are case-insensitive; numeric ids compare as strings.
+        $ignored = array_map('strtolower', $this->ignoredAdvisories);
+
+        foreach ($this->advisoryIdentifiers($advisory) as $identifier) {
+            if (in_array(strtolower($identifier), $ignored, true)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     protected function runAnalysis(): ResultInterface
@@ -1015,10 +1090,13 @@ class FrontendVulnerableDependencyAnalyzer extends AbstractFileAnalyzer
             return;
         }
 
-        $advisoryId = $advisory['id'] ?? $advisory['github_advisory_id'] ?? null;
-        if ($advisoryId && in_array($advisoryId, $this->ignoredAdvisories)) {
+        if ($this->isIgnoredAdvisory($advisory)) {
             return;
         }
+
+        // npm 6 and yarn v1 report a numeric id; an npm 7+ via entry has none, so it reports
+        // the GHSA id from its url, the form ignored_advisories documents, or else its source.
+        $advisoryId = $advisory['id'] ?? $advisory['github_advisory_id'] ?? $this->ghsaIdFromUrl($advisory) ?? $advisory['source'] ?? null;
 
         $message = isset($advisory['title']) && is_string($advisory['title'])
             ? $advisory['title']

@@ -807,6 +807,239 @@ TEXT;
         $this->assertStringContainsString('GHSA-v2v4-37r5-5v8g', $issue->metadata['advisory_url']);
     }
 
+    // ==================== Ignored Advisory Tests ====================
+
+    /**
+     * @param  array<array-key, mixed>  $results
+     * @param  array<int, mixed>  $ignoredAdvisories
+     *
+     * @dataProvider ignoredAdvisoryProvider
+     */
+    #[DataProvider('ignoredAdvisoryProvider')]
+    public function test_ignored_advisories_match_every_identifier_the_audit_reports(
+        string $parser,
+        array $results,
+        array $ignoredAdvisories,
+        int $expectedIssues
+    ): void {
+        $issues = $this->parseAdvisories($parser, $results, ['ignored_advisories' => $ignoredAdvisories]);
+
+        $this->assertCount($expectedIssues, $issues);
+    }
+
+    /**
+     * @return array<string, array{string, array<array-key, mixed>, array<int, mixed>, int}>
+     */
+    public static function ignoredAdvisoryProvider(): array
+    {
+        $npm7 = self::npm7AdvisoryReport();
+        $npm6 = self::npm6AdvisoryReport();
+        $yarn = self::yarnAdvisoryReport();
+
+        return [
+            'npm 7+ with an empty ignore list still reports' => ['parseNpmAuditResults', $npm7, [], 1],
+            'npm 7+ GHSA id from the advisory url' => ['parseNpmAuditResults', $npm7, ['GHSA-7c2q-wx5m-h9pf'], 0],
+            'npm 7+ GHSA id in lower case' => ['parseNpmAuditResults', $npm7, ['ghsa-7c2q-wx5m-h9pf'], 0],
+            'npm 7+ GHSA id with surrounding whitespace' => ['parseNpmAuditResults', $npm7, [' GHSA-7c2q-wx5m-h9pf '], 0],
+            'npm 7+ numeric source as a string' => ['parseNpmAuditResults', $npm7, ['1094215'], 0],
+            'npm 7+ numeric source as an integer' => ['parseNpmAuditResults', $npm7, [1094215], 0],
+            'npm 7+ a different GHSA id does not suppress' => ['parseNpmAuditResults', $npm7, ['GHSA-2222-3333-4444'], 1],
+            'npm 7+ the package name is not an advisory id' => ['parseNpmAuditResults', $npm7, ['example-widget'], 1],
+            'npm 6 with an empty ignore list still reports' => ['parseNpmAuditResults', $npm6, [], 1],
+            'npm 6 GHSA id from github_advisory_id' => ['parseNpmAuditResults', $npm6, ['GHSA-7c2q-wx5m-h9pf'], 0],
+            'npm 6 GHSA id in lower case' => ['parseNpmAuditResults', $npm6, ['ghsa-7c2q-wx5m-h9pf'], 0],
+            'npm 6 numeric id as a string' => ['parseNpmAuditResults', $npm6, ['1523'], 0],
+            'npm 6 numeric id as an integer' => ['parseNpmAuditResults', $npm6, [1523], 0],
+            'npm 6 a different GHSA id does not suppress' => ['parseNpmAuditResults', $npm6, ['GHSA-2222-3333-4444'], 1],
+            'yarn with an empty ignore list still reports' => ['parseYarnAuditResults', $yarn, [], 1],
+            'yarn GHSA id from github_advisory_id' => ['parseYarnAuditResults', $yarn, ['GHSA-7c2q-wx5m-h9pf'], 0],
+            'yarn GHSA id in lower case' => ['parseYarnAuditResults', $yarn, ['ghsa-7c2q-wx5m-h9pf'], 0],
+            'yarn numeric id as a string' => ['parseYarnAuditResults', $yarn, ['1523'], 0],
+            'yarn numeric id as an integer' => ['parseYarnAuditResults', $yarn, [1523], 0],
+            'yarn a different GHSA id does not suppress' => ['parseYarnAuditResults', $yarn, ['GHSA-2222-3333-4444'], 1],
+        ];
+    }
+
+    public function test_ignored_advisory_suppresses_only_the_matching_npm7_via_entry(): void
+    {
+        $results = self::npm7AdvisoryReport();
+        $vulnerability = $results['vulnerabilities']['example-widget'];
+        $via = $vulnerability['via'];
+        $this->assertIsArray($via);
+        $via[] = [
+            'source' => 1094999,
+            'name' => 'example-widget',
+            'dependency' => 'example-widget',
+            'title' => 'Second advisory on example-widget',
+            'url' => 'https://github.com/advisories/GHSA-2222-3333-4444',
+            'severity' => 'moderate',
+            'range' => '<1.4.0',
+        ];
+        $vulnerability['via'] = $via;
+        $results['vulnerabilities']['example-widget'] = $vulnerability;
+
+        $issues = $this->parseAdvisories('parseNpmAuditResults', $results, [
+            'ignored_advisories' => ['GHSA-7c2q-wx5m-h9pf'],
+        ]);
+
+        $this->assertCount(1, $issues);
+        $this->assertStringContainsString('Second advisory on example-widget', $issues[0]->message);
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $results
+     *
+     * @dataProvider ignoredPackageShapeProvider
+     */
+    #[DataProvider('ignoredPackageShapeProvider')]
+    public function test_ignored_packages_still_suppress_every_audit_shape(string $parser, array $results): void
+    {
+        $issues = $this->parseAdvisories($parser, $results, ['ignored_packages' => ['example-widget']]);
+
+        $this->assertCount(0, $issues);
+    }
+
+    /**
+     * @return array<string, array{string, array<array-key, mixed>}>
+     */
+    public static function ignoredPackageShapeProvider(): array
+    {
+        return [
+            'npm 7+' => ['parseNpmAuditResults', self::npm7AdvisoryReport()],
+            'npm 6' => ['parseNpmAuditResults', self::npm6AdvisoryReport()],
+            'yarn' => ['parseYarnAuditResults', self::yarnAdvisoryReport()],
+        ];
+    }
+
+    public function test_integer_ignored_advisories_are_loaded_as_strings(): void
+    {
+        $analyzer = $this->createAnalyzer(['ignored_advisories' => [1523, ' GHSA-7c2q-wx5m-h9pf ', '', null, ['nested']]]);
+
+        $method = (new \ReflectionClass($analyzer))->getMethod('loadConfiguration');
+        $method->setAccessible(true);
+        $method->invoke($analyzer);
+
+        $property = (new \ReflectionClass($analyzer))->getProperty('ignoredAdvisories');
+        $property->setAccessible(true);
+
+        $this->assertSame(['1523', 'GHSA-7c2q-wx5m-h9pf'], $property->getValue($analyzer));
+    }
+
+    public function test_npm7_issue_metadata_carries_the_ghsa_advisory_id(): void
+    {
+        $issues = $this->parseAdvisories('parseNpmAuditResults', self::npm7AdvisoryReport());
+
+        $this->assertCount(1, $issues);
+        $this->assertSame('GHSA-7c2q-wx5m-h9pf', $issues[0]->metadata['advisory_id'] ?? null);
+    }
+
+    public function test_npm7_issue_metadata_falls_back_to_the_numeric_source(): void
+    {
+        $results = self::npm7AdvisoryReport();
+        unset($results['vulnerabilities']['example-widget']['via'][0]['url']);
+
+        $issues = $this->parseAdvisories('parseNpmAuditResults', $results);
+
+        $this->assertCount(1, $issues);
+        $this->assertSame(1094215, $issues[0]->metadata['advisory_id'] ?? null);
+    }
+
+    /**
+     * @return array<string, array{string, array<array-key, mixed>}>
+     */
+    public static function legacyAdvisoryShapeProvider(): array
+    {
+        return [
+            'npm 6' => ['parseNpmAuditResults', self::npm6AdvisoryReport()],
+            'yarn' => ['parseYarnAuditResults', self::yarnAdvisoryReport()],
+        ];
+    }
+
+    /**
+     * @param  array<array-key, mixed>  $results
+     *
+     * @dataProvider legacyAdvisoryShapeProvider
+     */
+    #[DataProvider('legacyAdvisoryShapeProvider')]
+    public function test_legacy_issue_metadata_keeps_the_numeric_advisory_id(string $parser, array $results): void
+    {
+        $issues = $this->parseAdvisories($parser, $results);
+
+        $this->assertCount(1, $issues);
+        $this->assertSame(1523, $issues[0]->metadata['advisory_id'] ?? null);
+    }
+
+    /**
+     * An npm 7+ audit report: the advisory sits in a `via` entry carrying a numeric `source`
+     * and a GitHub advisory url, with no `id` or `github_advisory_id`.
+     *
+     * @return array{vulnerabilities: array{example-widget: array<string, mixed>}}
+     */
+    private static function npm7AdvisoryReport(): array
+    {
+        return [
+            'vulnerabilities' => [
+                'example-widget' => [
+                    'name' => 'example-widget',
+                    'severity' => 'high',
+                    'isDirect' => true,
+                    'via' => [
+                        [
+                            'source' => 1094215,
+                            'name' => 'example-widget',
+                            'dependency' => 'example-widget',
+                            'title' => 'Prototype pollution in example-widget',
+                            'url' => 'https://github.com/advisories/GHSA-7c2q-wx5m-h9pf',
+                            'severity' => 'high',
+                            'range' => '<1.4.0',
+                        ],
+                    ],
+                    'effects' => [],
+                    'range' => '<1.4.0',
+                    'nodes' => ['node_modules/example-widget'],
+                    'fixAvailable' => true,
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function legacyAdvisory(): array
+    {
+        return [
+            'id' => 1523,
+            'github_advisory_id' => 'GHSA-7c2q-wx5m-h9pf',
+            'module_name' => 'example-widget',
+            'title' => 'Prototype pollution in example-widget',
+            'url' => 'https://npmjs.com/advisories/1523',
+            'severity' => 'high',
+            'vulnerable_versions' => '<1.4.0',
+            'patched_versions' => '>=1.4.0',
+        ];
+    }
+
+    /**
+     * An npm 6 audit report: advisories keyed by their numeric id.
+     *
+     * @return array<string, mixed>
+     */
+    private static function npm6AdvisoryReport(): array
+    {
+        return ['advisories' => ['1523' => self::legacyAdvisory()]];
+    }
+
+    /**
+     * A yarn v1 audit report after parseYarnOutput() collected the auditAdvisory lines.
+     *
+     * @return array<string, mixed>
+     */
+    private static function yarnAdvisoryReport(): array
+    {
+        return ['advisories' => [self::legacyAdvisory()]];
+    }
+
     // ==================== Audit Not Run Tests ====================
 
     public function test_warns_when_npm_is_not_installed(): void
@@ -1377,11 +1610,17 @@ SH;
      * Invoke one of the analyzer's private advisory parsers on a decoded payload.
      *
      * @param  array<array-key, mixed>  $results
+     * @param  array<string, mixed>  $config
      * @return array<int, Issue>
      */
-    private function parseAdvisories(string $parser, array $results): array
+    private function parseAdvisories(string $parser, array $results, array $config = []): array
     {
-        $analyzer = $this->createAnalyzer();
+        $analyzer = $this->createAnalyzer($config);
+
+        // runAnalysis() loads the ignore lists before parsing; calling a parser directly skips it.
+        $load = (new \ReflectionClass($analyzer))->getMethod('loadConfiguration');
+        $load->setAccessible(true);
+        $load->invoke($analyzer);
 
         $method = (new \ReflectionClass($analyzer))->getMethod($parser);
         $method->setAccessible(true);

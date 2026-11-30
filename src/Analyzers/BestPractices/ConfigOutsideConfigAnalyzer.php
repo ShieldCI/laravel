@@ -124,9 +124,92 @@ class ConfigOutsideConfigAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Normalize a domain string for consistent matching.
+     * Normalize a domain entry to the bare lowercase host it names.
      */
     private function normalizeDomain(string $domain): string
+    {
+        $domain = strtolower(trim($domain));
+
+        // An entry may be written as a URL (https://acme.io/v2) or scheme-relative (//acme.io);
+        // keep only the part after the scheme
+        if (preg_match('#^(?:[a-z][a-z0-9+.-]*:)?//#', $domain, $matches) === 1) {
+            $domain = substr($domain, strlen($matches[0]));
+        }
+
+        // Drop any path, query or fragment, then any userinfo (deploy@acme.io)
+        $domain = substr($domain, 0, strcspn($domain, '/?#'));
+        $at = strrpos($domain, '@');
+        if ($at !== false) {
+            $domain = substr($domain, $at + 1);
+        }
+
+        // An entry names a host, so a port does not narrow it: acme.io:8443 also covers
+        // https://acme.io/. A bracketed IPv6 address ([fd00::1] or [fd00::1]:8443) loses its
+        // brackets and port; a bare IPv6 address is kept whole, as its colons are not a port
+        if (preg_match('/^\[([^\]]*)\](?::\d*)?$/', $domain, $matches) === 1
+            && filter_var($matches[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            $domain = ConfigHardcodeVisitor::canonicalIpv6($matches[1]);
+        } elseif (filter_var($domain, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            $domain = ConfigHardcodeVisitor::canonicalIpv6($domain);
+        } elseif (preg_match('/^([^:]*):\d*$/', $domain, $matches) === 1) {
+            $domain = $matches[1];
+        }
+
+        // A wildcard or leading-dot entry (*.acme.io, .acme.io, *..acme.io) names the domain and
+        // its subdomains, which is what a plain entry already covers
+        while (str_starts_with($domain, '*.') || str_starts_with($domain, '.')) {
+            $domain = substr($domain, str_starts_with($domain, '*.') ? 2 : 1);
+        }
+
+        // A fully qualified entry may end in one dot (github.com.); hosts are matched without it
+        return str_ends_with($domain, '.') ? substr($domain, 0, -1) : $domain;
+    }
+
+    /**
+     * Split one excluded_domains string into its entries. A line break always separates two
+     * entries, and so does a comma or semicolon, except inside a URL's query or fragment
+     * (https://acme.io/search?tags=php,io). There one separates entries only when the next entry
+     * starts with a scheme or // (https://acme.io/?a=1,https://partner.io).
+     *
+     * @return array<int, string>
+     */
+    private function splitDomainEntry(string $domain): array
+    {
+        $entries = [];
+        foreach (preg_split('/[\r\n]+/', $domain) ?: [] as $line) {
+            $current = '';
+            $inQueryOrFragment = false;
+            $length = strlen($line);
+
+            for ($i = 0; $i < $length; $i++) {
+                $char = $line[$i];
+
+                if (($char === ',' || $char === ';')
+                    && (! $inQueryOrFragment || preg_match('#^\s*(?:[a-z][a-z0-9+.-]*://|//)#i', substr($line, $i + 1)) === 1)) {
+                    $entries[] = $current;
+                    $current = '';
+                    $inQueryOrFragment = false;
+
+                    continue;
+                }
+
+                if ($char === '?' || $char === '#') {
+                    $inQueryOrFragment = true;
+                }
+
+                $current .= $char;
+            }
+
+            $entries[] = $current;
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Normalize a domain entry the way it was read before entries were reduced to their host.
+     */
+    private function legacyNormalizeDomain(string $domain): string
     {
         $domain = trim($domain);
 
@@ -158,22 +241,75 @@ class ConfigOutsideConfigAnalyzer extends AbstractFileAnalyzer
         $analyzerConfig = $this->config->get('shieldci.analyzers.best-practices.config-outside-config', []);
         $analyzerConfig = is_array($analyzerConfig) ? $analyzerConfig : [];
 
+        // A single string (such as an env() value) is read like a one-entry list
         $userExcludedDomains = $analyzerConfig['excluded_domains'] ?? [];
+        $isList = is_array($userExcludedDomains);
+        if (is_string($userExcludedDomains) || $userExcludedDomains instanceof \Stringable) {
+            $userExcludedDomains = [$userExcludedDomains];
+        }
         $userExcludedDomains = is_array($userExcludedDomains) ? $userExcludedDomains : [];
 
         // Normalize user domains only (visitor handles defaults internally). Skip entries that
         // are not strings or Stringable, such as the null an unset env() leaves
         $normalizedDomains = [];
         foreach ($userExcludedDomains as $domain) {
-            if (is_string($domain) || $domain instanceof \Stringable) {
-                $normalizedDomains[] = $this->normalizeDomain((string) $domain);
+            if (! is_string($domain) && ! $domain instanceof \Stringable) {
+                continue;
+            }
+
+            $domain = (string) $domain;
+
+            // Keep each list entry in the form it was always read in as well. The visitor still
+            // compares every host that way and only adds matches on top, so an entry never stops
+            // covering a host it covered before
+            if ($isList) {
+                $normalizedDomains[] = $this->legacyNormalizeDomain($domain);
+            }
+
+            foreach ($this->splitDomainEntry($domain) as $entry) {
+                $host = $this->normalizeDomain($entry);
+
+                // A host holding whitespace (acme .io, acme.io # note) or a stray bracket (7]) is
+                // not one, and nor is a run of digits and dots that is not an address (the 2 of
+                // acme.io,2)
+                if (preg_match('/[\s\[\]]/', $host) === 1
+                    || (preg_match('/^[\d.]+$/', $host) === 1 && filter_var($host, FILTER_VALIDATE_IP) === false)) {
+                    continue;
+                }
+
+                $normalizedDomains[] = $host;
             }
         }
 
         $this->excludedDomains = array_values(array_unique(array_filter($normalizedDomains)));
 
         // Load strict URL detection mode (default: false - heuristics-based)
-        $this->strictUrlDetection = (bool) ($analyzerConfig['strict_url_detection'] ?? false);
+        $this->strictUrlDetection = $this->readStrictUrlDetection($analyzerConfig['strict_url_detection'] ?? false);
+    }
+
+    /**
+     * Read strict_url_detection as a boolean, so a string from env() such as "false" or "off"
+     * leaves strict mode off. A value that is not a recognised boolean string keeps the plain
+     * boolean cast.
+     */
+    private function readStrictUrlDetection(mixed $value): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        if ($value instanceof \Stringable) {
+            $value = (string) $value;
+        }
+
+        if (is_int($value) || is_string($value)) {
+            $recognised = filter_var(trim((string) $value), FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($recognised !== null) {
+                return $recognised;
+            }
+        }
+
+        return (bool) $value;
     }
 }
 
@@ -385,11 +521,25 @@ class ConfigHardcodeVisitor extends NodeVisitorAbstract
         // A fully qualified host may end in one dot (github.com.), which names the same host
         $excludableHost = str_ends_with($host, '.') ? substr($host, 0, -1) : $host;
 
+        // An IPv6 host keeps its brackets ([fd00::1]); entries name it without them, in
+        // canonical form, so it is also compared as an address rather than as text
+        $ipv6Host = null;
+        if (str_starts_with($excludableHost, '[') && str_ends_with($excludableHost, ']')
+            && filter_var(substr($excludableHost, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
+            $ipv6Host = self::canonicalIpv6(substr($excludableHost, 1, -1));
+        }
+
         foreach ($this->excludedDomains as $domain) {
             $domain = strtolower(trim($domain));
 
             // Exact match or subdomain match (host ends with ".domain")
             if ($excludableHost === $domain || str_ends_with($excludableHost, '.'.$domain)) {
+                return false;
+            }
+
+            // An IPv6 address has no subdomains, so it only matches exactly: 0.4.7 does not
+            // cover [::ffff:10.0.4.7]
+            if ($ipv6Host !== null && $ipv6Host === $domain) {
                 return false;
             }
         }
@@ -417,6 +567,22 @@ class ConfigHardcodeVisitor extends NodeVisitorAbstract
 
         // In non-strict mode (default), only flag URLs with environment-specific markers
         return $this->hasEnvironmentMarkers($value, $host);
+    }
+
+    /**
+     * Write a valid IPv6 address in its canonical form (fd00::4:7 for fd00:0:0:0:0:0:4:7), so two
+     * spellings of one address compare equal. Anything else is returned unchanged.
+     */
+    public static function canonicalIpv6(string $address): string
+    {
+        if (filter_var($address, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+            return $address;
+        }
+
+        $packed = inet_pton($address);
+        $canonical = $packed === false ? false : inet_ntop($packed);
+
+        return $canonical === false ? $address : $canonical;
     }
 
     /**

@@ -2412,6 +2412,207 @@ PHP;
         $this->assertHasIssueContaining('notgithub.com.', $result);
     }
 
+    /**
+     * @dataProvider coveringExcludedDomainProvider
+     *
+     * @param  array<string, mixed>  $config
+     */
+    #[DataProvider('coveringExcludedDomainProvider')]
+    public function test_excluded_domain_entries_written_in_other_forms_cover_their_host(array $config, string $url): void
+    {
+        $tempDir = $this->createTempDirectory(['app/Services/CacheService.php' => $this->urlPropertyFixture($url)]);
+
+        $analyzer = $this->createAnalyzer($config);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{array<string, mixed>, string}>
+     */
+    public static function coveringExcludedDomainProvider(): array
+    {
+        return [
+            'single domain as a string' => [['excluded_domains' => '10.0.4.7'], 'http://10.0.4.7/api'],
+            'comma-separated string' => [['excluded_domains' => 'acme.io, 10.0.4.7 ,'], 'http://10.0.4.7/api'],
+            'entry with the port the url uses' => [['excluded_domains' => ['gateway.acme.io:9443']], 'https://gateway.acme.io:9443/v2'],
+            'scheme-relative entry' => [['strict_url_detection' => true, 'excluded_domains' => ['//gateway.acme.io']], 'https://gateway.acme.io/v2'],
+            'entry with a path' => [['strict_url_detection' => true, 'excluded_domains' => ['gateway.acme.io/v2']], 'https://gateway.acme.io/v2'],
+            'entry with a query' => [['strict_url_detection' => true, 'excluded_domains' => ['gateway.acme.io?region=eu']], 'https://gateway.acme.io/v2'],
+            'entry with userinfo' => [['strict_url_detection' => true, 'excluded_domains' => ['https://deploy@gateway.acme.io/']], 'https://gateway.acme.io/v2'],
+            'uppercase scheme' => [['strict_url_detection' => true, 'excluded_domains' => ['HTTPS://Acme.io/']], 'https://api.acme.io/x'],
+            'bare ipv6 entry' => [['strict_url_detection' => true, 'excluded_domains' => ['fd00::4:7']], 'http://[fd00::4:7]/api'],
+            'bracketed ipv6 entry' => [['strict_url_detection' => true, 'excluded_domains' => ['[fd00::4:7]']], 'http://[fd00::4:7]/api'],
+            'bracketed ipv6 entry with a port' => [['strict_url_detection' => true, 'excluded_domains' => ['[fd00::4:7]:8443']], 'http://[fd00::4:7]/api'],
+            'ipv6 url entry' => [['strict_url_detection' => true, 'excluded_domains' => ['http://[FD00::4:7]:8443/api']], 'http://[fd00::4:7]/api'],
+            // An entry names a host, so its port does not narrow it to that port
+            'entry port does not narrow the host' => [['strict_url_detection' => true, 'excluded_domains' => ['acme.io:8443']], 'https://acme.io/x'],
+            'wildcard then dot' => [['strict_url_detection' => true, 'excluded_domains' => ['*..acme.io']], 'https://api.acme.io/x'],
+            'two leading dots' => [['strict_url_detection' => true, 'excluded_domains' => ['..acme.io']], 'https://api.acme.io/x'],
+            'dot then wildcard' => [['strict_url_detection' => true, 'excluded_domains' => ['.*.acme.io']], 'https://api.acme.io/x'],
+            'two wildcards' => [['strict_url_detection' => true, 'excluded_domains' => ['*.*.acme.io']], 'https://api.acme.io/x'],
+            // A host cannot hold a comma, semicolon or line break, so each separates two entries
+            'list item holding two domains' => [['strict_url_detection' => true, 'excluded_domains' => ['acme.io, acme.com']], 'https://api.acme.com/x'],
+            'newline-separated string' => [['strict_url_detection' => true, 'excluded_domains' => "acme.io\nacme.com"], 'https://api.acme.com/x'],
+            'semicolon-separated string' => [['strict_url_detection' => true, 'excluded_domains' => 'acme.io;acme.com'], 'https://api.acme.com/x'],
+            // IPv6 addresses are compared as addresses, whichever way each side writes them
+            'expanded ipv6 entry' => [['strict_url_detection' => true, 'excluded_domains' => ['fd00:0:0:0:0:0:4:7']], 'http://[fd00::4:7]/api'],
+            'expanded ipv6 url' => [['strict_url_detection' => true, 'excluded_domains' => ['fd00::4:7']], 'http://[fd00:0:0:0:0:0:4:7]/api'],
+            'zero-padded ipv6 entry' => [['strict_url_detection' => true, 'excluded_domains' => ['fd00::0004:7']], 'http://[fd00::4:7]/api'],
+            // Whitespace past the host of a URL entry does not stop it naming that host
+            'url entry with a space in its path' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io/docs/getting started']], 'https://acme.io/x'],
+            'url entry with a space in its fragment' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io/#main api']], 'https://acme.io/x'],
+            'url entry with a tab in its query' => [['strict_url_detection' => true, 'excluded_domains' => ["https://acme.io/?q=a\tb"]], 'https://acme.io/x'],
+            'url entry with a space in its userinfo' => [['strict_url_detection' => true, 'excluded_domains' => ['https://deploy:pa ss@acme.io/']], 'https://acme.io/x'],
+            // A bracketed IPv6 host is still compared as written, as it always was
+            'entry ending in the closing bracket of an ipv6 host' => [['strict_url_detection' => true, 'excluded_domains' => ['0.4.7]']], 'http://[::ffff:10.0.4.7]/api'],
+            // A list entry still covers every host its earlier reading covered
+            'url entry with a trailing comment on a port url' => [['excluded_domains' => ['https://gateway.acme.io # payments']], 'https://gateway.acme.io:9443/v2'],
+            'url entry with a trailing comment' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io # internal']], 'https://api.acme.io/x'],
+            'url entry with a space before its path' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io /docs']], 'https://acme.io/x'],
+            'url entry with a space after its scheme' => [['strict_url_detection' => true, 'excluded_domains' => ['https:// acme.io/']], 'https://acme.io/x'],
+            'url entry whose host holds a comma' => [['strict_url_detection' => true, 'excluded_domains' => ['https://a.io,b.io/']], 'https://a.io,b.io/x'],
+            'entry with a space matching a host with a space' => [['strict_url_detection' => true, 'excluded_domains' => ['acme .io']], 'https://acme .io/x'],
+            // A comma or semicolon before a scheme separates two url entries
+            'first of a comma-separated url list' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io,https://partner.io'], 'https://acme.io/x'],
+            'second of a comma-separated url list' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io,https://partner.io'], 'https://partner.io/x'],
+            'domain before a url' => [['strict_url_detection' => true, 'excluded_domains' => 'acme.io, https://partner.io'], 'https://acme.io/x'],
+            'url after a domain' => [['strict_url_detection' => true, 'excluded_domains' => 'acme.io, https://partner.io'], 'https://partner.io/x'],
+            'middle domain before a url' => [['strict_url_detection' => true, 'excluded_domains' => 'acme.io, beta.io, https://partner.io'], 'https://beta.io/x'],
+            'first url of a list item' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io, https://partner.io']], 'https://acme.io/x'],
+            'second url of a list item' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io, https://partner.io']], 'https://partner.io/x'],
+            'scheme-relative url after a semicolon' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io; //partner.io'], 'https://partner.io/x'],
+            // Outside a url's query or fragment a comma or semicolon always separates entries
+            'domain after a url' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io, partner.io'], 'https://partner.io/x'],
+            'url before a domain' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io, partner.io'], 'https://acme.io/x'],
+            'url before a domain with no space' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io,partner.io'], 'https://acme.io/x'],
+            'url before a semicolon' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io; partner.io'], 'https://acme.io/x'],
+            'url with a trailing comma' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io,'], 'https://acme.io/x'],
+            'url with a trailing comma before a line break' => [['strict_url_detection' => true, 'excluded_domains' => "https://acme.io,\nhttps://partner.io"], 'https://acme.io/x'],
+            'domain after a url with a path' => [['strict_url_detection' => true, 'excluded_domains' => 'https://acme.io/v2, partner.io'], 'https://partner.io/x'],
+            'domain after a url with a path in a list item' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io/v2, partner.io']], 'https://partner.io/x'],
+            'domain before a domain with a path' => [['strict_url_detection' => true, 'excluded_domains' => 'acme.io, partner.io/api'], 'https://acme.io/x'],
+            'address before a domain with a port and path' => [['excluded_domains' => '192.168.1.11, partner.io:8443/v2'], 'http://192.168.1.11/x'],
+            'address after a cidr range' => [['excluded_domains' => '10.0.0.0/8, 192.168.1.11'], 'http://192.168.1.11/x'],
+            'separator in a path still separates entries' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io/a;b.com']], 'https://b.com/x'],
+            'exact ipv4 entry' => [['excluded_domains' => ['10.0.4.7']], 'http://10.0.4.7/x'],
+            // An IPv4 host keeps the suffix match a domain gets
+            'trailing octets of an ipv4 host' => [['excluded_domains' => ['0.4.7']], 'http://10.0.4.7/x'],
+            'trailing octets of a private ipv4 host' => [['excluded_domains' => ['168.4.7']], 'http://192.168.4.7/x'],
+        ];
+    }
+
+    /**
+     * @dataProvider nonCoveringExcludedDomainProvider
+     *
+     * @param  array<string, mixed>  $config
+     */
+    #[DataProvider('nonCoveringExcludedDomainProvider')]
+    public function test_excluded_domain_entries_do_not_cover_other_hosts(array $config, string $url): void
+    {
+        $tempDir = $this->createTempDirectory(['app/Services/CacheService.php' => $this->urlPropertyFixture($url)]);
+
+        $analyzer = $this->createAnalyzer($config);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Hardcoded URL', $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, mixed>, string}>
+     */
+    public static function nonCoveringExcludedDomainProvider(): array
+    {
+        return [
+            'no config' => [[], 'http://10.0.4.7/api'],
+            'string naming another host' => [['excluded_domains' => '10.0.4.8'], 'http://10.0.4.7/api'],
+            'comma-separated string naming other hosts' => [['excluded_domains' => 'acme.io,10.0.4.8'], 'http://10.0.4.7/api'],
+            'port-bearing entry for another host' => [['excluded_domains' => ['10.0.4.8:8080']], 'http://10.0.4.7/api'],
+            'port-bearing entry for another host on a port url' => [['excluded_domains' => ['other.acme.io:9443']], 'https://gateway.acme.io:9443/v2'],
+            'ipv6 entry for another host' => [['strict_url_detection' => true, 'excluded_domains' => ['fd00::4:8']], 'http://[fd00::4:7]/api'],
+            'bracketed ipv6 entry for another host' => [['strict_url_detection' => true, 'excluded_domains' => ['[fd00::4:8]:8443']], 'http://[fd00::4:7]/api'],
+            // Brackets are read only around an IPv6 address
+            'bracketed host that is not an ipv6 address' => [['strict_url_detection' => true], 'http://[github.com]/x'],
+            'bracketed entry that is not an ipv6 address' => [['strict_url_detection' => true, 'excluded_domains' => ['[*.io]']], 'https://api.other.io/x'],
+            // A piece holding whitespace is not a host, so it covers nothing
+            'domain with a space inside' => [['strict_url_detection' => true, 'excluded_domains' => ['acme .io']], 'https://api.other.io/x'],
+            'domain followed by a comment' => [['strict_url_detection' => true, 'excluded_domains' => ['api.acme.io # internal']], 'https://svc.internal/x'],
+            'label before a domain' => [['strict_url_detection' => true, 'excluded_domains' => ['payments: acme.io']], 'http://payments/x'],
+            // A comma or semicolon inside a url's query is part of it, not a separator
+            'comma in the query of a url entry' => [['excluded_domains' => ['https://status.acme.io/?ids=1,2']], 'http://192.168.1.2/api'],
+            'comma in the query naming a tld' => [['strict_url_detection' => true, 'excluded_domains' => ['https://acme.io/search?tags=php,io']], 'https://evil.io/x'],
+            // A piece made only of digits and dots that is not an address names no host
+            'number among comma-separated domains' => [['excluded_domains' => 'acme.io,2'], 'http://10.0.0.2/x'],
+            'stray closing bracket' => [['strict_url_detection' => true, 'excluded_domains' => '7]'], 'http://[::ffff:10.0.4.7]/x'],
+            'bracketed ipv6 entry followed by other text' => [['strict_url_detection' => true, 'excluded_domains' => ['[fd00::4:7]junk']], 'http://[fd00::4:7]/api'],
+            // An IPv6 host is matched exactly, never as a subdomain of an entry
+            'trailing octets of a mapped ipv6 host' => [['strict_url_detection' => true, 'excluded_domains' => ['0.4.7']], 'http://[::ffff:10.0.4.7]/x'],
+        ];
+    }
+
+    /**
+     * @dataProvider strictUrlDetectionValueProvider
+     */
+    #[DataProvider('strictUrlDetectionValueProvider')]
+    public function test_strict_url_detection_reads_boolean_strings(mixed $value, bool $strict): void
+    {
+        $tempDir = $this->createTempDirectory(['app/Services/CacheService.php' => $this->urlPropertyFixture('https://api.acme.io/x')]);
+
+        $analyzer = $this->createAnalyzer(['strict_url_detection' => $value]);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        if ($strict) {
+            $this->assertWarning($result);
+            $this->assertIssueCount(1, $result);
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * @return array<string, array{mixed, bool}>
+     */
+    public static function strictUrlDetectionValueProvider(): array
+    {
+        return [
+            'string false' => ['false', false],
+            'string off' => ['off', false],
+            'string no' => ['no', false],
+            'string zero with trailing space' => ['0 ', false],
+            'empty string' => ['', false],
+            'integer zero' => [0, false],
+            'null' => [null, false],
+            'float zero' => [0.0, false],
+            'stringable false' => [Str::of('false'), false],
+            // A value that is not a recognised boolean string keeps the plain boolean cast
+            'unrecognised string' => ['maybe', true],
+            'string enabled' => ['enabled', true],
+            'string y' => ['y', true],
+            'parenthesised true' => ['(true)', true],
+            'integer two' => [2, true],
+            'negative integer' => [-1, true],
+            'float one' => [1.0, true],
+            'non-empty array' => [['x'], true],
+            'stringable true' => [Str::of('true'), true],
+            'string true' => ['true', true],
+            'string one' => ['1', true],
+            'string on' => ['on', true],
+            'padded uppercase true' => [' TRUE ', true],
+            'integer one' => [1, true],
+            'boolean true' => [true, true],
+        ];
+    }
+
     private function urlPropertyFixture(string $url): string
     {
         return <<<PHP

@@ -13,7 +13,7 @@ use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
  * Reads the calls bootstrap/app.php makes on the withMiddleware() configurator
  * (Illuminate\Foundation\Configuration\Middleware) in Laravel 11+.
  *
- * @internal An implementation detail of csrf-protection and login-throttling, outside this package's backward-compatibility promise.
+ * @internal An implementation detail of csrf-protection, login-throttling, authentication-authorization and the MiddlewareThrottleDetector helper, outside this package's backward-compatibility promise.
  */
 trait ReadsMiddlewareConfigurator
 {
@@ -56,7 +56,7 @@ trait ReadsMiddlewareConfigurator
     /**
      * The value of a call argument, given by name or by position.
      */
-    private function callArgument(Expr\MethodCall|Expr\StaticCall $call, int $position, string $name): ?Expr
+    private function callArgument(Expr\MethodCall|Expr\NullsafeMethodCall|Expr\StaticCall $call, int $position, string $name): ?Expr
     {
         foreach ($call->args as $index => $arg) {
             if (! $arg instanceof Node\Arg) {

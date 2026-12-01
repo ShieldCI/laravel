@@ -8039,6 +8039,516 @@ PHP);
     }
 
     /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function authorizationGroupMemberProvider(): array
+    {
+        return [
+            'bootstrap group' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'can:edit-rosters']);")]],
+            'bootstrap appendToGroup' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web'])->appendToGroup('crew', 'role:dispatcher');")]],
+            'bootstrap nested group' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'members']);\n        \$middleware->group('members', ['permission:edit-rosters']);")]],
+            'kernel group' => [['app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'web' => [],\n        'crew' => ['web', 'can:edit-rosters'],\n    ];\n}\n"]],
+        ];
+    }
+
+    /**
+     * @dataProvider authorizationGroupMemberProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('authorizationGroupMemberProvider')]
+    public function test_reads_an_authorization_member_of_a_middleware_group(array $files): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('crew')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_still_reports_an_authorization_group_member_the_group_excludes(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'can:edit-rosters']);"),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('crew')->withoutMiddleware('can:edit-rosters')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST closure route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function webOrApiGroupAdditionProvider(): array
+    {
+        $web = "Route::middleware('web')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});";
+        $api = "Route::middleware('api')->post('/rosters', fn () => 1);";
+
+        return [
+            'web append with the class' => ['$middleware->web(append: [\\Illuminate\\Auth\\Middleware\\Authenticate::class]);', $web],
+            'api append' => ["\$middleware->api(append: ['auth:sanctum']);", $api],
+            'web prepend' => ["\$middleware->web(prepend: 'auth');", $web],
+            'web positional append' => ["\$middleware->web(['auth']);", $web],
+            'api prepend beside a removal of it' => ["\$middleware->api(prepend: ['auth'], remove: ['auth']);", $api],
+        ];
+    }
+
+    /**
+     * @dataProvider webOrApiGroupAdditionProvider
+     */
+    #[DataProvider('webOrApiGroupAdditionProvider')]
+    public function test_reads_auth_added_to_the_web_or_api_group(string $calls, string $routes): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware($calls),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function webGroupWithoutAuthProvider(): array
+    {
+        return [
+            'append without auth' => ["\$middleware->web(append: ['verified']);"],
+            'auth removed after an append' => ["\$middleware->group('web', ['auth'])->web(append: ['verified'], remove: ['auth']);"],
+            'removal that cannot be read' => ["\$middleware->group('web', ['auth'])->web(remove: config('app.removed'));"],
+            'replacement' => ["\$middleware->group('web', ['auth'])->web(replace: ['auth' => 'verified']);"],
+            'unpacked arguments' => ["\$middleware->group('web', ['auth'])->web(...\$changes);"],
+        ];
+    }
+
+    /**
+     * @dataProvider webGroupWithoutAuthProvider
+     */
+    #[DataProvider('webGroupWithoutAuthProvider')]
+    public function test_still_reports_a_web_group_the_configurator_leaves_without_auth(string $calls): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware($calls),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('web')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST closure route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function providerMiddlewareGroupProvider(): array
+    {
+        return [
+            'middlewareGroup on the facade' => [self::groupingProvider("Route::middlewareGroup('crew', ['web', 'auth']);")],
+            'middlewareGroup on an injected router' => [self::groupingProvider("\$router->middlewareGroup('crew', ['web', 'auth']);", 'Router $router')],
+            'pushMiddlewareToGroup' => [self::groupingProvider("Route::pushMiddlewareToGroup('crew', 'auth');")],
+            'prependMiddlewareToGroup on a bootstrap group' => [[
+                ...self::groupingProvider("Route::prependMiddlewareToGroup('crew', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web']);"),
+            ]],
+            'bootstrap group a provider changes only inside an if' => [[
+                ...self::groupingProvider("if (config('app.crew')) {\n            Route::middlewareGroup('crew', ['web']);\n            Route::removeMiddlewareFromGroup('crew', 'auth');\n        }"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'auth']);"),
+            ]],
+            'middlewareGroup on the router bound in the container' => [self::groupingProvider("\$this->app['router']->middlewareGroup('crew', ['web', 'auth']);")],
+            'middlewareGroup on the router app() resolves' => [self::groupingProvider("app('router')->middlewareGroup('crew', ['web', 'auth']);")],
+            'middlewareGroup on the router the container makes' => [self::groupingProvider("\$this->app->make(Router::class)->middlewareGroup('crew', ['web', 'auth']);")],
+            'middlewareGroup on the router resolve() resolves' => [self::groupingProvider("resolve('router')->middlewareGroup('crew', ['web', 'auth']);")],
+            'middlewareGroup assigned to a variable' => [self::groupingProvider("\$registered = Route::middlewareGroup('crew', ['web', 'auth']);")],
+            'router held in a variable' => [self::groupingProvider("\$router = \$this->app['router'];\n        \$router->middlewareGroup('crew', ['web', 'auth']);")],
+            'router the container makes held in a variable' => [self::groupingProvider("\$router = \$this->app->make(Router::class);\n        \$router->pushMiddlewareToGroup('crew', 'auth');")],
+            'nested assignment' => [self::groupingProvider("\$first = \$second = Route::middlewareGroup('crew', ['web', 'auth']);")],
+            'router app() resolves with parameters' => [self::groupingProvider("app('router', [])->middlewareGroup('crew', ['web', 'auth']);")],
+            'after an alias on the router' => [self::groupingProvider("Route::aliasMiddleware('crew.audit', \\App\\Http\\Middleware\\AuditCrew::class)->middlewareGroup('crew', ['web', 'auth']);")],
+            'on the facade root' => [self::groupingProvider("Route::getFacadeRoot()->middlewareGroup('crew', ['web', 'auth']);")],
+            'in the parent boot() the provider calls' => [[
+                'bootstrap/providers.php' => "<?php\n\nreturn [\n    App\\Providers\\AppServiceProvider::class,\n];\n",
+                'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\n\nclass AppServiceProvider extends CrewServiceProvider\n{\n    public function boot(): void\n    {\n        parent::boot();\n        Route::aliasMiddleware('crew.audit', 'App\\\\Http\\\\Middleware\\\\AuditCrew');\n    }\n}\n",
+                'app/Providers/CrewServiceProvider.php' => self::provider('CrewServiceProvider', '', "Route::middlewareGroup('crew', ['web', 'auth']);"),
+            ]],
+            'chained calls' => [self::groupingProvider("Route::middlewareGroup('crew', ['web'])->pushMiddlewareToGroup('crew', \\Illuminate\\Auth\\Middleware\\Authenticate::class);")],
+        ];
+    }
+
+    /**
+     * @dataProvider providerMiddlewareGroupProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('providerMiddlewareGroupProvider')]
+    public function test_reads_a_middleware_group_a_service_provider_registers(array $files): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('crew')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, bool}>
+     */
+    public static function providerBootOrderProvider(): array
+    {
+        $config = "<?php\n\nreturn [\n    'providers' => [\n        App\\Providers\\GroupsProvider::class,\n    ],\n];\n";
+        $bootstrapList = "<?php\n\nreturn [\n    App\\Providers\\TrimProvider::class,\n];\n";
+        $withProviders = "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withProviders([App\\Providers\\GroupsProvider::class])\n    ->create();\n";
+
+        return [
+            'config provider sets, bootstrap provider removes' => [[
+                'config/app.php' => $config,
+                'bootstrap/providers.php' => $bootstrapList,
+                'app/Providers/GroupsProvider.php' => self::provider('GroupsProvider', '', "Route::middlewareGroup('crew', ['web', 'auth']);"),
+                'app/Providers/TrimProvider.php' => self::provider('TrimProvider', '', "Route::removeMiddlewareFromGroup('crew', 'auth');"),
+            ], false],
+            'withProviders provider sets, bootstrap provider removes' => [[
+                'bootstrap/app.php' => $withProviders,
+                'bootstrap/providers.php' => $bootstrapList,
+                'app/Providers/GroupsProvider.php' => self::provider('GroupsProvider', '', "Route::middlewareGroup('crew', ['web', 'auth']);"),
+                'app/Providers/TrimProvider.php' => self::provider('TrimProvider', '', "Route::removeMiddlewareFromGroup('crew', 'auth');"),
+            ], false],
+            'config provider resets, bootstrap provider pushes auth' => [[
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'auth']);"),
+                'config/app.php' => $config,
+                'bootstrap/providers.php' => $bootstrapList,
+                'app/Providers/GroupsProvider.php' => self::provider('GroupsProvider', '', "Route::middlewareGroup('crew', ['web']);"),
+                'app/Providers/TrimProvider.php' => self::provider('TrimProvider', '', "Route::pushMiddlewareToGroup('crew', 'auth');"),
+            ], true],
+        ];
+    }
+
+    /**
+     * @dataProvider providerBootOrderProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('providerBootOrderProvider')]
+    public function test_reads_provider_middleware_groups_in_the_order_the_providers_boot(array $files, bool $passes): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('crew')->group(function () {\n    Route::post('/tickets', fn () => 1);\n});\n",
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+
+            return;
+        }
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST closure route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, string}>
+     */
+    public static function providerAdditionAfterUnreadChangeProvider(): array
+    {
+        return [
+            'group set after a replacement in any group' => [[
+                ...self::groupingProvider("Route::middlewareGroup('crew', ['web', 'auth']);"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->replaceInGroup(\$name, 'web', 'api');"),
+            ], 'crew'],
+            'push after a replacement in the group' => [[
+                ...self::groupingProvider("Route::pushMiddlewareToGroup('crew', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web'])->replaceInGroup('crew', 'web', 'api');"),
+            ], 'crew'],
+            'push after a web removal that cannot be read' => [[
+                ...self::groupingProvider("Route::pushMiddlewareToGroup('web', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware('$middleware->web(remove: $removed);'),
+            ], 'web'],
+        ];
+    }
+
+    /**
+     * @dataProvider providerAdditionAfterUnreadChangeProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('providerAdditionAfterUnreadChangeProvider')]
+    public function test_reads_auth_a_provider_adds_after_a_configurator_change_it_cannot_read(array $files, string $group): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('{$group}')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, bool, 2?: string}>
+     */
+    public static function providerFurtherFormProvider(): array
+    {
+        $listed = "<?php\n\nreturn [\n    App\\Providers\\AppServiceProvider::class,\n];\n";
+        $withProviders = static fn (string $calls): string => "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    {$calls}\n    ->create();\n";
+
+        return [
+            'closure assigning its own router variable' => [self::groupingProvider("\$router = \$this->app['router'];\n        \$this->app->booted(function () {\n            \$router = 1;\n        });\n        \$router->middlewareGroup('crew', ['web', 'auth']);"), true],
+            'arrow function assigning its own router variable' => [self::groupingProvider("\$router = \$this->app['router'];\n        \$reset = fn () => \$router = 1;\n        \$router->middlewareGroup('crew', ['web', 'auth']);"), true],
+            'router parameter beside a closure assigning its own' => [self::groupingProvider("\$this->app->booted(function () {\n            \$router = 1;\n        });\n        \$router->middlewareGroup('crew', ['web', 'auth']);", 'Router $router'), true],
+            'closure assigning the router by reference' => [self::groupingProvider("\$router = \$this->app['router'];\n        \$this->app->booted(function () use (&\$router) {\n            \$router = 1;\n        });\n        \$router->middlewareGroup('crew', ['web', 'auth']);"), false],
+            'nullable router parameter' => [self::groupingProvider("\$router?->middlewareGroup('crew', ['web', 'auth']);", '?Router $router = null'), true],
+            'router or null parameter' => [self::groupingProvider("\$router->middlewareGroup('crew', ['web', 'auth']);", 'Router|null $router'), true],
+            'returned parent boot()' => [[
+                'bootstrap/providers.php' => $listed,
+                'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nclass AppServiceProvider extends CrewServiceProvider\n{\n    public function boot(): void\n    {\n        return parent::boot();\n    }\n}\n",
+                'app/Providers/CrewServiceProvider.php' => self::provider('CrewServiceProvider', '', "Route::middlewareGroup('crew', ['web', 'auth']);"),
+            ], true],
+            'bootstrap providers loaded by the last withProviders()' => [[
+                ...self::groupingProvider("Route::middlewareGroup('crew', ['web', 'auth']);"),
+                'bootstrap/app.php' => $withProviders("->withProviders([], false)\n    ->withProviders([])"),
+            ], true],
+            'bootstrap providers dropped by the last withProviders()' => [[
+                ...self::groupingProvider("Route::middlewareGroup('crew', ['web', 'auth']);"),
+                'bootstrap/app.php' => $withProviders("->withProviders([])\n    ->withProviders([], false)"),
+            ], false],
+            'one of two occurrences removed' => [self::groupingProvider("Route::middlewareGroup('crew', ['auth', 'auth']);\n        Route::removeMiddlewareFromGroup('crew', 'auth');"), true],
+            'excluded group a provider defines after a replacement in any group' => [[
+                ...self::groupingProvider("Route::middlewareGroup('crew', ['auth']);\n        Route::middlewareGroup('extras', ['verified']);"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->replaceInGroup(\$name, 'web', 'api');"),
+            ], true, "Route::middleware('crew')->withoutMiddleware('extras')->group(function () {\n    Route::post('/tickets', fn () => 1);\n});"],
+            'excluded group still unread' => [[
+                ...self::groupingProvider("Route::middlewareGroup('crew', ['auth']);"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('extras', ['verified'])->replaceInGroup(\$name, 'web', 'api');"),
+            ], false, "Route::middleware('crew')->withoutMiddleware('extras')->group(function () {\n    Route::post('/tickets', fn () => 1);\n});"],
+            'registrar contract' => [self::groupingProvider("app(\\Illuminate\\Contracts\\Routing\\Registrar::class)->middlewareGroup('crew', ['web', 'auth']);"), true],
+            'binding registrar contract' => [self::groupingProvider("app(\\Illuminate\\Contracts\\Routing\\BindingRegistrar::class)->middlewareGroup('crew', ['web', 'auth']);"), true],
+            'get() on the container' => [self::groupingProvider("\$this->app->get('router')->middlewareGroup('crew', ['web', 'auth']);"), true],
+            'nullsafe call on the facade root' => [self::groupingProvider("Route::getFacadeRoot()?->middlewareGroup('crew', ['web', 'auth']);"), true],
+            'nullsafe link inside the chain' => [self::groupingProvider("Route::middlewareGroup('crew', ['web'])?->pushMiddlewareToGroup('crew', 'auth');"), true],
+        ];
+    }
+
+    /**
+     * @dataProvider providerFurtherFormProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('providerFurtherFormProvider')]
+    public function test_reads_provider_middleware_groups_in_further_forms(array $files, bool $passes, string $routes = "Route::middleware('crew')->group(function () {\n    Route::post('/tickets', fn () => 1);\n});"): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+
+            return;
+        }
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST closure route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, bool}>
+     */
+    public static function providerRouterFormProvider(): array
+    {
+        $staff = "Route::middlewareGroup('staff', ['web', 'auth']);";
+
+        return [
+            'push of a present member keeps a duplicate already in the group' => [[
+                ...self::groupingProvider("Route::pushMiddlewareToGroup('staff', 'web');\n        Route::removeMiddlewareFromGroup('staff', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('staff', ['auth', 'auth']);"),
+            ], true],
+            'bootstrap providers flag that cannot be read' => [[
+                ...self::groupingProvider($staff),
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withProviders([], (bool) env('LOAD_BOOTSTRAP_PROVIDERS'))\n    ->create();\n",
+            ], false],
+            'bootstrap providers flag given as true' => [[
+                ...self::groupingProvider($staff),
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withProviders([], withBootstrapProviders: true)\n    ->create();\n",
+            ], true],
+            'union of router aliases parameter, which the container cannot inject' => [self::groupingProvider(str_replace('Route::', '$router->', $staff), 'Router|\\Illuminate\\Contracts\\Routing\\Registrar $router'), false],
+            'union of router aliases or null parameter, injected as null' => [self::groupingProvider(str_replace('Route::', '$router?->', $staff), 'Router|\\Illuminate\\Contracts\\Routing\\Registrar|null $router = null'), false],
+            'registrar contract or null parameter' => [self::groupingProvider(str_replace('Route::', '$router->', $staff), '\\Illuminate\\Contracts\\Routing\\Registrar|null $router'), true],
+            'union with a class that is not the router' => [self::groupingProvider(str_replace('Route::', '$router->', $staff), 'Router|\\App\\Routing\\Registry $router'), false],
+            'router property of the application' => [self::groupingProvider(str_replace('Route::', '$this->app->router->', $staff)), true],
+            'router the App facade makes' => [self::groupingProvider(str_replace('Route::', "\\Illuminate\\Support\\Facades\\App::make('router')->", $staff)), true],
+            'router the App facade gets' => [self::groupingProvider(str_replace('Route::', "\\Illuminate\\Support\\Facades\\App::get('router')->", $staff)), true],
+            'make() on another App class' => [self::groupingProvider(str_replace('Route::', "\\App\\Support\\App::make('router')->", $staff)), false],
+            'get() on the application nullsafe' => [self::groupingProvider(str_replace('Route::', "\$this->app?->get('router')->", $staff)), true],
+            'make() on the application nullsafe' => [self::groupingProvider(str_replace('Route::', "\$this->app?->make('router')->", $staff)), true],
+        ];
+    }
+
+    /**
+     * @dataProvider providerRouterFormProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('providerRouterFormProvider')]
+    public function test_reads_provider_middleware_groups_through_further_router_forms(array $files, bool $passes): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('staff')->group(function () {\n    Route::post('/tickets', fn () => 1);\n});\n",
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+
+            return;
+        }
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST closure route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function providerMiddlewareGroupWithoutAuthProvider(): array
+    {
+        return [
+            'group without auth' => [self::groupingProvider("Route::middlewareGroup('crew', ['web', 'verified']);")],
+            'group set inside an if' => [self::groupingProvider("if (config('app.crew')) {\n            Route::middlewareGroup('crew', ['web', 'auth']);\n        }")],
+            'provider the app does not register' => [self::groupingProvider("Route::middlewareGroup('crew', ['web', 'auth']);", '', false)],
+            'prepend to a group never set' => [self::groupingProvider("Route::prependMiddlewareToGroup('crew', 'auth');")],
+            'auth removed after the group is set' => [self::groupingProvider("Route::middlewareGroup('crew', ['web', 'auth']);\n        Route::removeMiddlewareFromGroup('crew', 'auth');")],
+            'router variable assigned twice' => [self::groupingProvider("\$router = \$this->app['router'];\n        \$router = \$this->app['crew.registry'];\n        \$router->middlewareGroup('crew', ['web', 'auth']);")],
+            'router parameter reassigned' => [self::groupingProvider("\$router = \$this->app['crew.registry'];\n        \$router->middlewareGroup('crew', ['web', 'auth']);", 'Router $router')],
+            'auth pushed onto an unread group then removed' => [[
+                ...self::groupingProvider("Route::pushMiddlewareToGroup('crew', 'auth');\n        Route::removeMiddlewareFromGroup('crew', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web'])->replaceInGroup('crew', 'web', 'api');"),
+            ]],
+            'push after an early return' => [[
+                ...self::groupingProvider("if (app()->isProduction()) {\n            return;\n        }\n        Route::pushMiddlewareToGroup('crew', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web']);"),
+            ]],
+            'bootstrap providers not loaded' => [[
+                ...self::groupingProvider("Route::pushMiddlewareToGroup('crew', 'auth');"),
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withProviders([], false)\n    ->withMiddleware(function (Middleware \$middleware): void {\n        \$middleware->group('crew', ['web']);\n    })\n    ->create();\n",
+            ]],
+            'container key in another case' => [[
+                ...self::groupingProvider("app('illuminate\\routing\\router')->pushMiddlewareToGroup('crew', 'auth');"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web']);"),
+            ]],
+            'members that cannot be read replacing a bootstrap group' => [[
+                ...self::groupingProvider("Route::middlewareGroup('crew', config('app.crew'));"),
+                'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'auth']);"),
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider providerMiddlewareGroupWithoutAuthProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('providerMiddlewareGroupWithoutAuthProvider')]
+    public function test_still_reports_a_service_provider_group_that_runs_no_auth(array $files): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('crew')->group(function () {\n    Route::post('/rosters', fn () => 1);\n});\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST closure route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function controllerGroupEntryProvider(): array
+    {
+        return [
+            'list entry' => ["['crew']"],
+            'scoped definition' => ["[new Middleware('crew', only: ['store', 'create'])]"],
+            'definition listing the group' => ["[new Middleware(['crew', 'verified'])]"],
+        ];
+    }
+
+    /**
+     * @dataProvider controllerGroupEntryProvider
+     */
+    #[DataProvider('controllerGroupEntryProvider')]
+    public function test_reads_a_middleware_group_a_has_middleware_controller_lists(string $list): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'auth']);"),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\MemoController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/memos', [MemoController::class, 'store']);\n",
+            'app/Http/Controllers/MemoController.php' => $this->hasMiddlewareController($list),
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_reads_a_middleware_group_a_controller_constructor_applies(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', ['web', 'can:edit-memos']);"),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\MemoController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/memos', [MemoController::class, 'store']);\n",
+            'app/Http/Controllers/MemoController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass MemoController\n{\n    public function __construct()\n    {\n        \$this->middleware('crew');\n    }\n\n    public function store()\n    {\n        return 1;\n    }\n}\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function controllerGroupWithoutAuthProvider(): array
+    {
+        $route = "Route::post('/memos', [MemoController::class, 'store']);";
+
+        return [
+            'group without auth' => ["['web', 'verified']", "['crew']", $route],
+            'group scoped to another action' => ["['web', 'auth']", "[new Middleware('crew', only: ['create'])]", $route],
+            'group the route excludes' => ["['web', 'auth']", "['crew']", "Route::post('/memos', [MemoController::class, 'store'])->withoutMiddleware('crew');"],
+        ];
+    }
+
+    /**
+     * @dataProvider controllerGroupWithoutAuthProvider
+     */
+    #[DataProvider('controllerGroupWithoutAuthProvider')]
+    public function test_still_reports_a_controller_middleware_group_that_runs_no_auth(string $members, string $list, string $route): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('crew', {$members});"),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\MemoController;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$route}\n",
+            'app/Http/Controllers/MemoController.php' => $this->hasMiddlewareController($list),
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method MemoController::store() without authentication check', $result);
+    }
+
+    /**
+     * bootstrap/app.php whose withMiddleware() callback makes $calls on the configurator.
+     */
+    private static function configuredMiddleware(string $calls): string
+    {
+        return "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withMiddleware(function (Middleware \$middleware): void {\n        {$calls}\n    })\n    ->create();\n";
+    }
+
+    /**
+     * An AppServiceProvider whose boot() takes $parameters and runs $boot, the Router class
+     * and the Route facade imported, listed in bootstrap/providers.php when $listed.
+     *
+     * @return array<string, string>
+     */
+    private static function groupingProvider(string $boot, string $parameters = '', bool $listed = true): array
+    {
+        return [
+            ...($listed ? ['bootstrap/providers.php' => "<?php\n\nreturn [\n    App\\Providers\\AppServiceProvider::class,\n];\n"] : []),
+            'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Routing\\Router;\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass AppServiceProvider extends ServiceProvider\n{\n    public function boot({$parameters}): void\n    {\n        {$boot}\n    }\n}\n",
+        ];
+    }
+
+    /**
      * @return array<string, array{string}>
      */
     public static function guestWithGuardProvider(): array

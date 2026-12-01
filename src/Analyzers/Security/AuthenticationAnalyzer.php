@@ -47,6 +47,12 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     private const WITH_ROUTING_PARAMETERS = ['using', 'web', 'api', 'commands', 'channels', 'pages', 'health', 'apiPrefix', 'then'];
 
     /**
+     * The router class and the classes the container aliases to the router key
+     * (Application::registerCoreContainerAliases()), each resolving the same router.
+     */
+    private const ROUTER_ALIASES = ['Illuminate\\Routing\\Router', 'Illuminate\\Contracts\\Routing\\Registrar', 'Illuminate\\Contracts\\Routing\\BindingRegistrar'];
+
+    /**
      * @var array<string>
      */
     private array $sensitiveControllerMethods = [
@@ -81,8 +87,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * Memoized middleware group name => members map, parsed from bootstrap/app.php
-     * (`$middleware->group(...)` and the calls that add to or remove from a group) and
-     * app/Http/Kernel.php ($middlewareGroups). Null until first resolved.
+     * (`$middleware->group(...)` and the calls that add to or remove from a group),
+     * app/Http/Kernel.php ($middlewareGroups) and the listed providers' router calls. Null
+     * until first resolved.
      *
      * @var array<string, list<string>>|null
      */
@@ -90,13 +97,24 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * The groups resolveMiddlewareGroups() cannot read, by name: one a replaceInGroup() call
-     * targets, or a removeFromGroup() or replaceInGroup() call changes with an argument that
-     * cannot be read, each mapped to no member; '*' when such a call names a group that cannot
-     * be read, which may be any group. Set with $middlewareGroupMap.
+     * or a web() or api() replace: argument targets, or a removeFromGroup() or replaceInGroup()
+     * call, a web() or api() remove: argument, or a provider's router call (see
+     * applyProviderMiddlewareGroups()) changes with an argument that cannot be read, each
+     * mapped to no member; '*' when such a configurator call names a group that cannot be
+     * read, which may be any group. Set with $middlewareGroupMap.
      *
      * @var array<string, true>
      */
     private array $unreadMiddlewareGroups = [];
+
+    /**
+     * The groups a provider sets in full after every configurator change (see
+     * applyProviderMiddlewareGroups()), read as their members even while
+     * $unreadMiddlewareGroups holds '*'. Set with $middlewareGroupMap.
+     *
+     * @var array<string, true>
+     */
+    private array $definedMiddlewareGroups = [];
 
     /**
      * Map of controller methods that are intentionally public.
@@ -1903,12 +1921,26 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      */
     private function listedProviders(): array
     {
-        $lists = [];
+        $listed = $this->listedProvidersBySource();
+
+        return [...$listed['bootstrap'], ...$listed['config'], ...$listed['with']];
+    }
+
+    /**
+     * The providers {@see self::listedProviders()} reads, by the list naming them:
+     * bootstrap/providers.php's, config/app.php's 'providers' and those withProviders() is
+     * given.
+     *
+     * @return array{bootstrap: list<string>, config: list<string>, with: list<string>}
+     */
+    private function listedProvidersBySource(): array
+    {
+        $lists = ['bootstrap' => [], 'config' => [], 'with' => []];
 
         $file = $this->buildPath('bootstrap/providers.php');
         foreach (is_file($file) ? $this->resolveNamesForMatching($this->parser->parseFile($file)) : [] as $statement) {
             if ($statement instanceof Node\Stmt\Return_ && $statement->expr !== null) {
-                $lists[] = $statement->expr;
+                $lists['bootstrap'][] = $statement->expr;
             }
         }
 
@@ -1916,7 +1948,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         foreach (is_file($file) ? $this->resolveNamesForMatching($this->parser->parseFile($file)) : [] as $statement) {
             foreach ($statement instanceof Node\Stmt\Return_ && $statement->expr instanceof Node\Expr\Array_ ? $statement->expr->items : [] as $item) {
                 if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_ && $item->key->value === 'providers') {
-                    $lists[] = $this->mergedProviders($item->value);
+                    $lists['config'][] = $this->mergedProviders($item->value);
                 }
             }
         }
@@ -1925,17 +1957,19 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $ast = is_file($file) ? $this->resolveNamesForMatching($this->parser->parseFile($file)) : [];
         foreach ($this->parser->findMethodCalls($ast, 'withProviders') as $call) {
             $argument = $call instanceof Node\Expr\MethodCall ? ($call->args[0] ?? null) : null;
-            $lists[] = $argument instanceof Node\Arg ? $argument->value : null;
+            $lists['with'][] = $argument instanceof Node\Arg ? $argument->value : null;
         }
 
-        $providers = [];
-        foreach ($lists as $list) {
-            foreach ($list instanceof Node\Expr\Array_ ? $list->items : [] as $item) {
-                $value = $item instanceof Node\Expr\ArrayItem ? $item->value : null;
-                if ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name) {
-                    $providers[] = $this->resolvedName($value->class);
-                } elseif ($value instanceof Node\Scalar\String_) {
-                    $providers[] = ltrim($value->value, '\\');
+        $providers = ['bootstrap' => [], 'config' => [], 'with' => []];
+        foreach ($lists as $source => $values) {
+            foreach ($values as $list) {
+                foreach ($list instanceof Node\Expr\Array_ ? $list->items : [] as $item) {
+                    $value = $item instanceof Node\Expr\ArrayItem ? $item->value : null;
+                    if ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name) {
+                        $providers[$source][] = $this->resolvedName($value->class);
+                    } elseif ($value instanceof Node\Scalar\String_) {
+                        $providers[$source][] = ltrim($value->value, '\\');
+                    }
                 }
             }
         }
@@ -2419,9 +2453,12 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     private function isRouteMiddlewareAuthenticated(array $middleware, array $removed = [], array $expanded = []): bool
     {
         foreach ($middleware as $mw) {
-            // A group member counts only by a strict signal (see self::isStrictAuthMiddleware()),
-            // and not at all once the route excludes auth in any form: Router::resolveMiddleware()
-            // compares both sides as the classes they resolve to, subclasses included
+            // A group member counts as authentication only by a strict signal (see
+            // self::isStrictAuthMiddleware()), and not at all once the route excludes auth in
+            // any form: Router::resolveMiddleware() compares both sides as the classes they
+            // resolve to, subclasses included. An authorization member, such as can:<ability>,
+            // counts as it does on a route: Authorize runs the gate for every request the group
+            // takes, and a route excluding it by name has already taken it out of the members
             if ($expanded !== []) {
                 if ($this->isStrictAuthMiddleware($mw)) {
                     if (! $this->excludesAuth($removed)) {
@@ -2430,7 +2467,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
                     continue;
                 }
-                if (! isset($this->resolveMiddlewareGroups()[$mw])) {
+                if (! isset($this->resolveMiddlewareGroups()[$mw]) && ! $this->isAuthorizationMiddleware($mw)) {
                     continue;
                 }
             } elseif ($this->isAuthMiddleware($mw) && $this->excludedAsClass($mw, $removed)) {
@@ -3363,8 +3400,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                     // A first-class callable yields a VariadicPlaceholder, which has no value.
                     $value = $arg instanceof Node\Arg ? $arg->value : null;
                     if ($value instanceof Node\Scalar\String_) {
-                        // Check for auth or authorization middleware
-                        if ($this->isAuthMiddleware($value->value) || $this->isAuthorizationMiddleware($value->value)) {
+                        // Check for auth or authorization middleware, or a group running either
+                        if ($this->isAuthMiddleware($value->value) || $this->isAuthorizationMiddleware($value->value) || $this->namesAuthenticatingGroup($value->value)) {
                             $middlewareName = $value->value;
                         }
                     }
@@ -3372,7 +3409,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                     if ($value instanceof Node\Expr\Array_) {
                         foreach ($value->items as $item) {
                             if ($item instanceof Node\Expr\ArrayItem && $item->value instanceof Node\Scalar\String_) {
-                                if ($this->isAuthMiddleware($item->value->value) || $this->isAuthorizationMiddleware($item->value->value)) {
+                                if ($this->isAuthMiddleware($item->value->value) || $this->isAuthorizationMiddleware($item->value->value)
+                                    || $this->namesAuthenticatingGroup($item->value->value)) {
                                     $middlewareName = $item->value->value;
                                     break;
                                 }
@@ -3425,7 +3463,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     /**
      * Get middleware information from controller's middleware() method.
      *
-     * Returns each auth or authorization middleware the method's returned array lists, with
+     * Returns each auth or authorization middleware, or group running either (see
+     * {@see self::namesAuthenticatingGroup()}), the method's returned array lists, with
      * the 'only' or 'except' methods it is limited to, or null if it lists none. An entry is
      * a keyed 'auth' => ['only' => [...]] pair, or, as a HasMiddleware controller lists it, a
      * middleware string or ::class constant, or a new Middleware(...) definition (see
@@ -3458,7 +3497,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                             }
 
                             foreach ($entries as [$name, $constraints, $isListed]) {
-                                if ($this->isAuthMiddleware($name) || $this->isAuthorizationMiddleware($name) || $this->isAuthMiddlewareClass($name)) {
+                                if ($this->isAuthMiddleware($name) || $this->isAuthorizationMiddleware($name) || $this->isAuthMiddlewareClass($name)
+                                    || $this->namesAuthenticatingGroup($name)) {
                                     $middlewareInfo[] = [$name, $constraints, $isListed];
                                 }
                             }
@@ -3745,8 +3785,10 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         }
 
         foreach ($middlewareInfo as [$middlewareName, $constraints, $listed]) {
-            // Check for both auth and authorization middleware (can:, role:, permission:)
-            if (! $this->isAuthMiddleware($middlewareName) && ! $this->isAuthorizationMiddleware($middlewareName) && ! $this->isAuthMiddlewareClass($middlewareName)) {
+            // Check for both auth and authorization middleware (can:, role:, permission:), and
+            // a group running either
+            if (! $this->isAuthMiddleware($middlewareName) && ! $this->isAuthorizationMiddleware($middlewareName) && ! $this->isAuthMiddlewareClass($middlewareName)
+                && ! $this->namesAuthenticatingGroup($middlewareName)) {
                 continue;
             }
 
@@ -4054,7 +4096,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             // and one that cannot be read may take out auth
             $groups = $this->resolveMiddlewareGroups();
             if (isset($groups[$mw]) && ! isset($expanded[$mw])
-                && (isset($this->unreadMiddlewareGroups[$mw]) || isset($this->unreadMiddlewareGroups['*'])
+                && (isset($this->unreadMiddlewareGroups[$mw]) || (isset($this->unreadMiddlewareGroups['*']) && ! isset($this->definedMiddlewareGroups[$mw]))
                     || $this->excludesAuth($groups[$mw], $expanded + [$mw => true]))) {
                 return true;
             }
@@ -4180,6 +4222,19 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         // Match can:, role:, permission:, ability:, etc.
         return (bool) preg_match('/^(can|role|permission|ability):/i', $middleware);
+    }
+
+    /**
+     * Whether a controller middleware names a middleware group the app defines that
+     * authenticates or authorizes, read as a route's middleware reads it (see
+     * {@see self::isRouteMiddlewareAuthenticated()}): Route::controllerMiddleware() hands the
+     * name to the router, which expands it as it expands a route's (MiddlewareNameResolver).
+     * A route that excludes auth strips the controller's middleware too, which the callers
+     * read apart.
+     */
+    private function namesAuthenticatingGroup(string $middleware): bool
+    {
+        return isset($this->resolveMiddlewareGroups()[$middleware]) && $this->isRouteMiddlewareAuthenticated([$middleware]);
     }
 
     /**
@@ -4355,7 +4410,12 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * $middlewareGroups, then what bootstrap/app.php's configurator calls make of them, as
      * Middleware::getMiddlewareGroups() applies them: group() sets a group,
      * removeFromGroup() takes members out of what group() set, and prependToGroup() and
-     * appendToGroup() add members after any removal.
+     * appendToGroup() add members after any removal; web() and api() do the same to the web
+     * and api group through their arguments (Middleware::modifyGroup()). Then what the
+     * listed providers' boot() does to them on the router (see
+     * {@see self::applyProviderMiddlewareGroups()}). A group a change that cannot be read
+     * leaves unread holds only the members a provider surely adds after it, unless one sets
+     * it in full.
      *
      * @return array<string, list<string>>
      */
@@ -4368,12 +4428,46 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $groups = $this->extractKernelGroupMap($this->buildPath('app/Http/Kernel.php'));
 
         $file = $this->buildPath('bootstrap/app.php');
-        $ast = is_file($file) ? $this->parser->parseFile($file) : [];
+        $ast = is_file($file) ? $this->resolveNamesForMatching($this->parser->parseFile($file)) : [];
         $removed = [];
         $added = [];
         $unread = [];
-        foreach ($this->middlewareConfiguratorCalls($ast === [] ? [] : $this->resolveNamesForMatching($ast)) as $call) {
+        foreach ($this->middlewareConfiguratorCalls($ast) as $call) {
             $method = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
+
+            // web(append, prepend, remove, replace) and api(...) change their own group: a
+            // replacement, or a removal that cannot be read, leaves it unread as
+            // replaceInGroup() and removeFromGroup() do
+            if ($method === 'web' || $method === 'api') {
+                // Unpacked arguments may hold a removal or a replacement
+                foreach ($call->args as $arg) {
+                    if ($arg instanceof Node\Arg && $arg->unpack) {
+                        $unread[$method] = true;
+
+                        continue 2;
+                    }
+                }
+                $replace = $this->callArgument($call, 3, 'replace');
+                $remove = $this->callArgument($call, 2, 'remove');
+                if (($replace !== null && ! ($replace instanceof Node\Expr\Array_ && $replace->items === []))
+                    || ($remove !== null && ! $this->middlewareNamesReadable($remove))) {
+                    $unread[$method] = true;
+
+                    continue;
+                }
+                if ($remove !== null && $this->middlewareNames($remove) !== []) {
+                    $removed[$method] = [...$removed[$method] ?? [], ...$this->middlewareNames($remove)];
+                }
+                foreach (['append', 'prepend'] as $position => $argument) {
+                    $value = $this->callArgument($call, $position, $argument);
+                    if ($value !== null && $this->middlewareNames($value) !== []) {
+                        $added[$method] = [...$added[$method] ?? [], ...$this->middlewareNames($value)];
+                    }
+                }
+
+                continue;
+            }
+
             $group = $this->callArgument($call, 0, 'group');
             $members = $this->callArgument($call, 1, 'middleware');
 
@@ -4404,12 +4498,459 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         foreach ($added as $group => $names) {
             $groups[$group] = [...$groups[$group] ?? [], ...$names];
         }
+        // The configurator always defines the web and api groups (Middleware::getMiddlewareGroups()).
+        // A group left unread holds only what the providers surely add after the change that
+        // cannot be read, unless one sets it in full
+        $certain = [];
+        $defined = [];
+        $this->applyProviderMiddlewareGroups($groups, $unread, $certain, $defined, $this->parser->findMethodCalls($ast, 'withMiddleware') !== []);
         foreach (isset($unread['*']) ? $groups : $unread as $group => $_) {
-            $groups[$group] = [];
+            if (! isset($defined[$group])) {
+                $groups[$group] = $certain[$group] ?? [];
+            }
         }
         $this->unreadMiddlewareGroups = $unread;
+        $this->definedMiddlewareGroups = $defined;
 
         return $this->middlewareGroupMap = $groups;
+    }
+
+    /**
+     * Apply to $groups what the providers the application lists (see
+     * {@see self::listedProviders()}) do to middleware groups on the router in their boot(),
+     * in the order they boot, which is after the kernel has synced its groups and the
+     * configurator's to the router: middlewareGroup() sets a group, pushMiddlewareToGroup()
+     * appends a member one lacks, creating it, prependMiddlewareToGroup() prepends a member
+     * one that exists lacks, and
+     * removeMiddlewareFromGroup() takes a member out (Router). Each is read as made on the
+     * router (see {@see self::routerChain()}), and only in a statement of boot()'s own
+     * statement list that surely runs (see {@see self::readProviderBoot()}). A call whose
+     * group, or the middleware it adds, cannot be read is not read, and one that sets or
+     * removes members that cannot be read leaves its group unread. A group the configurator
+     * left unread keeps, in $certain, the members a provider surely adds after it, and one a
+     * provider sets is, in $defined, read in full again. $frameworkGroups is whether the
+     * configurator defines the web and api groups.
+     *
+     * @param  array<string, list<string>>  $groups
+     * @param  array<string, true>  $unread
+     * @param  array<string, list<string>>  $certain
+     * @param  array<string, true>  $defined
+     */
+    private function applyProviderMiddlewareGroups(array &$groups, array &$unread, array &$certain, array &$defined, bool $frameworkGroups): void
+    {
+        // In the order the providers boot: config/app.php's, then withProviders()'s, then
+        // bootstrap/providers.php's (RegisterProviders::mergeAdditionalProviders()), each once,
+        // where the application registers it first. withProviders(..., false) stops the
+        // application loading bootstrap/providers.php
+        $listed = $this->listedProvidersBySource();
+        $booted = [];
+        foreach ([...$listed['config'], ...$listed['with'], ...($this->skipsBootstrapProviders() ? [] : $listed['bootstrap'])] as $provider) {
+            if (isset($booted[strtolower($provider)])) {
+                continue;
+            }
+            $booted[strtolower($provider)] = true;
+
+            // The class and the parents read, nearest first
+            $lineage = [];
+            $found = $this->appClass($provider);
+            while ($found !== null && count($lineage) < 10) {
+                [$class, $ast] = $found;
+                $lineage[] = $class;
+                $found = $class->extends !== null ? $this->appClass($this->resolvedName($class->extends), $ast) : null;
+            }
+
+            $this->readProviderBoot($lineage, 0, $groups, $unread, $certain, $defined, $frameworkGroups);
+        }
+    }
+
+    /**
+     * Apply the router calls of the boot() a provider runs from $from in its lineage, the
+     * nearest declaring it, as {@see self::applyProviderMiddlewareGroups()} reads them: those
+     * of each expression statement of its own statement list, or the value such a statement
+     * assigns, up to the first statement that may return, and those of the parent's boot()
+     * where a statement calls or returns parent::boot(). A call anywhere else, such as in an if, a loop
+     * or a closure, may not run, so is not read. The router is the Route facade, the router
+     * the container resolves (see {@see self::resolvesRouter()}), a boot() parameter typed as
+     * the Router or a union of the classes the container aliases to it, nullable or not, and
+     * never assigned, or a variable assigned it once, by
+     * such a statement before the call, and nowhere else (see {@see self::countAssignments()}).
+     *
+     * @param  list<Node\Stmt\Class_>  $lineage
+     * @param  array<string, list<string>>  $groups
+     * @param  array<string, true>  $unread
+     * @param  array<string, list<string>>  $certain
+     * @param  array<string, true>  $defined
+     */
+    private function readProviderBoot(array $lineage, int $from, array &$groups, array &$unread, array &$certain, array &$defined, bool $frameworkGroups): void
+    {
+        $boot = null;
+        $depth = $from;
+        for (; $depth < count($lineage) && $boot === null; $depth++) {
+            $boot = $lineage[$depth]->getMethod('boot');
+        }
+        if ($boot === null) {
+            return;
+        }
+
+        $statements = $boot->stmts ?? [];
+        $assigned = [];
+        foreach ($statements as $statement) {
+            $this->countAssignments($statement, $assigned);
+        }
+
+        $routers = [];
+        foreach ($boot->params as $param) {
+            // Router, ?Router or Router|null, by any of the router's aliases: the container
+            // injects the router for each. A union of two classes is a ReflectionUnionType,
+            // which the container cannot resolve, so it boots with null or fails to boot
+            $type = $param->type instanceof Node\NullableType ? $param->type->type : $param->type;
+            $named = $type instanceof Node\UnionType
+                ? array_values(array_filter($type->types, fn (Node $part): bool => ! ($part instanceof Node\Identifier && $part->toLowerString() === 'null')))
+                : ($type !== null ? [$type] : []);
+            $router = count($named) === 1 && $named[0] instanceof Node\Name && $this->isRouterAlias($named[0]);
+            if ($router && $param->var instanceof Node\Expr\Variable && is_string($param->var->name) && ! isset($assigned[$param->var->name])) {
+                $routers[$param->var->name] = true;
+            }
+        }
+
+        foreach ($statements as $statement) {
+            $expr = $statement instanceof Node\Stmt\Expression || $statement instanceof Node\Stmt\Return_ ? $statement->expr : null;
+            if ($expr instanceof Node\Expr\StaticCall && $expr->class instanceof Node\Name && $expr->class->toLowerString() === 'parent'
+                && $expr->name instanceof Node\Identifier && $expr->name->toLowerString() === 'boot') {
+                $this->readProviderBoot($lineage, $depth, $groups, $unread, $certain, $defined, $frameworkGroups);
+                if ($statement instanceof Node\Stmt\Return_) {
+                    break;
+                }
+
+                continue;
+            }
+            if ($this->mayReturn($statement)) {
+                break;
+            }
+
+            // An assignment's value, the innermost of a chain of them, is called as the
+            // statement runs, and a variable it gives the router to holds it from then on
+            $targets = [];
+            while ($expr instanceof Node\Expr\Assign) {
+                if ($expr->var instanceof Node\Expr\Variable && is_string($expr->var->name)) {
+                    $targets[] = $expr->var->name;
+                }
+                $expr = $expr->expr;
+            }
+            if ($expr === null) {
+                continue;
+            }
+            $chain = $this->routerChain($expr, $routers);
+            foreach ($chain !== null ? $chain['calls'] : [] as $call) {
+                $this->applyRouterGroupCall($call, $groups, $unread, $certain, $defined, $frameworkGroups);
+            }
+            foreach ($chain !== null && $chain['whole'] ? $targets : [] as $target) {
+                if (($assigned[$target] ?? 0) === 1) {
+                    $routers[$target] = true;
+                }
+            }
+        }
+    }
+
+    /**
+     * Count into $assigned the variables a node assigns in the scope it is in: each assignment
+     * target, foreach variable, and variable a closure captures by reference, not looking
+     * inside a closure, arrow function, function or class, which have scopes of their own;
+     * an arrow function captures by value.
+     *
+     * @param  array<string, int>  $assigned
+     */
+    private function countAssignments(Node $node, array &$assigned): void
+    {
+        if ($node instanceof Node\Expr\Closure) {
+            foreach ($node->uses as $use) {
+                if ($use->byRef) {
+                    $this->countAssigned($use->var, $assigned);
+                }
+            }
+
+            return;
+        }
+        if ($node instanceof Node\Expr\ArrowFunction || $node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassLike) {
+            return;
+        }
+        if ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignRef || $node instanceof Node\Expr\AssignOp) {
+            $this->countAssigned($node->var, $assigned);
+        } elseif ($node instanceof Node\Stmt\Foreach_) {
+            $this->countAssigned($node->keyVar, $assigned);
+            $this->countAssigned($node->valueVar, $assigned);
+        }
+        foreach ($node->getSubNodeNames() as $name) {
+            $value = $node->{$name};
+            foreach (is_array($value) ? $value : [$value] as $child) {
+                if ($child instanceof Node) {
+                    $this->countAssignments($child, $assigned);
+                }
+            }
+        }
+    }
+
+    /**
+     * Count the variables an assignment target writes into $assigned: a variable, or each of
+     * a list() or [...] destructuring.
+     *
+     * @param  array<string, int>  $assigned
+     */
+    private function countAssigned(?Node $target, array &$assigned): void
+    {
+        if ($target instanceof Node\Expr\Variable && is_string($target->name)) {
+            $assigned[$target->name] = ($assigned[$target->name] ?? 0) + 1;
+        } elseif ($target instanceof Node\Expr\List_ || $target instanceof Node\Expr\Array_) {
+            foreach ($target->items as $item) {
+                $this->countAssigned($item?->value, $assigned);
+            }
+        }
+    }
+
+    /**
+     * Whether a statement may return from the function it is in: it is, or holds, a return
+     * statement outside any closure, arrow function, function or class it declares.
+     */
+    private function mayReturn(Node $node): bool
+    {
+        if ($node instanceof Node\Stmt\Return_) {
+            return true;
+        }
+        if ($node instanceof Node\Expr\Closure || $node instanceof Node\Expr\ArrowFunction
+            || $node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassLike) {
+            return false;
+        }
+        foreach ($node->getSubNodeNames() as $name) {
+            $value = $node->{$name};
+            foreach (is_array($value) ? $value : [$value] as $child) {
+                if ($child instanceof Node && $this->mayReturn($child)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether bootstrap/app.php's last withProviders() call, the one run last, may stop the
+     * application loading bootstrap/providers.php: each call sets the path RegisterProviders
+     * reads (ApplicationBuilder::withProviders()), so the file loads only when that call's
+     * withBootstrapProviders is left out or literally true. A flag that cannot be read, or
+     * arguments unpacked, may be false, and a group the file's providers define is then not
+     * credited.
+     */
+    private function skipsBootstrapProviders(): bool
+    {
+        $file = $this->buildPath('bootstrap/app.php');
+        $ast = is_file($file) ? $this->parser->parseFile($file) : [];
+        $last = null;
+        foreach ($this->parser->findMethodCalls($ast, 'withProviders') as $call) {
+            // A chained call runs after the one it is made on, which ends before it
+            if ($call instanceof Node\Expr\MethodCall && ($last === null || $call->getEndFilePos() > $last->getEndFilePos())) {
+                $last = $call;
+            }
+        }
+        if ($last === null) {
+            return false;
+        }
+        foreach ($last->args as $arg) {
+            if ($arg instanceof Node\Arg && $arg->unpack) {
+                return true;
+            }
+        }
+        $flag = $this->callArgument($last, 1, 'withBootstrapProviders');
+
+        return $flag !== null && ! ($flag instanceof Node\Expr\ConstFetch && $flag->name->toLowerString() === 'true');
+    }
+
+    /**
+     * The calls a chain makes on the router, nullsafe or not, innermost first: the leading run of calls to
+     * methods that return the router (aliasMiddleware(), middlewareGroup(),
+     * pushMiddlewareToGroup(), prependMiddlewareToGroup() and removeMiddlewareFromGroup()),
+     * of a chain starting at the Route facade, its getFacadeRoot(), a variable in $routers,
+     * or the router the container resolves (see {@see self::resolvesRouter()}), with whether
+     * the run is the whole chain, so its value is the router. Null for any other chain.
+     *
+     * @param  array<string, true>  $routers  The variables holding the router
+     * @return array{calls: list<Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall>, whole: bool}|null
+     */
+    private function routerChain(Node\Expr $expr, array $routers): ?array
+    {
+        $chain = [];
+        while (($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\NullsafeMethodCall) && ! $this->resolvesRouter($expr)) {
+            array_unshift($chain, $expr);
+            $expr = $expr->var;
+        }
+        $facade = $expr instanceof Node\Expr\StaticCall && $expr->class instanceof Node\Name
+            && in_array(strtolower($this->resolvedName($expr->class)), ['illuminate\\support\\facades\\route', 'route'], true);
+        if ($facade && $expr instanceof Node\Expr\StaticCall
+            && ! ($expr->name instanceof Node\Identifier && $expr->name->toLowerString() === 'getfacaderoot')) {
+            array_unshift($chain, $expr);
+        } elseif (! $facade && ! $this->resolvesRouter($expr)
+            && (! $expr instanceof Node\Expr\Variable || ! is_string($expr->name) || ! isset($routers[$expr->name]))) {
+            return null;
+        }
+
+        $calls = [];
+        foreach ($chain as $call) {
+            if (! $call->name instanceof Node\Identifier
+                || ! in_array($call->name->toLowerString(), ['aliasmiddleware', 'middlewaregroup', 'pushmiddlewaretogroup', 'prependmiddlewaretogroup', 'removemiddlewarefromgroup'], true)) {
+                return ['calls' => $calls, 'whole' => false];
+            }
+            $calls[] = $call;
+        }
+
+        return ['calls' => $calls, 'whole' => true];
+    }
+
+    /**
+     * Whether an expression resolves the router from the container in a provider:
+     * $this->app['router'], $this->app->router, app('router'), resolve('router'), or
+     * make('router') or get('router') on $this->app, nullsafe or not, on app() or on the App
+     * facade, with parameters or not, each also by a class the container aliases to the
+     * router. A key is compared as the container compares it, case-sensitively.
+     */
+    private function resolvesRouter(Node\Expr $expr): bool
+    {
+        // $this->app->router reads the binding through Container::__get()
+        if ($expr instanceof Node\Expr\PropertyFetch && $this->isProviderApp($expr->var)
+            && $expr->name instanceof Node\Identifier && $expr->name->toString() === 'router') {
+            return true;
+        }
+
+        $key = null;
+        if ($expr instanceof Node\Expr\ArrayDimFetch && $this->isProviderApp($expr->var)) {
+            $key = $expr->dim;
+        } elseif (($expr instanceof Node\Expr\FuncCall && $expr->name instanceof Node\Name
+                && in_array(strtolower(ltrim($expr->name->toString(), '\\')), ['app', 'resolve'], true))
+            || (($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\NullsafeMethodCall)
+                && $expr->name instanceof Node\Identifier && in_array($expr->name->toLowerString(), ['make', 'get'], true)
+                && $this->isProviderApp($expr->var))
+            // The App facade hands the call to the application
+            || ($expr instanceof Node\Expr\StaticCall && $expr->class instanceof Node\Name
+                && strcasecmp($this->resolvedName($expr->class), 'Illuminate\\Support\\Facades\\App') === 0
+                && $expr->name instanceof Node\Identifier && in_array($expr->name->toLowerString(), ['make', 'get'], true))) {
+            $argument = $expr->args[0] ?? null;
+            $key = count($expr->args) <= 2 && $argument instanceof Node\Arg && ! $argument->unpack && $argument->name === null ? $argument->value : null;
+        }
+
+        return ($key instanceof Node\Scalar\String_ && in_array($key->value, ['router', ...self::ROUTER_ALIASES], true))
+            || ($key instanceof Node\Expr\ClassConstFetch && $key->class instanceof Node\Name
+                && $key->name instanceof Node\Identifier && $key->name->toLowerString() === 'class'
+                && $this->isRouterAlias($key->class));
+    }
+
+    /**
+     * Whether a class name resolves to the router or a class the container aliases to it
+     * (see {@see self::ROUTER_ALIASES}), compared as PHP compares class names.
+     */
+    private function isRouterAlias(Node\Name $name): bool
+    {
+        return in_array(strtolower($this->resolvedName($name)), array_map(strtolower(...), self::ROUTER_ALIASES), true);
+    }
+
+    /**
+     * Whether an expression is the application in a provider: $this->app, or app() called
+     * without arguments.
+     */
+    private function isProviderApp(Node\Expr $expr): bool
+    {
+        return ($expr instanceof Node\Expr\PropertyFetch && $expr->var instanceof Node\Expr\Variable && $expr->var->name === 'this'
+                && $expr->name instanceof Node\Identifier && $expr->name->toString() === 'app')
+            || ($expr instanceof Node\Expr\FuncCall && $expr->name instanceof Node\Name
+                && strtolower(ltrim($expr->name->toString(), '\\')) === 'app' && $expr->args === []);
+    }
+
+    /**
+     * Apply one router call {@see self::routerChain()} finds to $groups, as
+     * {@see self::applyProviderMiddlewareGroups()} reads it, recording in $certain the members
+     * it surely leaves in its group, and in $defined the groups it sets in full.
+     *
+     * @param  array<string, list<string>>  $groups
+     * @param  array<string, true>  $unread
+     * @param  array<string, list<string>>  $certain
+     * @param  array<string, true>  $defined
+     */
+    private function applyRouterGroupCall(Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall|Node\Expr\StaticCall $call, array &$groups, array &$unread, array &$certain, array &$defined, bool $frameworkGroups): void
+    {
+        $method = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
+        $group = $this->callArgument($call, 0, $method === 'middlewaregroup' ? 'name' : 'group');
+        $value = $this->callArgument($call, 1, 'middleware');
+        $readable = $value !== null && $this->middlewareNamesReadable($value);
+        $names = $readable ? $this->middlewareNames($value) : [];
+
+        if (! $group instanceof Node\Scalar\String_ || $method === 'aliasmiddleware') {
+            return;
+        }
+        $name = $group->value;
+
+        if ($method === 'middlewaregroup' || ($method === 'removemiddlewarefromgroup' && ! $readable)) {
+            // A group set in full is read again, whatever came before; one a call sets or
+            // takes members out of unreadably is not
+            if ($method === 'middlewaregroup') {
+                $groups[$name] = $names;
+            }
+            $certain[$name] = $names;
+            if ($readable) {
+                unset($unread[$name]);
+                $defined[$name] = true;
+            } else {
+                $unread[$name] = true;
+                unset($defined[$name]);
+            }
+        } elseif ($method === 'removemiddlewarefromgroup') {
+            // Router::removeMiddlewareFromGroup() takes out one occurrence
+            if (isset($groups[$name])) {
+                $groups[$name] = $this->withoutOneOccurrence($groups[$name], $names);
+            }
+            $certain[$name] = $this->withoutOneOccurrence($certain[$name] ?? [], $names);
+        } elseif ($readable && ($method === 'pushmiddlewaretogroup'
+            || isset($groups[$name]) || ($frameworkGroups && in_array($name, ['web', 'api'], true)))) {
+            // Router::pushMiddlewareToGroup() and prependMiddlewareToGroup() add a member only
+            // when the group lacks it, leaving any duplicate it already holds
+            $groups[$name] = $this->withAbsentMembers($groups[$name] ?? [], $names);
+            $certain[$name] = $this->withAbsentMembers($certain[$name] ?? [], $names);
+        }
+    }
+
+    /**
+     * $members with each of $names the list lacks added, as Router::pushMiddlewareToGroup()
+     * and prependMiddlewareToGroup() add one, the members already there kept as they are.
+     *
+     * @param  list<string>  $members
+     * @param  list<string>  $names
+     * @return list<string>
+     */
+    private function withAbsentMembers(array $members, array $names): array
+    {
+        foreach ($names as $member) {
+            if (! in_array($member, $members, true)) {
+                $members[] = $member;
+            }
+        }
+
+        return $members;
+    }
+
+    /**
+     * $members less one occurrence of each of $names, as Router::removeMiddlewareFromGroup()
+     * takes out one.
+     *
+     * @param  list<string>  $members
+     * @param  list<string>  $names
+     * @return list<string>
+     */
+    private function withoutOneOccurrence(array $members, array $names): array
+    {
+        foreach ($names as $member) {
+            $index = array_search($member, $members, true);
+            if ($index !== false) {
+                unset($members[$index]);
+            }
+        }
+
+        return array_values($members);
     }
 
     /**

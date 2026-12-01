@@ -351,11 +351,11 @@ class BootstrapRouteParser
 
     /**
      * What one walk of a file finds (see {@see self::walkFile()}): the route files it loads,
-     * as {@see self::getExternalRouteFileLoads()} reads them, those $this->loadRoutesFrom(...)
-     * requires, each group closure with the group calls enclosing it, and the routes each
+     * as {@see self::getExternalRouteFileLoads()} reads them, with the node that loads each,
+     * those $this->loadRoutesFrom(...) requires, each group closure with the group calls enclosing it, and the routes each
      * group call made on the router loads, by spl_object_id() of the call.
      *
-     * @return array{loads: list<array{file: string, calls: list<MethodCall|StaticCall>}>, routesFrom: list<array{file: string, calls: list<MethodCall|StaticCall>}>, closures: list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>, groups: array<int, list<Node\Expr>>}
+     * @return array{loads: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, routesFrom: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, closures: list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>, groups: array<int, list<Node\Expr>>}
      *
      * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
      */

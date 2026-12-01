@@ -9908,6 +9908,743 @@ class MemoController implements HasMiddleware
 PHP;
     }
 
+    // Route files that inherit the middleware of the code loading them (#694, #698, #699, #700, #701, #702)
+
+    /**
+     * An app registering routes/ledger.php, holding $routes, under auth in then:, its kernel
+     * defining the crew group to hold auth and the quiet group not to.
+     *
+     * @return array<string, string>
+     */
+    private static function ledgerUnderAuth(string $routes): array
+    {
+        return [
+            'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/ledger.php'));\n        },"),
+            'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'web' => [],\n        'crew' => ['web', 'auth'],\n        'quiet' => ['web'],\n    ];\n}\n",
+            'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ];
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function exclusionInARegisteredRouteFileProvider(): array
+    {
+        $both = ['POST closure route without authentication middleware', 'POST closure route without authentication middleware'];
+        // The route excluding auth opts out of it, and only the other is reported
+        $other = ['POST closure route without authentication middleware'];
+
+        return [
+            'on a route, of an unrelated alias' => ["->withoutMiddleware('throttle:ledger')", []],
+            'on a route, of an unrelated list and class' => ["->withoutMiddleware(['throttle:ledger', \\Illuminate\\Foundation\\Http\\Middleware\\ValidateCsrfToken::class])", []],
+            'on a route, of a group without auth' => ["->withoutMiddleware('quiet')", $both],
+            'on a route, of auth' => ["->withoutMiddleware('auth')", $other],
+            'on a route, of a guarded auth' => ["->withoutMiddleware(['throttle:ledger', 'auth:web'])", $other],
+            'on a route, of the Authenticate class' => ['->withoutMiddleware(\\Illuminate\\Auth\\Middleware\\Authenticate::class)', $other],
+            'on a route, of a group holding auth' => ["->withoutMiddleware('crew')", $both],
+            'on a route, of a variable' => ['->withoutMiddleware($excluded)', $both],
+            'on a route, of a config value' => ["->withoutMiddleware(config('ledger.excluded'))", $both],
+            'on a route, of a concatenated name' => ["->withoutMiddleware('thro'.'ttle')", $both],
+            'on a route, by a dynamic method name' => ["->{'withoutMiddleware'}('throttle:ledger')", $both],
+        ];
+    }
+
+    /**
+     * A route file registered under auth keeps it beside an exclusion that provably leaves
+     * auth in place, for the route it applies to and the rest of the file; an exclusion that
+     * may take auth out, or one it cannot read, withholds it from both.
+     *
+     * @dataProvider exclusionInARegisteredRouteFileProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('exclusionInARegisteredRouteFileProvider')]
+    public function test_a_route_file_registered_under_auth_keeps_it_beside_an_exclusion_that_spares_auth(string $exclusion, array $expected): void
+    {
+        $result = $this->analyzeFiles(self::ledgerUnderAuth("Route::post('/ledger', fn () => 1);\n\nRoute::post('/ledger/import', fn () => 1){$exclusion};"));
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function groupExclusionInARegisteredRouteFileProvider(): array
+    {
+        $open = ['Route group without authentication middleware', 'POST closure route without authentication middleware'];
+
+        return [
+            'a registrar exclusion of an unrelated alias' => ["Route::withoutMiddleware('throttle:ledger')->group(function () {\n    Route::post('/ledger', fn () => 1);\n});", []],
+            'an attribute array exclusion of an unrelated alias' => ["Route::group(['excluded_middleware' => ['throttle:ledger']], function () {\n    Route::post('/ledger', fn () => 1);\n});", []],
+            'an attribute array exclusion of auth' => ["Route::group(['excluded_middleware' => 'auth'], function () {\n    Route::post('/ledger', fn () => 1);\n});", $open],
+            'an attribute array exclusion it cannot read' => ["Route::group(['excluded_middleware' => \$excluded], function () {\n    Route::post('/ledger', fn () => 1);\n});", $open],
+        ];
+    }
+
+    /**
+     * @dataProvider groupExclusionInARegisteredRouteFileProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('groupExclusionInARegisteredRouteFileProvider')]
+    public function test_a_group_exclusion_in_a_route_file_registered_under_auth_keeps_auth_only_when_it_spares_it(string $routes, array $expected): void
+    {
+        $result = $this->analyzeFiles(self::ledgerUnderAuth($routes));
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function registrationInARouteFileProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'a registrar group given the path' => ["Route::middleware('auth')->group(base_path('routes/statements.php'));", []],
+            'an attribute array group given the path' => ["Route::group(['middleware' => 'auth'], __DIR__.'/statements.php');", []],
+            'in a group callback' => ["Route::prefix('billing')->group(function () {\n    Route::middleware('auth')->group(base_path('routes/statements.php'));\n});", []],
+            'a group path in an auth group callback' => ["Route::middleware('auth')->group(function () {\n    Route::prefix('billing')->group(base_path('routes/statements.php'));\n});", []],
+            'in a namespace block' => ["namespace App\\Routes {\n    use Illuminate\\Support\\Facades\\Route;\n\n    Route::middleware('auth')->group(base_path('routes/statements.php'));\n}", []],
+            'a group without auth' => ["Route::middleware('web')->group(base_path('routes/statements.php'));", $open],
+            'inside an if' => ["if (config('billing.enabled')) {\n    Route::middleware('auth')->group(base_path('routes/statements.php'));\n}", $open],
+            'after a return' => ["return;\nRoute::middleware('auth')->group(base_path('routes/statements.php'));", $open],
+            'in a function nothing calls' => ["function billingRoutes(): void\n{\n    Route::middleware('auth')->group(base_path('routes/statements.php'));\n}", $open],
+        ];
+    }
+
+    /**
+     * A route file another route file registers takes the middleware of that registration
+     * with the loading file's own, when the registration runs whenever the loading file does.
+     *
+     * @dataProvider registrationInARouteFileProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('registrationInARouteFileProvider')]
+    public function test_a_route_file_another_route_file_registers_takes_the_registration_middleware(string $billing, array $expected): void
+    {
+        $import = str_starts_with($billing, 'namespace') ? '' : "use Illuminate\\Support\\Facades\\Route;\n\n";
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/billing.php',"),
+            'routes/billing.php' => "<?php\n\n{$import}{$billing}\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    public function test_a_route_file_registered_by_a_route_file_nothing_loads_takes_no_credit(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('web')->group(base_path('routes/statements.php'));\n        },"),
+            'routes/billing.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('auth')->group(base_path('routes/statements.php'));\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function routerGroupArrayProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'on the file router' => ["\$router->group(['middleware' => 'auth'], function (\$router) {\n    require __DIR__.'/statements.php';\n});", []],
+            'on the callback router of a nested group' => ["\$router->group(['middleware' => 'auth'], function (\$router) {\n    \$router->group(['prefix' => 'billing'], function (\$router) {\n        require __DIR__.'/statements.php';\n    });\n});", []],
+            'nested on the callback router' => ["Route::prefix('billing')->group(function (\$router) {\n    \$router->group(['middleware' => 'auth'], function () {\n        require __DIR__.'/statements.php';\n    });\n});", []],
+            'on the Route facade' => ["Route::group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});", []],
+            'without auth' => ["\$router->group(['middleware' => 'web'], function (\$router) {\n    require __DIR__.'/statements.php';\n});", $open],
+            'on a router variable the file reassigns' => ["\$router = app('billing.registry');\n\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});", $open],
+            'on a router the callback captures rather than takes' => ["Route::prefix('billing')->group(function () use (\$router) {\n    \$router->group(['middleware' => 'auth'], function () {\n        require __DIR__.'/statements.php';\n    });\n});", $open],
+            'on a callback parameter the callback reassigns' => ["Route::prefix('billing')->group(function (\$router) {\n    \$router = app('billing.registry');\n    \$router->group(['middleware' => 'auth'], function () {\n        require __DIR__.'/statements.php';\n    });\n});", $open],
+        ];
+    }
+
+    /**
+     * A group given an attribute array on the router applies its middleware to a route file
+     * required in its callback, as the registrar form does.
+     *
+     * @dataProvider routerGroupArrayProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('routerGroupArrayProvider')]
+    public function test_a_route_file_required_in_a_router_group_takes_the_attribute_array_middleware(string $billing, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/billing.php',"),
+            'routes/billing.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$billing}\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function namespacedLoadingFileProvider(): array
+    {
+        $group = "Route::middleware('auth')->group(function () {\n    require __DIR__.'/statements.php';\n});";
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'an unbracketed namespace' => ["namespace App\\Routes;\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$group}", []],
+            'a bracketed namespace' => ["namespace App\\Routes {\n    use Illuminate\\Support\\Facades\\Route;\n\n    {$group}\n}", []],
+            'an unbracketed namespace, after a return' => ["namespace App\\Routes;\n\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn;\n\n{$group}", $open],
+            'a bracketed namespace after one that returns' => ["namespace App\\Routes {\n    return;\n}\n\nnamespace App\\Billing {\n    use Illuminate\\Support\\Facades\\Route;\n\n    {$group}\n}", $open],
+        ];
+    }
+
+    /**
+     * @dataProvider namespacedLoadingFileProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('namespacedLoadingFileProvider')]
+    public function test_a_route_file_required_in_a_group_of_a_namespaced_route_file_takes_the_group_middleware(string $billing, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/billing.php',"),
+            'routes/billing.php' => "<?php\n\n{$billing}\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function requireShapeInAnAuthGroupProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'returned' => ["return require __DIR__.'/statements.php';", []],
+            'assigned' => ["\$statements = require __DIR__.'/statements.php';", []],
+            'included once and assigned' => ["\$statements = include_once __DIR__.'/statements.php';", []],
+            'in an arrow function assigned and never called' => ["\$statements = fn () => require __DIR__.'/statements.php';", $open],
+            'in a ternary' => ["\$statements = config('billing.enabled') ? require __DIR__.'/statements.php' : null;", $open],
+        ];
+    }
+
+    /**
+     * @dataProvider requireShapeInAnAuthGroupProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('requireShapeInAnAuthGroupProvider')]
+    public function test_a_route_file_returned_or_assigned_from_a_require_in_an_auth_group_takes_its_auth(string $load, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/billing.php',"),
+            'routes/billing.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('auth')->group(function () {\n    {$load}\n});\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, string, list<string>}>
+     */
+    public static function loadsWithDifferentGuardsProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'two guards' => ['auth', 'auth:sanctum', []],
+            'a guard and basic auth' => ['auth:web', 'auth.basic', []],
+            'a guard and throttling' => ['auth', 'throttle:api', $open],
+            'throttling and a guard' => ['throttle:api', 'auth:sanctum', $open],
+        ];
+    }
+
+    /**
+     * A route file is authenticated when every load of it authenticates, whatever the guard.
+     *
+     * @dataProvider loadsWithDifferentGuardsProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('loadsWithDifferentGuardsProvider')]
+    public function test_a_route_file_every_load_of_which_authenticates_is_credited_whatever_the_guard(string $web, string $api, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',\n        api: __DIR__.'/../routes/api.php',"),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('{$web}')->group(function () {\n    require __DIR__.'/shared.php';\n});\n",
+            'routes/api.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('{$api}')->group(function () {\n    require __DIR__.'/shared.php';\n});\n",
+            'routes/shared.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/shared', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function fileRouterNotSetByLaravelProvider(): array
+    {
+        $admin = "<?php\n\n\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});\n";
+        $statements = "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n";
+
+        return [
+            'required by a provider that sets it' => [[
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(web: __DIR__.'/../routes/web.php')\n    ->create();\n",
+                'bootstrap/providers.php' => "<?php\n\nreturn [App\\Providers\\AppServiceProvider::class];\n",
+                'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass AppServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        Route::middleware('web')->group(function () {\n            \$router = app('ledger.registry');\n            require base_path('routes/admin.php');\n        });\n    }\n}\n",
+                'routes/web.php' => "<?php\n",
+                'routes/admin.php' => $admin,
+                'routes/statements.php' => $statements,
+            ]],
+            'required by a route file that sets it' => [[
+                'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+                'routes/web.php' => "<?php\n\n\$router = app('ledger.registry');\nrequire __DIR__.'/admin.php';\n",
+                'routes/admin.php' => $admin,
+                'routes/statements.php' => $statements,
+            ]],
+        ];
+    }
+
+    /**
+     * A route file's own $router is the router only when Laravel's RouteFileRegistrar loads
+     * the file; a require shares the requiring scope's $router, which may hold anything.
+     *
+     * @dataProvider fileRouterNotSetByLaravelProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('fileRouterNotSetByLaravelProvider')]
+    public function test_the_router_variable_of_a_route_file_something_requires_is_not_known_to_be_the_router(array $files): void
+    {
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($this->analyzeFiles($files)));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function middlewareConfiguratorGroupProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'on the configurator' => ["\$middleware->group('crew', ['web', 'throttle']);", []],
+            'on a configurator chain' => ["\$middleware->alias(['ledger' => \\App\\Http\\Middleware\\Ledger::class])->group('crew', ['web', 'throttle']);", []],
+            'on a configurator the closure reassigns' => ["\$middleware = app('ledger.registry');\n        \$middleware->group('crew', ['web', 'throttle']);", $open],
+            'on a configurator the closure hands to another call' => ["configureLedger(\$middleware);\n        \$middleware->group('crew', ['web', 'throttle']);", $open],
+        ];
+    }
+
+    /**
+     * A middleware group the withMiddleware() configurator defines loads no route file, so
+     * it leaves the registrations of route files as they are.
+     *
+     * @dataProvider middlewareConfiguratorGroupProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('middlewareConfiguratorGroupProvider')]
+    public function test_a_middleware_group_the_configurator_defines_keeps_route_file_registrations(string $configure, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(then: function () {\n        Route::middleware('auth')->group(base_path('routes/members.php'));\n    })\n    ->withMiddleware(function (Middleware \$middleware) {\n        {$configure}\n    })\n    ->create();\n",
+            'routes/members.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/members', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function exclusionBesideAGroupRegistrationProvider(): array
+    {
+        return [
+            'of an unrelated alias' => ["->withoutMiddleware('throttle:api')", true],
+            'of the group holding auth' => ["->withoutMiddleware('crew')", false],
+            'of auth' => ["->withoutMiddleware('auth')", false],
+        ];
+    }
+
+    /**
+     * A file registered under a group holding auth keeps it beside an exclusion that leaves
+     * auth in place.
+     *
+     * @dataProvider exclusionBesideAGroupRegistrationProvider
+     */
+    #[DataProvider('exclusionBesideAGroupRegistrationProvider')]
+    public function test_a_route_file_registered_under_a_group_holding_auth_keeps_it_beside_an_exclusion_that_spares_auth(string $exclusion, bool $passes): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('crew')->group(base_path('routes/members.php'));\n        },"),
+            'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'web' => [],\n        'crew' => ['web', 'auth'],\n    ];\n}\n",
+            'routes/members.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/members', fn () => 1);\n\nRoute::post('/members/import', fn () => 1){$exclusion};\n",
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+        }
+    }
+
+    /**
+     * @return array<string, array{string, array<string, string>, list<string>}>
+     */
+    public static function routerGroupBesideAnIncludeProvider(): array
+    {
+        $group = "\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});";
+        $login = "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('/login', fn () => 1);\n";
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'an include after the group' => ["{$group}\n\nrequire __DIR__.'/login.php';", ['routes/login.php' => $login], []],
+            'an include before the group, of a file that leaves the router alone' => ["require __DIR__.'/login.php';\n\n{$group}", ['routes/login.php' => $login], []],
+            'an include before the group, of a file that sets the router' => ["require __DIR__.'/login.php';\n\n{$group}", ['routes/login.php' => "<?php\n\n\$router = app('ledger.registry');\n"], $open],
+            'an include before the group, of a file that includes one that sets the router' => ["require __DIR__.'/login.php';\n\n{$group}", ['routes/login.php' => "<?php\n\nrequire __DIR__.'/../app/ledger.php';\n", 'app/ledger.php' => "<?php\n\n\$router = app('ledger.registry');\n"], $open],
+        ];
+    }
+
+    /**
+     * An include in the scope of the group's $router leaves it the router when it runs after
+     * the group, or loads a file that never writes it.
+     *
+     * @dataProvider routerGroupBesideAnIncludeProvider
+     *
+     * @param  array<string, string>  $files
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('routerGroupBesideAnIncludeProvider')]
+    public function test_a_router_group_beside_an_include_keeps_its_attribute_array_middleware(string $web, array $files, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+            'routes/web.php' => "<?php\n\n{$web}\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+            ...$files,
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function routerRegistrarChainProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+
+        return [
+            'on the file router' => ["\$router->middleware('auth')->group(function () {\n    require __DIR__.'/statements.php';\n});", []],
+            'on the callback router, with a prefix' => ["Route::prefix('billing')->group(function (\$router) {\n    \$router->middleware('auth')->prefix('statements')->group(function () {\n        require __DIR__.'/statements.php';\n    });\n});", []],
+            'without auth' => ["\$router->middleware('web')->group(function () {\n    require __DIR__.'/statements.php';\n});", $open],
+            'excluding auth' => ["\$router->middleware('auth')->withoutMiddleware('auth')->group(function () {\n    require __DIR__.'/statements.php';\n});", $open],
+            'on an unknown receiver' => ["\$ledger->middleware('auth')->group(function () {\n    require __DIR__.'/statements.php';\n});", $open],
+        ];
+    }
+
+    /**
+     * A registrar the router builds applies its middleware to a route file required in its
+     * group callback, as one the Route facade builds does.
+     *
+     * @dataProvider routerRegistrarChainProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('routerRegistrarChainProvider')]
+    public function test_a_route_file_required_in_a_router_registrar_group_takes_its_middleware(string $web, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$web}\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function exclusionOfAGroupItCannotRuleOutProvider(): array
+    {
+        $bootstrap = self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/ledger.php'));\n        },");
+        $ledger = fn (string $before, string $excluded): string => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$before}Route::post('/ledger', fn () => 1);\n\nRoute::post('/ledger/import', fn () => 1)->withoutMiddleware('{$excluded}');\n";
+
+        return [
+            'a group the route file defines' => [[
+                'bootstrap/app.php' => $bootstrap,
+                'routes/ledger.php' => $ledger("Route::middlewareGroup('quiet', ['auth']);\n\n", 'quiet'),
+            ]],
+            'a name nothing defines' => [[
+                'bootstrap/app.php' => $bootstrap,
+                'routes/ledger.php' => $ledger('', 'mystery'),
+            ]],
+            'a kernel group given by a class constant' => [[
+                'bootstrap/app.php' => $bootstrap,
+                'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    private const QUIET = ['auth'];\n\n    protected \$middlewareGroups = [\n        'web' => [],\n        'quiet' => self::QUIET,\n    ];\n}\n",
+                'routes/ledger.php' => $ledger('', 'quiet'),
+            ]],
+        ];
+    }
+
+    /**
+     * An excluded bare name that may name a middleware group, which may hold auth where the
+     * analysis cannot read it, withholds the registration's auth.
+     *
+     * @dataProvider exclusionOfAGroupItCannotRuleOutProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('exclusionOfAGroupItCannotRuleOutProvider')]
+    public function test_an_exclusion_that_may_name_a_group_withholds_the_registration_auth(array $files): void
+    {
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($this->analyzeFiles($files)));
+    }
+
+    public function test_an_include_a_goto_may_run_before_a_router_group_withholds_its_middleware(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+            'routes/web.php' => "<?php\n\ngoto a;\nb:\n\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});\ngoto c;\na:\nrequire __DIR__.'/login.php';\ngoto b;\nc:\n",
+            'routes/login.php' => "<?php\n\n\$router = app('ledger.registry');\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    public function test_a_group_on_a_with_middleware_callback_outside_the_application_builder_may_load_a_route_file(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },"),
+            'app/Support/Hooks.php' => "<?php\n\nnamespace App\\Support;\n\nclass Hooks\n{\n    public function register(): void\n    {\n        app('ledger.hooks')->withMiddleware(function (\$middleware) {\n            \$middleware->group(['prefix' => 'public'], base_path('routes/members.php'));\n        });\n    }\n}\n",
+            'routes/members.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/members', fn () => 1);\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    public function test_a_relative_include_before_a_router_group_withholds_its_middleware(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+            'routes/web.php' => "<?php\n\nrequire 'login.php';\n\n\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});\n",
+            'routes/login.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('/login', fn () => 1);\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function providerRequireUnderRouterProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+        $load = "require base_path('routes/admin.php');";
+
+        return [
+            'in a callback taking the router' => ["Route::middleware('web')->group(function (\$router) {\n            {$load}\n        });", []],
+            'in a callback naming the router otherwise' => ["Route::middleware('web')->group(function (\$r) {\n            {$load}\n        });", $open],
+            'in a callback reassigning the router' => ["Route::middleware('web')->group(function (\$router) {\n            \$router = app('ledger.registry');\n            {$load}\n        });", $open],
+            'in a callback taking the router, beside one setting it' => ["Route::middleware('web')->group(function (\$router) {\n            {$load}\n        });\n        Route::middleware('web')->group(function () {\n            \$router = app('ledger.registry');\n            {$load}\n        });", $open],
+        ];
+    }
+
+    /**
+     * A route file a group callback taking the router requires runs with $router the router.
+     *
+     * @dataProvider providerRequireUnderRouterProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('providerRequireUnderRouterProvider')]
+    public function test_a_route_file_a_group_callback_taking_the_router_requires_reads_its_router(string $boot, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(web: __DIR__.'/../routes/web.php')\n    ->create();\n",
+            'bootstrap/providers.php' => "<?php\n\nreturn [App\\Providers\\AppServiceProvider::class];\n",
+            'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass AppServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        {$boot}\n    }\n}\n",
+            'routes/web.php' => "<?php\n",
+            'routes/admin.php' => "<?php\n\n\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * An app on the application builder registering routes/ledger.php under auth in then:,
+     * configuring the middleware with $configure, and excluding $excluded from one route.
+     */
+    private static function ledgerOnTheBuilder(string $configure, string $excluded): string
+    {
+        $middleware = $configure !== '' ? "    ->withMiddleware(function (Middleware \$middleware) {\n        {$configure}\n    })\n" : '';
+
+        return "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(then: function () {\n        Route::middleware('auth')->group(base_path('routes/ledger.php'));\n    })\n{$middleware}    ->create();\n";
+    }
+
+    /**
+     * @return array<string, array{string, string, array<string, string>, bool}>
+     */
+    public static function frameworkDefaultAliasExclusionProvider(): array
+    {
+        $authenticate = ['app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Authenticate extends \\Illuminate\\Auth\\Middleware\\Authenticate\n{\n}\n"];
+
+        return [
+            'throttle' => ['', 'throttle', [], true],
+            'verified' => ['', 'verified', [], true],
+            'throttle, which the app aliases to an Authenticate class' => ["\$middleware->alias(['throttle' => \\App\\Http\\Middleware\\Authenticate::class]);", 'throttle', $authenticate, false],
+            'throttle, which the app also defines as a group' => ["\$middleware->group('throttle', ['web']);", 'throttle', [], false],
+            'auth.basic' => ['', 'auth.basic', [], false],
+        ];
+    }
+
+    /**
+     * On the application builder, a framework default alias that names no authentication
+     * leaves the registration's auth in place.
+     *
+     * @dataProvider frameworkDefaultAliasExclusionProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('frameworkDefaultAliasExclusionProvider')]
+    public function test_an_exclusion_of_a_framework_default_alias_spares_the_registration_auth(string $configure, string $excluded, array $files, bool $passes): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::ledgerOnTheBuilder($configure, $excluded),
+            'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/ledger', fn () => 1);\n\nRoute::post('/ledger/import', fn () => 1)->withoutMiddleware('{$excluded}');\n",
+            ...$files,
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+        }
+    }
+
+    public function test_an_exclusion_of_a_framework_default_alias_off_the_builder_withholds_the_registration_auth(): void
+    {
+        $result = $this->analyzeFiles([
+            'app/Providers/RouteServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Foundation\\Support\\Providers\\RouteServiceProvider as ServiceProvider;\nuse Illuminate\\Support\\Facades\\Route;\n\nclass RouteServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        Route::middleware('auth')->group(base_path('routes/ledger.php'));\n    }\n}\n",
+            'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/ledger', fn () => 1);\n\nRoute::post('/ledger/import', fn () => 1)->withoutMiddleware('throttle');\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    public function test_a_require_earlier_on_the_line_of_a_load_may_set_its_router(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::prefix('billing')->group(function (\$router) {\n    require __DIR__.'/setup.php'; require __DIR__.'/admin.php';\n});\n",
+            'routes/setup.php' => "<?php\n\n\$router = app('ledger.registry');\n",
+            'routes/admin.php' => "<?php\n\n\$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    public function test_an_include_earlier_on_the_line_of_a_router_group_may_set_its_router(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',"),
+            'routes/web.php' => "<?php\n\nrequire __DIR__.'/setup.php'; \$router->group(['middleware' => 'auth'], function () {\n    require __DIR__.'/statements.php';\n});\n",
+            'routes/setup.php' => "<?php\n\n\$router = app('ledger.registry');\n",
+            'routes/statements.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/statements', fn () => 1);\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    public function test_an_excluded_alias_a_route_file_also_defines_as_a_group_withholds_the_registration_auth(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(web: __DIR__.'/../routes/web.php', then: function () {\n        Route::middleware('auth')->group(base_path('routes/ledger.php'));\n    })\n    ->withMiddleware(function (Middleware \$middleware) {\n        \$middleware->alias(['shield' => \\App\\Http\\Middleware\\Shield::class]);\n    })\n    ->create();\n",
+            'app/Http/Middleware/Shield.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Shield\n{\n}\n",
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middlewareGroup('shield', ['auth']);\n",
+            'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/ledger/import', fn () => 1)->withoutMiddleware('shield');\n",
+        ]);
+
+        $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function excludedClassBesideAnAuthClassChainProvider(): array
+    {
+        return [
+            'an auth class extending a class the analysis cannot read' => ['\\Vendor\\Pkg\\Mid', '\\Vendor\\Pkg\\Base', false],
+            'an auth class extending Authenticate, beside an unrelated class' => ['\\Illuminate\\Auth\\Middleware\\Authenticate', '\\App\\Http\\Middleware\\Other', true],
+        ];
+    }
+
+    /**
+     * An excluded class spares the auth alias only when the alias's class chain is read to its
+     * end, as the class may extend the excluded one through a class the analysis cannot read.
+     *
+     * @dataProvider excludedClassBesideAnAuthClassChainProvider
+     */
+    #[DataProvider('excludedClassBesideAnAuthClassChainProvider')]
+    public function test_an_excluded_class_spares_auth_only_beside_an_auth_class_chain_read_to_its_end(string $parent, string $excluded, bool $passes): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::ledgerOnTheBuilder("\$middleware->alias(['auth' => \\App\\Http\\Middleware\\Authenticate::class]);", ''),
+            'app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Authenticate extends {$parent}\n{\n}\n",
+            'app/Http/Middleware/Other.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Other\n{\n}\n",
+            'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/ledger/import', fn () => 1)->withoutMiddleware({$excluded}::class);\n",
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function builderClassProvider(): array
+    {
+        return [
+            'an application class of another namespace' => ['use App\\Application;', 'Application', false],
+            'the application class under an alias' => ['use Illuminate\\Foundation\\Application as App;', 'App', true],
+        ];
+    }
+
+    /**
+     * Only the withMiddleware() of Laravel's application builder hands its callback the
+     * middleware configurator.
+     *
+     * @dataProvider builderClassProvider
+     */
+    #[DataProvider('builderClassProvider')]
+    public function test_a_configurator_group_is_exempt_only_on_the_laravel_application_builder(string $import, string $class, bool $passes): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => "<?php\n\n{$import}\nuse Illuminate\\Foundation\\Configuration\\Middleware;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn {$class}::configure(basePath: dirname(__DIR__))\n    ->withRouting(then: function () {\n        Route::middleware('auth')->group(base_path('routes/members.php'));\n    })\n    ->withMiddleware(function (Middleware \$middleware) {\n        \$middleware->group(['prefix' => 'open'], base_path('routes/members.php'));\n    })\n    ->create();\n",
+            'routes/members.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/members', fn () => 1);\n",
+        ]);
+
+        if ($passes) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertContains('POST closure route without authentication middleware', $this->issueMessages($result));
+        }
+    }
+
     /**
      * Analyze routes/web.php running $routes, with $publicRoutes listed as public.
      *

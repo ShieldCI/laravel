@@ -365,9 +365,10 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
  * Maps model class names to their Eloquent relationship method names, including the ones
  * reached through traits and parent classes.
  *
- * The model is keyed folded, as ClassHierarchyIndex keys a declaration: PHP resolves a
- * class name without regard to case, so `product::get()` names the class declared as
- * `Product` and has to find what was filed under it.
+ * The model is keyed by its fully qualified name, folded as ClassHierarchyIndex keys a
+ * declaration: PHP resolves a class name without regard to case, so `product::get()` names
+ * the class declared as `Product` and has to find what was filed under it. The FQCN keeps
+ * `App\Archive\Invoice` from inheriting relations declared on `App\Models\Invoice`.
  *
  * @internal This class is an implementation detail of eloquent-n-plus-one, and its shape
  * is not covered by the package's backward-compatibility promise.
@@ -1430,78 +1431,61 @@ class EloquentModelRelationshipScanner
         $attributes = new ModelAttributesRegistry;
         $accessors = new AccessorRegistry;
 
-        // The lookup side only ever knows a model by its short name, so two classes
-        // sharing one are answered together. Their relationships merge, as they always
-        // have, but neither can be spoken for conclusively: an absent name would be
-        // judged partly on a class the code never referred to.
-        //
-        // Counted folded, because the registries key folded: `Product` and `PRODUCT` land
-        // in one entry, so they have to collide here too.
-        $shortNameCounts = array_count_values(array_map(
-            ClassHierarchyIndex::key(...),
-            array_column(
-                array_filter($this->declarations, fn (array $d): bool => $d['kind'] === 'class'),
-                'short'
-            )
-        ));
-
+        // Keyed by fully qualified name (folded), matching how the lookup side types a
+        // query through the file's imports. Two classes that share a short name, such as
+        // App\Models\Invoice and App\Archive\Invoice, keep separate entries so a non-model
+        // cannot inherit the model's relations.
         foreach ($this->declarations as $fqcn => $declaration) {
             // A trait reaches the registries through the classes that use it. Keying one
-            // by a trait's own short name would let a trait named Post answer for the model.
+            // by a trait's own name would let a trait named Post answer for the model.
             if ($declaration['kind'] !== 'class') {
                 continue;
             }
 
             $members = $this->resolveMembers($fqcn);
-            $short = $declaration['short'];
 
             foreach ($members['relations'] as $relation) {
-                $relationships->add($short, $relation);
+                $relationships->add($fqcn, $relation);
             }
 
             foreach ($members['attributes'] as $attribute) {
-                $attributes->add($short, $attribute);
+                $attributes->add($fqcn, $attribute);
             }
 
             foreach ($members['accessors'] as $accessor) {
                 $accessors->add(
-                    $short,
+                    $fqcn,
                     $this->isAccessorMethod($accessor) ? substr($accessor, 3, -9) : $accessor,
                     ! $this->isAccessorMethod($accessor),
                 );
             }
 
             foreach ($members['members'] as $member) {
-                $relationships->addMember($short, $member);
+                $relationships->addMember($fqcn, $member);
             }
 
             foreach ($members['plain'] as $method) {
-                $relationships->addPlainMethod($short, $method);
+                $relationships->addPlainMethod($fqcn, $method);
             }
 
             if ($declaration['selfDeclared']) {
-                $relationships->markSelfDeclared($short);
+                $relationships->markSelfDeclared($fqcn);
             }
 
             // A related model types a loop variable outright, so it is recorded only for a
-            // short name one class owns, two Shelf classes could hold different models, and
-            // only for a related model the scan read in full. One it read in part, such as a
-            // model extending a package's or using a package trait, has members the scan
-            // cannot see, so its columns, `pivot` and a pivot accessor named by as() would fall
-            // to the naming heuristic and be reported off every element.
-            if (($shortNameCounts[ClassHierarchyIndex::key($short)] ?? 0) === 1) {
-                foreach ($members['toMany'] as $relation => $related) {
-                    $relatedShort = $this->fullyReadClassShortName($related, $shortNameCounts);
-                    if ($relatedShort !== null) {
-                        $relationships->addToMany($short, $relation, $relatedShort);
-                    }
+            // related model the scan read in full. One it read in part, such as a model
+            // extending a package's or using a package trait, has members the scan cannot
+            // see, so its columns, `pivot` and a pivot accessor named by as() would fall to
+            // the naming heuristic and be reported off every element.
+            foreach ($members['toMany'] as $relation => $related) {
+                $relatedFqcn = $this->fullyReadClassName($related);
+                if ($relatedFqcn !== null) {
+                    $relationships->addToMany($fqcn, $relation, $relatedFqcn);
                 }
             }
 
-            if ($members['fully'] &&
-                ! $this->unattributedRegisteredRelation &&
-                ($shortNameCounts[ClassHierarchyIndex::key($short)] ?? 0) === 1) {
-                $relationships->markFullyResolved($short);
+            if ($members['fully'] && ! $this->unattributedRegisteredRelation) {
+                $relationships->markFullyResolved($fqcn);
             }
         }
 
@@ -1509,14 +1493,14 @@ class EloquentModelRelationshipScanner
     }
 
     /**
-     * The short name of a scanned class that no other scanned class shares, and which the
-     * scan read in full by the test markFullyResolved() applies, or null.
-     *
-     * @param  array<string, int>  $shortNameCounts  Scanned classes per folded short name.
+     * The fully qualified name of a scanned class the scan read in full by the test
+     * markFullyResolved() applies, or null. Returned under the folded key the registries
+     * use, so a related-model type matches the entry buildRegistries() wrote.
      */
-    private function fullyReadClassShortName(string $fqcn, array $shortNameCounts): ?string
+    private function fullyReadClassName(string $fqcn): ?string
     {
-        $declaration = $this->declarations[ClassHierarchyIndex::key($fqcn)] ?? null;
+        $key = ClassHierarchyIndex::key($fqcn);
+        $declaration = $this->declarations[$key] ?? null;
         if ($declaration === null ||
             $declaration['kind'] !== 'class' ||
             $this->unattributedRegisteredRelation ||
@@ -1524,9 +1508,7 @@ class EloquentModelRelationshipScanner
             return null;
         }
 
-        return ($shortNameCounts[ClassHierarchyIndex::key($declaration['short'])] ?? 0) === 1
-            ? $declaration['short']
-            : null;
+        return $key;
     }
 
     /**
@@ -1849,8 +1831,9 @@ class NPlusOneVisitor extends NodeVisitorAbstract
     private array $relationLoadedChecks = [];
 
     /**
-     * Short name of each enclosing class-like declaration, innermost last; null for an
-     * anonymous class, a trait, an interface or an enum.
+     * Fully qualified name of each enclosing class-like declaration, innermost last; null
+     * for an anonymous class, a trait, an interface or an enum. FQCN so self:: and static::
+     * inside App\Archive\Invoice do not look up relations filed under App\Models\Invoice.
      *
      * @var list<?string>
      */
@@ -1891,8 +1874,10 @@ class NPlusOneVisitor extends NodeVisitorAbstract
         // Pushed rather than assigned, so an anonymous class inside a method does not leave
         // its own (unnamed) scope behind for the rest of that method. Only a named class
         // answers for self:: and static::; in a trait they name whichever class uses it.
+        // Stored as the FQCN so a non-model that shares a short name with a model cannot
+        // inherit that model's relations through self:: or static::.
         if ($node instanceof Stmt\ClassLike) {
-            $this->classStack[] = $node instanceof Stmt\Class_ ? $node->name?->toString() : null;
+            $this->classStack[] = $node instanceof Stmt\Class_ ? $this->declarationFqn($node) : null;
         }
 
         // Feed every node to the model-variable scanner so it can infer variable

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `eloquent-n-plus-one` keys models by fully qualified name, so a non-model such as `App\Archive\Invoice` no longer inherits relations from `App\Models\Invoice` (#741)
+
 ## v1.27.0
 
 ### Changed

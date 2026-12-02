@@ -400,12 +400,14 @@ class ModelVariableScanner extends NodeVisitorAbstract
     }
 
     /**
-     * The short name a query rooted at $class types its result by, or null when the class
-     * is a facade or utility whose query-shaped methods return something other than models
-     * (`Cache::get()`, `DB::table()->get()`).
+     * The fully qualified name a query rooted at $class types its result by, or null when
+     * the class is a facade or utility whose query-shaped methods return something other
+     * than models (`Cache::get()`, `DB::table()->get()`).
      *
      * Resolved through the consumer's imports, so an aliased model is named by its class
-     * and a model that shares a facade's short name keeps its type.
+     * and a model that shares a facade's short name keeps its type. The FQCN is what the
+     * relationship registries key by, so `App\Archive\Invoice` does not inherit relations
+     * declared on `App\Models\Invoice`.
      */
     private function modelClassName(Node\Name $class): ?string
     {
@@ -413,7 +415,7 @@ class ModelVariableScanner extends NodeVisitorAbstract
             return null;
         }
 
-        return $this->lastSegment($this->resolvedClassFqn($class));
+        return $this->resolvedClassFqn($class);
     }
 
     protected function resolvedClassFqn(Node\Name $class): string

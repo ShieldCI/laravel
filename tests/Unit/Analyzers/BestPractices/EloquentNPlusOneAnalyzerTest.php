@@ -6071,11 +6071,10 @@ PHP,
     }
 
     /**
-     * The lookup side only ever knows a model by its short name, so two classes sharing
-     * one are answered together. Judging an absent name would then rest partly on a class
-     * the code never referred to, so neither is spoken for.
+     * Registries key by FQCN, so two models that share a short name are answered apart.
+     * App\Models\Product is read in full with no sku relation, so the column is not reported.
      */
-    public function test_shared_short_name_is_never_answered_conclusively(): void
+    public function test_shared_short_name_models_are_answered_by_fqcn(): void
     {
         $tempDir = $this->createTempDirectory([
             'app/Models/Product.php' => <<<'PHP'
@@ -6121,10 +6120,144 @@ PHP,
         $analyzer->setBasePath($tempDir);
         $analyzer->setPaths(['app']);
 
-        $result = $analyzer->analyze();
+        $this->assertPassed($analyzer->analyze());
+    }
 
-        $this->assertWarning($result);
-        $this->assertHasIssueContaining('sku', $result);
+    /**
+     * A non-model that shares a model's short name must not inherit that model's relations,
+     * whether the query is typed through an import or through self:: / static:: inside the
+     * non-model itself (#741).
+     *
+     * @dataProvider nonModelSharingModelShortNameProvider
+     */
+    #[DataProvider('nonModelSharingModelShortNameProvider')]
+    public function test_non_model_sharing_a_model_short_name_does_not_inherit_relations(
+        string $archiveInvoice,
+        string $consumer,
+    ): void {
+        $tempDir = $this->createTempDirectory([
+            'app/Models/Invoice.php' => <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+
+class Invoice extends Model
+{
+    public function customer(): BelongsTo
+    {
+        return $this->belongsTo(Customer::class);
+    }
+}
+PHP,
+            'app/Archive/Record.php' => <<<'PHP'
+<?php
+
+namespace App\Archive;
+
+class Record {}
+PHP,
+            'app/Archive/Invoice.php' => $archiveInvoice,
+            'app/Http/Controllers/ArchiveController.php' => $consumer,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function nonModelSharingModelShortNameProvider(): array
+    {
+        $emptyConsumer = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class ArchiveController
+{
+    public function index(): void
+    {
+    }
+}
+PHP;
+
+        return [
+            'imported non-model query' => [
+                <<<'PHP'
+<?php
+
+namespace App\Archive;
+
+class Invoice extends Record {}
+PHP,
+                <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Archive\Invoice;
+
+class ArchiveController
+{
+    public function index()
+    {
+        $invoices = Invoice::all();
+
+        foreach ($invoices as $invoice) {
+            echo $invoice->customer->name;
+        }
+    }
+}
+PHP,
+            ],
+            'self:: inside the non-model' => [
+                <<<'PHP'
+<?php
+
+namespace App\Archive;
+
+class Invoice extends Record
+{
+    public static function dump(): void
+    {
+        $invoices = self::all();
+
+        foreach ($invoices as $invoice) {
+            echo $invoice->customer->name;
+        }
+    }
+}
+PHP,
+                $emptyConsumer,
+            ],
+            'static:: inside the non-model' => [
+                <<<'PHP'
+<?php
+
+namespace App\Archive;
+
+class Invoice extends Record
+{
+    public static function dump(): void
+    {
+        $invoices = static::all();
+
+        foreach ($invoices as $invoice) {
+            echo $invoice->customer->name;
+        }
+    }
+}
+PHP,
+                $emptyConsumer,
+            ],
+        ];
     }
 
     /**
@@ -6717,11 +6850,11 @@ PHP,
     }
 
     /**
-     * Once the lookup ignores case, `Product` and `PRODUCT` are one name to it, so two classes
-     * spelled that way share an entry exactly as two spelled alike do. Neither may be read
-     * conclusively, or an absent name would be judged partly on a class the code never meant.
+     * Registries key by folded FQCN, so `App\Models\Product` and `App\Legacy\PRODUCT` stay
+     * apart even though their short names differ only in case. The queried model is read in
+     * full with no sku relation, so the column is not reported.
      */
-    public function test_short_names_differing_only_in_case_are_never_answered_conclusively(): void
+    public function test_short_names_differing_only_in_case_are_answered_by_fqcn(): void
     {
         $tempDir = $this->createTempDirectory([
             'app/Models/Product.php' => <<<'PHP'
@@ -6767,10 +6900,7 @@ PHP,
         $analyzer->setBasePath($tempDir);
         $analyzer->setPaths(['app']);
 
-        $result = $analyzer->analyze();
-
-        $this->assertWarning($result);
-        $this->assertHasIssueContaining('sku', $result);
+        $this->assertPassed($analyzer->analyze());
     }
 
     /**

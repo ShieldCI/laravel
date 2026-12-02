@@ -1,5 +1,55 @@
 # Changelog
 
+## v1.28.0
+
+### Changed
+- `shield:analyze` keeps a fully suppressed result whose check was incomplete a warning instead of a pass, such as an unverified Content-Security-Policy in `xss-vulnerabilities` (#806)
+- `phpstan` and `collection-call-optimization` report an error instead of passing when every finding of an incomplete run is suppressed, which fails a default `fail_on: high` build (#806)
+- `mass-assignment-vulnerabilities` grades `updateOrCreate()` given `except()` and `all()` Critical instead of High, so its finding rehashes and a baselined one fails a default `fail_on: high` build (#809)
+- `frontend-vulnerable-dependencies` audits a pnpm project with `pnpm audit`, so its Medium missing-lock-file finding becomes the advisories found, which can fail a default `fail_on: high` build (#827)
+- `authentication-authorization` reads a route excluding `Authenticate::class` from a controller with constructor `auth` as an opt-out, so its Critical finding becomes a Medium `Auth::user()` finding (#858)
+
+### Fixed
+- `authentication-authorization` credits `auth` in a middleware group a controller lists in `middleware()` or applies in its constructor (#840)
+- `authentication-authorization` credits `auth` a service provider adds to a middleware group, such as through `Route::middlewareGroup()` (#840)
+- `authentication-authorization` credits `auth` appended or prepended to the `web` or `api` group in `bootstrap/app.php` (#840)
+- `authentication-authorization` credits a middleware group holding authorization middleware such as `can:`, `role:` or `permission:` (#840)
+- `authentication-authorization` reports routes in a group whose `auth` is later removed, replaced or changed unreadably, which fails a default `fail_on: high` build (#840)
+- `authentication-authorization` applies a route file's registration middleware from another route file, a `$router` group or a namespaced, returned or assigned `require` (#847)
+- `authentication-authorization` keeps a route file's registration `auth` beside an exclusion of other middleware, such as `withoutMiddleware('throttle')` (#847)
+- `authentication-authorization` credits a route file every load of which authenticates, even under different guards (#847)
+- `authentication-authorization` reads the `bootstrap/app.php` configurator when `Illuminate\Foundation\Application` is imported under an alias (#847)
+- `authentication-authorization` credits `Authenticate::class`, its subclasses and their aliases in a controller's constructor `middleware()` or `HasMiddleware` list (#858)
+- `authentication-authorization` credits `AuthenticateWithBasicAuth` given with parameters in a controller's middleware, through a subclass, an alias or the class name as a string (#858)
+- `authentication-authorization` credits each constructor `middleware()` call for the methods its `only()` or `except()` covers, or when that list cannot be read (#858)
+- `authentication-authorization` treats a route excluding `Authenticate::class`, or `auth` in its `excluded_middleware`, as an opt-out like `withoutMiddleware('auth')` (#858)
+- `authentication-authorization` credits a registrar's `auth` to routes registered on it through nested group closures (#856)
+- `authentication-authorization` reports routes registered through nested group closures on a registrar without `auth`, which fails a default `fail_on: high` build (#856)
+- `config-outside-config` no longer reports a kebab-case or snake_case identifier, such as a slug holding a year, as a hardcoded API key (#819)
+- `config-outside-config` no longer reports a SHA-224 or SHA-384 digest, a `sha384-` integrity value or a digest ending in a newline as a hardcoded API key (#819)
+- `config-outside-config` reads `excluded_domains` given as a separated string, and matches entries with a port, path, query, scheme, repeated wildcard or bare IPv6 address (#829)
+- `config-outside-config` reads `strict_url_detection` set to a string such as `'false'` or `'off'` as off (#829)
+- `frontend-vulnerable-dependencies` matches `ignored_advisories` against GHSA ids and npm advisory numbers, given as strings or integers (#820)
+- `frontend-vulnerable-dependencies` warns without an issue when `pnpm audit` cannot run or `pnpm-lock.yaml` misses a declared dependency, instead of reporting a missing lock file (#827)
+- `frontend-vulnerable-dependencies` recommends `pnpm install` beside `npm install` and `yarn install` when a project has no lock file (#827)
+- `frontend-vulnerable-dependencies` parses a large audit report instead of timing out, so its advisories are reported, which can fail a default `fail_on: high` build (#821)
+- `mass-assignment-vulnerabilities` reports request data passed to a model constructor or to `create()` on a query chain, which fails a default `fail_on: high` build (#809)
+- `mass-assignment-vulnerabilities` reports request data read through `json()`, `collect()` or `toArray()`, or merged with `array_merge()`, which fails a default `fail_on: high` build (#809)
+- `mass-assignment-vulnerabilities` reports every sink on a model named like a facade, such as `App\Models\Event`, which fails a default `fail_on: high` build (#809)
+- `mass-assignment-vulnerabilities` no longer reports request data limited to listed keys, such as `$request->all(['name'])` (#809)
+- `mass-assignment-vulnerabilities` no longer reports request data passed to a non-model class, such as `Validator::make()` (#809)
+- `mass-assignment-vulnerabilities` no longer reports `$guarded = []` on a model whose `$fillable` is listed through constants or inherited from a parent (#802)
+- `mass-assignment-vulnerabilities` no longer reports `$guarded = []` restated on a model extending a project `Pivot` base (#802)
+- `mass-assignment-vulnerabilities` no longer reports a sensitive field that a `$visible` or `$hidden` list built from constants keeps out of JSON (#802)
+- `mass-assignment-vulnerabilities` reports `$guarded` holding an empty constant, or beside an empty `$fillable` constant, which fails a default `fail_on: high` build (#802)
+- `mass-assignment-vulnerabilities` reports at Medium a sensitive field that a `$hidden` constant leaves out (#802)
+- `mass-assignment-vulnerabilities` runs on projects that keep their models outside `app/Models` instead of being skipped, which fails a default `fail_on: high` build (#814)
+- `fillable-foreign-key` reads `#[Fillable]` imported under an alias, which fails a default `fail_on: high` build (#800)
+- `fillable-foreign-key` no longer reads a `#[Fillable]` attribute that is not Eloquent's, or arguments Eloquent drops after a leading array (#800, #802)
+- `fillable-foreign-key` reads a `$fillable` or `#[Fillable]` list held in or spreading the model's own constant, which fails a default `fail_on: high` build (#802)
+- `eloquent-n-plus-one` no longer reports a column that `#[Fillable]` lists through the model's own constant (#802)
+- `shield:baseline` no longer adds an analyzer that warned without an issue to `dont_report`, so its later findings still count under `--baseline` (#812)
+
 ## v1.27.0
 
 ### Changed

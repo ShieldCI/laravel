@@ -1969,14 +1969,16 @@ class BootstrapRouteParser
      * scope or an arrow function's in it, is the receiver of a route verb, or of a group()
      * whose value a statement drops, as group() returns the registrar, or the import of a
      * group callback, passed to a group(...) call on the router or on the registrar itself
-     * (see {@see self::groupCallbacks()}), that imports it by value and itself only
+     * (see {@see self::groupCallbacksInScope()}), that imports it by value and itself only
      * registers on it.
      * A nested closure importing it otherwise, or anything that may read or write variables
      * the closure does not name, such as a require or include, eval(), a variable variable,
      * extract(), compact() or get_defined_vars(), makes it false.
      *
      * With $callback, the closure is a group callback, whose first parameter, taken by value
-     * and written nowhere in it, holds the router Laravel calls it with.
+     * and written nowhere in it, holds the router Laravel calls it with. A variable assigned
+     * the router in the closure, such as $r = app('router'), is tracked the same way, so
+     * $r->group(...) counts as Route::group(...) does.
      */
     private function closureOnlyRegistersOn(Node\Expr\Closure $closure, string $name, bool $callback = false): bool
     {
@@ -1987,13 +1989,14 @@ class BootstrapRouteParser
             $routers[$first->var->name] = self::HOLDS_ROUTER;
         }
 
+        // Group callbacks nested in this scope, with router assignments read in order: a
+        // later $r->group(...) sees $r = app('router') above it
+        $callbacks = $this->groupCallbacksInScope($closure->stmts, $routers + [$name => self::HOLDS_REGISTRAR]);
+
         $registers = [];
-        $callbacks = [];
         $pending = $closure->stmts;
         while ($pending !== []) {
             $node = array_pop($pending);
-            // A group on the registrar itself, which the closure never writes when it only registers on it
-            $callbacks += $this->groupCallbacks($node, $routers + [$name => self::HOLDS_REGISTRAR]);
             if ($node instanceof Include_ || $node instanceof Node\Expr\Eval_
                 || ($node instanceof Node\Expr\Variable && ! is_string($node->name))
                 || ($node instanceof FuncCall && $this->isFunction($node, ['extract', 'compact', 'get_defined_vars', 'parse_str']))) {
@@ -2026,6 +2029,73 @@ class BootstrapRouteParser
         }
 
         return true;
+    }
+
+    /**
+     * The group callbacks among $statements, with variables that hold the router tracked in
+     * statement order as {@see self::walkRouteNode()} tracks them: a variable assigned the
+     * router, such as $r = app('router'), makes $r->group(...) a group call whose callback
+     * Laravel runs at once, as Route::group(...) is. Nested function bodies are left to
+     * {@see self::closureOnlyRegistersOn()} when it recurses.
+     *
+     * @param  array<Node>  $statements
+     * @param  array<string, mixed>  $routers
+     * @return array<int, true>
+     */
+    private function groupCallbacksInScope(array $statements, array $routers): array
+    {
+        $callbacks = [];
+        foreach ($statements as $statement) {
+            $this->collectGroupCallbacksInScope($statement, $routers, $callbacks);
+        }
+
+        return $callbacks;
+    }
+
+    /**
+     * @param  array<string, mixed>  $routers
+     * @param  array<int, true>  $callbacks
+     */
+    private function collectGroupCallbacksInScope(Node $node, array &$routers, array &$callbacks): void
+    {
+        if ($node instanceof Node\FunctionLike) {
+            return;
+        }
+
+        if ($node instanceof Node\Expr\Assign && $node->var instanceof Node\Expr\Variable && is_string($node->var->name)) {
+            // The value is evaluated before the write
+            $this->collectGroupCallbacksInScope($node->expr, $routers, $callbacks);
+            $routers[$node->var->name] = $this->routerHold($node->expr, $routers);
+
+            return;
+        }
+
+        foreach ($this->writtenVariables($node, $routers) as $variable) {
+            if (is_string($variable->name) && isset($routers[$variable->name])) {
+                $routers[$variable->name] = self::HOLDS_NAME;
+            }
+        }
+
+        $callbacks += $this->groupCallbacks($node, $routers);
+
+        if ($this->isGroupCall($node, $routers)) {
+            // The receiver chain and non-closure args; callback bodies are separate scopes
+            $children = [$node instanceof MethodCall ? $node->var : $node->class];
+            foreach ($node->getArgs() as $arg) {
+                if (! $arg->value instanceof Node\Expr\Closure && ! $arg->value instanceof Node\Expr\ArrowFunction) {
+                    $children[] = $arg->value;
+                }
+            }
+            foreach ($children as $child) {
+                $this->collectGroupCallbacksInScope($child, $routers, $callbacks);
+            }
+
+            return;
+        }
+
+        foreach ($this->childNodes($node) as $child) {
+            $this->collectGroupCallbacksInScope($child, $routers, $callbacks);
+        }
     }
 
     /**

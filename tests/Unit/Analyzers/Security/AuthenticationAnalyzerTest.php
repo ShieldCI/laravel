@@ -9664,13 +9664,20 @@ PHP);
         $group = 'Route group without authentication middleware';
         $post = 'POST closure route without authentication middleware';
         $onRegistrar = "\$admin = Route::middleware(%s);\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    %s\$admin->group(function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});";
+        $onAssignedRouter = "\$admin = Route::middleware(%s);\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    \$r = app('router');\n    %s\$r->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});";
 
         return [
             'a group callback parameter named $router' => ["\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function (\$router) use (\$admin) {\n    \$router->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});", []],
             'a group on the captured registrar' => [sprintf($onRegistrar, "'auth'", ''), []],
             'a group on the captured registrar, no auth' => [sprintf($onRegistrar, "'throttle'", ''), [$group, $post]],
+            // A variable assigned the router inside the outer callback is read as the callback parameter is
+            'a group on a variable assigned the router' => [sprintf($onAssignedRouter, "'auth'", ''), []],
+            'a group on a variable assigned the router, no auth' => [sprintf($onAssignedRouter, "'throttle'", ''), [$group, $post]],
+            'a group on a variable assigned resolve(Router::class)' => ["\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    \$r = resolve(\\Illuminate\\Routing\\Router::class);\n    \$r->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});", []],
+            'three levels, the middle group on a variable assigned the router' => ["\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    \$r = app('router');\n    \$r->group(['prefix' => 'b'], function () use (\$admin) {\n        Route::group(['prefix' => 'c'], function () use (\$admin) {\n            \$admin->post('/x', fn () => 1);\n        });\n    });\n});", []],
             // Controls, as on master
             'a $router variable holding something else' => ["\$admin = Route::middleware('auth');\nRoute::group([], function () use (\$admin) {\n    \$router = new \\App\\Support\\Deferred();\n    \$router->group([], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n    app()->instance('deferred', \$router);\n});\n\$admin->middleware('throttle');\napp('deferred')->run();", [$group]],
+            'a variable reassigned away from the router before its group' => [sprintf($onAssignedRouter, "'throttle'", "\$r = collect();\n    ")."\n\$admin->post('/y', fn () => 1);", [$group]],
             'the captured registrar reassigned before its group' => [sprintf($onRegistrar, "'auth'", "\$admin = Route::prefix('q');\n    "), [$group, $post]],
             'the captured registrar captured by reference by its group' => [str_replace('$admin->group(function () use ($admin)', '$admin->group(function () use (&$admin)', sprintf($onRegistrar, "'auth'", '')), [$group]],
         ];

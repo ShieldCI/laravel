@@ -16,6 +16,7 @@ use ShieldCI\Analyzers\Security\LoginThrottlingAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Severity;
+use ShieldCI\AnalyzersCore\Enums\Status;
 use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\Tests\AnalyzerTestCase;
 
@@ -6488,6 +6489,20 @@ PHP;
     }
 
     /**
+     * A route excluding auth in its action array under a registration giving auth opts out
+     * as one calling withoutMiddleware('auth') does: excluded_middleware is what it sets.
+     */
+    public function test_route_file_route_excluding_auth_in_its_action_array_opts_out_as_without_middleware_does(): void
+    {
+        $registration = self::authThenBeside('');
+        $route = "<?php\n\nuse App\\Http\\Controllers\\MemberController;\nuse Illuminate\\Support\\Facades\\Route;\n\n%s\n";
+
+        $fluent = $this->issueMessages($this->analyzeMembersRegistration($registration, sprintf($route, "Route::post('/members', [MemberController::class, 'store'])->withoutMiddleware(['auth']);")));
+        $this->assertNotContains('POST route without authentication middleware', $fluent);
+        $this->assertSame($fluent, $this->issueMessages($this->analyzeMembersRegistration($registration, sprintf($route, "Route::post('/members', ['uses' => MemberController::class.'@store', 'excluded_middleware' => ['auth']]);"))));
+    }
+
+    /**
      * @return array<string, array{0: array<string, string>, 1?: string}>
      */
     public static function nonAuthenticatingRouteFileRegistrationProvider(): array
@@ -6560,10 +6575,6 @@ PHP;
                 '',
                 "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },",
             )], "<?php\n\nuse App\\Http\\Controllers\\MemberController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware('auth')->group(function () {\n    Route::post('/members', [MemberController::class, 'store']);\n});\n"],
-            'then: auth, the route excluding it in its action array' => [['bootstrap/app.php' => self::bootstrapApp(
-                '',
-                "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },",
-            )], "<?php\n\nuse App\\Http\\Controllers\\MemberController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/members', ['uses' => MemberController::class.'@store', 'excluded_middleware' => ['auth']]);\n"],
             'then: auth, the route file excluding it in a group attribute array' => [['bootstrap/app.php' => self::bootstrapApp(
                 '',
                 "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },",
@@ -7829,11 +7840,11 @@ PHP);
         $this->assertPassed($result);
     }
 
-    public function test_without_middleware_on_the_authenticate_class_opts_nothing_out_of_a_route_without_auth(): void
+    public function test_without_middleware_on_the_authenticate_class_opts_a_route_without_auth_out_as_the_alias_does(): void
     {
         $result = $this->analyzeWebRoutes("use Illuminate\\Auth\\Middleware\\Authenticate;\n\nRoute::post('/ledgers', fn () => 1)->withoutMiddleware(Authenticate::class);");
 
-        $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($result));
+        $this->assertPassed($result);
     }
 
     /**
@@ -9033,7 +9044,7 @@ PHP);
         $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($result));
     }
 
-    public function test_reads_the_excluded_middleware_of_a_route_action_array(): void
+    public function test_an_action_array_excluding_auth_opts_the_route_out_as_without_middleware_does(): void
     {
         $members = "    public function store()\n    {\n        return \\Illuminate\\Support\\Facades\\Auth::user()->id;\n    }\n";
 
@@ -9042,11 +9053,7 @@ PHP);
             'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('auth')->group(function () {\n    Route::post('/pads', ['excluded_middleware' => ['auth'], 'uses' => 'App\\Http\\Controllers\\PadController@store']);\n});\n",
         ]);
 
-        $this->assertSame([
-            'POST route without authentication middleware',
-            'Sensitive method PadController::store() without authentication check',
-            'Unsafe Auth::user() usage without null check',
-        ], $this->issueMessages($result));
+        $this->assertSame(['Unsafe Auth::user() usage without null check'], $this->issueMessages($result));
     }
 
     /**
@@ -9097,8 +9104,6 @@ PHP);
     {
         return [
             'group excludes the class' => ["Route::withoutMiddleware(Authenticate::class)->group(function () {\n    Route::post('/orders', [OrderController::class, 'create']);\n});"],
-            'route excludes the class' => ["Route::post('/orders', [OrderController::class, 'create'])->withoutMiddleware(Authenticate::class);"],
-            'action array excludes the class' => ["Route::post('/orders', ['excluded_middleware' => Authenticate::class, 'uses' => 'App\\Http\\Controllers\\OrderController@create']);"],
         ];
     }
 
@@ -9120,6 +9125,37 @@ PHP);
         $this->assertHasIssueContaining('POST route without authentication middleware', $result);
         $this->assertHasIssueContaining('Sensitive method OrderController::create() without authentication check', $result);
         $this->assertHasIssueContaining('Unsafe Auth::user() usage without null check', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function authenticateClassRouteOptOutProvider(): array
+    {
+        return [
+            'route excludes the class' => ["Route::post('/orders', [OrderController::class, 'create'])->withoutMiddleware(Authenticate::class);"],
+            'action array excludes the class' => ["Route::post('/orders', ['excluded_middleware' => Authenticate::class, 'uses' => 'App\\Http\\Controllers\\OrderController@create']);"],
+        ];
+    }
+
+    /**
+     * @dataProvider authenticateClassRouteOptOutProvider
+     */
+    #[DataProvider('authenticateClassRouteOptOutProvider')]
+    public function test_route_opting_out_with_the_authenticate_class_leaves_only_the_auth_user_finding(string $routes): void
+    {
+        $result = $this->analyzeFiles([
+            'app/Http/Controllers/OrderController.php' => $this->orderController(
+                "    public static function middleware(): array { return ['auth']; }\n",
+                'use Illuminate\\Routing\\Controllers\\HasMiddleware;',
+                ' implements HasMiddleware',
+            ),
+            'routes/web.php' => $this->orderRoutes($routes),
+        ]);
+
+        // An explicit opt-out, as withoutMiddleware('auth') is: the route and the method are
+        // public, and the user may be null in create()
+        $this->assertSame(['Unsafe Auth::user() usage without null check'], $this->issueMessages($result));
     }
 
     public function test_route_excluding_the_authenticate_class_is_not_covered_by_constructor_auth(): void
@@ -9410,7 +9446,6 @@ PHP);
         return [
             'group excluding the class' => [[], "Route::middleware('auth')->withoutMiddleware(Authenticate::class)->group(function () {\n    Route::post('/orders', fn () => 1);\n});"],
             'nested group excluding the class' => [[], "Route::middleware('auth')->group(function () {\n    Route::withoutMiddleware(Authenticate::class)->group(function () {\n        Route::post('/orders', fn () => 1);\n    });\n});"],
-            'action array excluding the class' => [[], "Route::middleware('auth')->group(function () {\n    Route::post('/orders', ['excluded_middleware' => [Authenticate::class], 'uses' => fn () => 1]);\n});"],
             'group attribute array excluding the class' => [[], "Route::group(['middleware' => 'auth', 'excluded_middleware' => Authenticate::class], function () {\n    Route::post('/orders', fn () => 1);\n});"],
             'alias of an app subclass, excluding the framework class' => [[...$subclass, ...$kernel], "Route::middleware('auth')->withoutMiddleware(Authenticate::class)->group(function () {\n    Route::post('/orders', fn () => 1);\n});"],
         ];
@@ -9427,6 +9462,11 @@ PHP);
         $result = $this->analyzeFiles([...$files, 'routes/web.php' => $this->orderRoutes($routes)]);
 
         $this->assertNotSame([], array_filter($this->issueMessages($result), fn (string $message): bool => str_contains($message, 'route without authentication middleware')));
+    }
+
+    public function test_an_action_array_excluding_the_authenticate_class_in_an_auth_group_opts_the_route_out(): void
+    {
+        $this->assertPassed($this->analyzeFiles(['routes/web.php' => $this->orderRoutes("Route::middleware('auth')->group(function () {\n    Route::post('/orders', ['excluded_middleware' => [Authenticate::class], 'uses' => fn () => 1]);\n});")]));
     }
 
     /**
@@ -9829,6 +9869,843 @@ PHP);
             'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware(['web', 'auth'])->group(base_path('routes/ledgers.php'));\n        },"),
             'routes/ledgers.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
         ]));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function parentControllerMiddlewareCoversProvider(): array
+    {
+        return [
+            'parent constructor, child without a constructor' => [
+                "    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n",
+                '',
+                '',
+            ],
+            'parent constructor, child constructor calling parent::__construct()' => [
+                "    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n",
+                "    public function __construct()\n    {\n        parent::__construct();\n    }\n",
+                '',
+            ],
+            'parent HasMiddleware list, child without its own' => [
+                "    public static function middleware(): array\n    {\n        return ['auth'];\n    }\n",
+                '',
+                ' implements HasMiddleware',
+            ],
+        ];
+    }
+
+    /**
+     * Only the middleware a controller registers itself credits it, as master reads it: a
+     * parent's constructor or HasMiddleware list is not read.
+     *
+     * @dataProvider parentControllerMiddlewareCoversProvider
+     */
+    #[DataProvider('parentControllerMiddlewareCoversProvider')]
+    public function test_parent_controller_middleware_gives_the_child_no_credit(string $parentMembers, string $childMembers, string $implements): void
+    {
+        $result = $this->analyzeFiles($this->kioskFiles($parentMembers, $childMembers, $implements));
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method KioskController::store() without authentication check', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function separateConstructorMiddlewareCallsProvider(): array
+    {
+        return [
+            'the covering call second' => ["        \$this->middleware('auth')->only('index');\n        \$this->middleware('auth')->only('store');\n"],
+            'the covering call first' => ["        \$this->middleware('auth')->only('store');\n        \$this->middleware('auth')->only('index');\n"],
+            'after a call whose list cannot be read' => ["        \$this->middleware('auth')->only(\$this->guarded);\n        \$this->middleware('auth')->only('store');\n"],
+            'after another middleware' => ["        \$this->middleware('throttle:6,1');\n        \$this->middleware('auth', ['only' => ['store']]);\n"],
+        ];
+    }
+
+    /**
+     * Each $this->middleware() call registers its own middleware and options
+     * (Controller::middleware()), and any one covering the method is enough.
+     *
+     * @dataProvider separateConstructorMiddlewareCallsProvider
+     */
+    #[DataProvider('separateConstructorMiddlewareCallsProvider')]
+    public function test_each_constructor_middleware_call_covers_its_own_methods(string $calls): void
+    {
+        $this->assertPassed($this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n{$calls}    }\n")));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function separateConstructorMiddlewareCallsKeepProvider(): array
+    {
+        return [
+            'neither call covering the method' => ["        \$this->middleware('auth')->only('index');\n        \$this->middleware('auth')->only('show');\n"],
+            'the only call covering it cannot be read' => ["        \$this->middleware('auth')->only('index');\n        \$this->middleware('auth')->only(\$this->guarded);\n"],
+            'the method excluded from both' => ["        \$this->middleware('auth')->except('store');\n        \$this->middleware('auth:api')->except(['store']);\n"],
+        ];
+    }
+
+    /**
+     * @dataProvider separateConstructorMiddlewareCallsKeepProvider
+     */
+    #[DataProvider('separateConstructorMiddlewareCallsKeepProvider')]
+    public function test_constructor_middleware_calls_none_of_which_covers_the_method_report_it(string $calls): void
+    {
+        $result = $this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n{$calls}    }\n"));
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function constructorAuthenticateClassProvider(): array
+    {
+        return [
+            'the imported class' => ['Authenticate::class'],
+            'the fully qualified class' => ['\\Illuminate\\Auth\\Middleware\\Authenticate::class'],
+            'the class with a guard' => ["Authenticate::class.':web'"],
+            'the class in a list' => ["['throttle:6,1', Authenticate::class]"],
+            'the basic auth class' => ['\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class'],
+            'the class, limited to the method' => ["Authenticate::class.':web', ['only' => ['store']]"],
+        ];
+    }
+
+    /**
+     * $this->middleware() given the Authenticate class runs it as the auth alias does.
+     *
+     * @dataProvider constructorAuthenticateClassProvider
+     */
+    #[DataProvider('constructorAuthenticateClassProvider')]
+    public function test_constructor_middleware_given_the_authenticate_class_counts_as_auth(string $argument): void
+    {
+        $this->assertPassed($this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware({$argument});\n    }\n")));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function constructorOtherClassProvider(): array
+    {
+        return [
+            'another framework class' => ['\\Illuminate\\Routing\\Middleware\\ThrottleRequests::class'],
+            'another class with parameters' => ["\\Illuminate\\Routing\\Middleware\\ThrottleRequests::class.':6,1'"],
+        ];
+    }
+
+    /**
+     * @dataProvider constructorOtherClassProvider
+     */
+    #[DataProvider('constructorOtherClassProvider')]
+    public function test_constructor_middleware_given_another_class_is_not_auth(string $argument): void
+    {
+        $result = $this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware({$argument});\n    }\n"));
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method ParcelController::store() without authentication check', $result);
+    }
+
+    public function test_constructor_middleware_given_the_authenticate_class_for_another_method_does_not_credit_the_route(): void
+    {
+        $result = $this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware(Authenticate::class, ['only' => ['index']]);\n    }\n"));
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function authenticateClassOptOutParityProvider(): array
+    {
+        $listed = "    public static function middleware(): array\n    {\n        return ['auth'];\n    }\n";
+        $constructor = "    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n";
+
+        return [
+            'route exclusion, HasMiddleware auth' => [$listed, "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(%s);"],
+            'route exclusion, constructor auth' => [$constructor, "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(%s);"],
+            'registrar exclusion, HasMiddleware auth' => [$listed, "Route::withoutMiddleware(%s)->post('/parcels', [ParcelController::class, 'store']);"],
+            'route exclusion, auth group' => ['', "Route::middleware('auth')->group(function () {\n    Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(%s);\n});"],
+            'route exclusion, no auth anywhere' => ['', "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(%s);"],
+            'closure route exclusion, no auth anywhere' => ['', "Route::post('/parcels', fn () => 1)->withoutMiddleware(%s);"],
+            'group exclusion, HasMiddleware auth' => [$listed, "Route::withoutMiddleware(%s)->group(function () {\n    Route::post('/parcels', [ParcelController::class, 'store']);\n});"],
+        ];
+    }
+
+    /**
+     * withoutMiddleware() given the Authenticate class, in any form, is read as given the
+     * auth alias, wherever the route's auth comes from or when it has none.
+     *
+     * @dataProvider authenticateClassOptOutParityProvider
+     */
+    #[DataProvider('authenticateClassOptOutParityProvider')]
+    public function test_excluding_the_authenticate_class_from_a_route_reads_as_excluding_the_alias(string $members, string $routes): void
+    {
+        $alias = $this->issueMessages($this->analyzeFiles($this->parcelFiles($members, sprintf($routes, "'auth'"))));
+
+        foreach (['Authenticate::class', "Authenticate::class.':web'", '\\Illuminate\\Auth\\Middleware\\Authenticate::class', "['throttle:6,1', Authenticate::class]"] as $class) {
+            $this->assertSame($alias, $this->issueMessages($this->analyzeFiles($this->parcelFiles($members, sprintf($routes, $class)))), $class);
+        }
+    }
+
+    public function test_excluding_another_class_from_a_route_without_auth_opts_nothing_out(): void
+    {
+        $result = $this->analyzeFiles($this->parcelFiles('', "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(\\Illuminate\\Routing\\Middleware\\ThrottleRequests::class);"));
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method ParcelController::store() without authentication check', $result);
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function authenticateClassOptOutAuthUserProvider(): array
+    {
+        return [
+            'the controller constructor' => [false],
+        ];
+    }
+
+    /**
+     * A route excluding the Authenticate class reaches its method without auth, as one
+     * excluding the alias does, so the constructor's auth no longer covers Auth::user().
+     *
+     * @dataProvider authenticateClassOptOutAuthUserProvider
+     */
+    #[DataProvider('authenticateClassOptOutAuthUserProvider')]
+    public function test_excluding_the_authenticate_class_leaves_auth_user_unchecked_as_the_alias_does(bool $inherited): void
+    {
+        $constructor = "    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n";
+        $files = function (string $excluded) use ($constructor, $inherited): array {
+            $files = $this->kioskFiles($inherited ? $constructor : '', $inherited ? '' : $constructor, '');
+            $files['app/Http/Controllers/KioskController.php'] = str_replace('        return 1;', '        return \\Illuminate\\Support\\Facades\\Auth::user()->id;', $files['app/Http/Controllers/KioskController.php']);
+            $files['routes/web.php'] = str_replace("'store']);", "'store'])->withoutMiddleware({$excluded});", $files['routes/web.php']);
+
+            return $files;
+        };
+
+        $alias = $this->issueMessages($this->analyzeFiles($files("'auth'")));
+        $this->assertSame(['Unsafe Auth::user() usage without null check'], $alias);
+        foreach (['\\Illuminate\\Auth\\Middleware\\Authenticate::class', "\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web'"] as $class) {
+            $this->assertSame($alias, $this->issueMessages($this->analyzeFiles($files($class))), $class);
+        }
+    }
+
+    public function test_a_has_middleware_controller_keeps_its_own_constructor_auth_as_master_read_it(): void
+    {
+        $this->assertPassed($this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n\n    public static function middleware(): array\n    {\n        return ['throttle:6,1'];\n    }\n")));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function appAuthenticateSubclassProvider(): array
+    {
+        return [
+            'constructor middleware' => ["    public function __construct()\n    {\n        \$this->middleware(\\App\\Http\\Middleware\\Authenticate::class);\n    }\n"],
+            'constructor middleware with a guard' => ["    public function __construct()\n    {\n        \$this->middleware(\\App\\Http\\Middleware\\Authenticate::class.':web');\n    }\n"],
+            'HasMiddleware list' => ["    public static function middleware(): array\n    {\n        return [\\App\\Http\\Middleware\\Authenticate::class];\n    }\n"],
+        ];
+    }
+
+    /**
+     * An App\ class extending Authenticate, the stock Laravel 9 and 10 middleware, counts
+     * as auth in a controller as it does on a route.
+     *
+     * @dataProvider appAuthenticateSubclassProvider
+     */
+    #[DataProvider('appAuthenticateSubclassProvider')]
+    public function test_controller_middleware_naming_an_app_authenticate_subclass_counts_as_auth(string $members): void
+    {
+        $this->assertPassed($this->analyzeFiles([
+            ...$this->parcelFiles($members),
+            'app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nuse Illuminate\\Auth\\Middleware\\Authenticate as Middleware;\n\nclass Authenticate extends Middleware\n{\n}\n",
+        ]));
+    }
+
+    public function test_controller_middleware_naming_an_app_class_that_authenticates_its_own_way_is_not_auth(): void
+    {
+        $result = $this->analyzeFiles([
+            ...$this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware(\\App\\Http\\Middleware\\Authenticate::class);\n    }\n"),
+            'app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nuse Illuminate\\Auth\\Middleware\\Authenticate as Middleware;\n\nclass Authenticate extends Middleware\n{\n    public function handle(\$request, \\Closure \$next, ...\$guards)\n    {\n        return \$next(\$request);\n    }\n}\n",
+        ]);
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function actionArrayExclusionProvider(): array
+    {
+        return [
+            'the alias, no auth' => ['', "'auth'"],
+            'the class, no auth' => ['', 'Authenticate::class'],
+            'the alias, constructor auth' => ["    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n", "'auth'"],
+            'the class list, constructor auth' => ["    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n", '[Authenticate::class]'],
+            'another class, no auth' => ['', '\\Illuminate\\Routing\\Middleware\\ThrottleRequests::class'],
+        ];
+    }
+
+    /**
+     * An action array's excluded_middleware is what withoutMiddleware() sets
+     * (Route::withoutMiddleware()), read as the same opt-out.
+     *
+     * @dataProvider actionArrayExclusionProvider
+     */
+    #[DataProvider('actionArrayExclusionProvider')]
+    public function test_an_action_array_exclusion_reads_as_without_middleware(string $members, string $excluded): void
+    {
+        $fluent = $this->issueMessages($this->analyzeFiles($this->parcelFiles($members, "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware({$excluded});")));
+
+        $this->assertSame($fluent, $this->issueMessages($this->analyzeFiles($this->parcelFiles($members, "Route::post('/parcels', ['excluded_middleware' => {$excluded}, 'uses' => 'App\\\\Http\\\\Controllers\\\\ParcelController@store']);"))));
+    }
+
+    /**
+     * Controller::middleware() takes the middleware in its first argument only, so Laravel
+     * never runs auth named in its options. Master credited auth named in any argument, and
+     * that reading is kept deliberately, so this change removes no credit master gave.
+     */
+    public function test_constructor_middleware_naming_auth_in_a_later_argument_is_credited_as_master_read_it(): void
+    {
+        $this->assertPassed($this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware('throttle:6,1', ['auth']);\n    }\n")));
+    }
+
+    public function test_constructor_middleware_naming_no_auth_in_any_argument_is_not_credited(): void
+    {
+        $result = $this->analyzeFiles($this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware('throttle:6,1', ['only' => ['store']]);\n    }\n"));
+
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function constructorMiddlewareAliasProvider(): array
+    {
+        return [
+            'an alias of an Authenticate subclass' => ["<?php\n\nnamespace App\\Http\\Middleware;\n\nuse Illuminate\\Auth\\Middleware\\Authenticate as Middleware;\n\nclass Gate extends Middleware\n{\n}\n", true],
+            'an alias of another class' => ["<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Gate\n{\n    public function handle(\$request, \\Closure \$next)\n    {\n        return \$next(\$request);\n    }\n}\n", false],
+        ];
+    }
+
+    /**
+     * Constructor middleware given an alias reads as the class the alias resolves to, as a
+     * route's does.
+     *
+     * @dataProvider constructorMiddlewareAliasProvider
+     */
+    #[DataProvider('constructorMiddlewareAliasProvider')]
+    public function test_constructor_middleware_alias_reads_as_the_class_it_resolves_to(string $middleware, bool $covered): void
+    {
+        $result = $this->analyzeFiles([
+            ...$this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware('member');\n    }\n"),
+            'app/Http/Middleware/Gate.php' => $middleware,
+            'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareAliases = [\n        'member' => \\App\\Http\\Middleware\\Gate::class,\n    ];\n}\n",
+        ]);
+
+        if ($covered) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function middlewareListReturnsProvider(): array
+    {
+        return [
+            'a later return master reads' => ["        return [new Middleware(Authenticate::class.':web', only: ['index'])];\n        return ['auth'];\n"],
+            'a single return' => ["        return ['auth'];\n"],
+        ];
+    }
+
+    /**
+     * A middleware() list is credited when master's reading or this one credits it: master
+     * passes over a return it reads as listing no auth for a later one.
+     *
+     * @dataProvider middlewareListReturnsProvider
+     */
+    #[DataProvider('middlewareListReturnsProvider')]
+    public function test_a_middleware_list_master_credits_stays_credited(string $returns): void
+    {
+        $files = $this->parcelFiles("    public static function middleware(): array\n    {\n{$returns}    }\n");
+        $files['app/Http/Controllers/ParcelController.php'] = str_replace('use Illuminate\\Routing\\Controllers\\HasMiddleware;', "use Illuminate\\Routing\\Controllers\\HasMiddleware;\nuse Illuminate\\Routing\\Controllers\\Middleware;", $files['app/Http/Controllers/ParcelController.php']);
+
+        $this->assertPassed($this->analyzeFiles($files));
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function constructorMiddlewareReceiverProvider(): array
+    {
+        return [
+            'another object given the class' => ["    public function __construct(private \\Illuminate\\Routing\\Router \$router)\n    {\n        \$this->router->middleware(Authenticate::class);\n    }\n", false],
+            'the controller given the class' => ["    public function __construct()\n    {\n        \$this->middleware(Authenticate::class);\n    }\n", true],
+        ];
+    }
+
+    /**
+     * Only $this->middleware() registers controller middleware (Controller::middleware()).
+     *
+     * @dataProvider constructorMiddlewareReceiverProvider
+     */
+    #[DataProvider('constructorMiddlewareReceiverProvider')]
+    public function test_only_the_controllers_own_middleware_call_registers_middleware(string $members, bool $covered): void
+    {
+        $result = $this->analyzeFiles($this->parcelFiles($members));
+
+        if ($covered) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function keyedMiddlewareAliasProvider(): array
+    {
+        return [
+            'an alias of an Authenticate subclass before auth' => ["['staff' => ['only' => ['index']], 'auth' => []]", true],
+            'auth limited to another method' => ["['auth' => ['only' => ['index']]]", false],
+        ];
+    }
+
+    /**
+     * The keyed middleware() form, which Laravel never reads, is read as master reads it:
+     * an alias is not resolved, so one of an Authenticate subclass does not decide first.
+     *
+     * @dataProvider keyedMiddlewareAliasProvider
+     */
+    #[DataProvider('keyedMiddlewareAliasProvider')]
+    public function test_a_keyed_middleware_alias_is_read_as_master_read_it(string $list, bool $covered): void
+    {
+        $files = $this->parcelFiles("    public function middleware()\n    {\n        return {$list};\n    }\n");
+        $files['app/Http/Controllers/ParcelController.php'] = str_replace("    public function store()\n    {\n        return 1;", "    public function store()\n    {\n        return \\Illuminate\\Support\\Facades\\Auth::user()->id;", $files['app/Http/Controllers/ParcelController.php']);
+        $files['app/Http/Middleware/StaffAuth.php'] = "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass StaffAuth extends \\Illuminate\\Auth\\Middleware\\Authenticate\n{\n}\n";
+        $files['app/Http/Kernel.php'] = "<?php\n\nnamespace App\\Http;\n\nclass Kernel extends \\Illuminate\\Foundation\\Http\\Kernel\n{\n    protected \$middlewareAliases = [\n        'staff' => \\App\\Http\\Middleware\\StaffAuth::class,\n    ];\n}\n";
+        $messages = $this->issueMessages($this->analyzeFiles($files));
+
+        $this->assertSame($covered, ! in_array('Sensitive method ParcelController::store() without authentication check', $messages, true), implode(', ', $messages));
+        $this->assertSame($covered, ! in_array('Unsafe Auth::user() usage without null check', $messages, true), implode(', ', $messages));
+    }
+
+    /**
+     * @return array<string, array{string, string, list<string>}>
+     */
+    public static function subclassExclusionProvider(): array
+    {
+        $constructor = "    public function __construct()\n    {\n        \$this->middleware('auth');\n    }\n";
+
+        return [
+            'an Authenticate subclass, constructor auth' => [$constructor, "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(\\App\\Http\\Middleware\\StaffAuth::class);", ['POST route without authentication middleware']],
+            'the Authenticate class, constructor auth' => [$constructor, "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(Authenticate::class);", ['Unsafe Auth::user() usage without null check']],
+            'an Authenticate subclass in an auth group' => ['', "Route::middleware('auth')->group(function () {\n    Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware(\\App\\Http\\Middleware\\StaffAuth::class);\n});", []],
+        ];
+    }
+
+    /**
+     * Excluding a class that only extends Authenticate keeps the framework class itself, so
+     * it is read as master reads it; only the framework class is an opt-out wherever the
+     * alias is.
+     *
+     * @dataProvider subclassExclusionProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('subclassExclusionProvider')]
+    public function test_excluding_an_authenticate_subclass_is_read_as_master_read_it(string $members, string $routes, array $expected): void
+    {
+        $files = $this->parcelFiles($members, $routes);
+        $files['app/Http/Controllers/ParcelController.php'] = str_replace("    public function store()\n    {\n        return 1;", "    public function store()\n    {\n        return \\Illuminate\\Support\\Facades\\Auth::user()->id;", $files['app/Http/Controllers/ParcelController.php']);
+        $files['app/Http/Middleware/StaffAuth.php'] = "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass StaffAuth extends \\Illuminate\\Auth\\Middleware\\Authenticate\n{\n}\n";
+
+        $this->assertSame($expected, $this->issueMessages($this->analyzeFiles($files)));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function groupSharingAnAliasNameProvider(): array
+    {
+        $collision = "\$middleware->group('staff', ['web']);\n        \$middleware->alias(['staff' => \\Illuminate\\Auth\\Middleware\\Authenticate::class]);";
+        $constructor = "    public function __construct()\n    {\n        \$this->middleware(%s);\n    }\n";
+        $list = "    public static function middleware(): array\n    {\n        return [%s];\n    }\n";
+
+        return [
+            'constructor' => [$collision, sprintf($constructor, "'staff'"), false],
+            'constructor list' => [$collision, sprintf($constructor, "['web', 'staff']"), false],
+            'HasMiddleware list' => [$collision, sprintf($list, "'staff'"), false],
+            'HasMiddleware definition' => [$collision, sprintf($list, "new \\Illuminate\\Routing\\Controllers\\Middleware('staff')"), false],
+            'the alias alone' => ["\$middleware->alias(['staff' => \\Illuminate\\Auth\\Middleware\\Authenticate::class]);", sprintf($constructor, "'staff'"), true],
+            'a group with auth beside the alias' => ["\$middleware->group('staff', ['auth']);\n        \$middleware->alias(['staff' => \\Illuminate\\Auth\\Middleware\\Authenticate::class]);", sprintf($constructor, "'staff'"), true],
+        ];
+    }
+
+    /**
+     * MiddlewareNameResolver expands a group before it reads the alias map, so a name both
+     * a group and an alias name reads as the group.
+     *
+     * @dataProvider groupSharingAnAliasNameProvider
+     */
+    #[DataProvider('groupSharingAnAliasNameProvider')]
+    public function test_controller_middleware_naming_a_group_and_an_alias_reads_as_the_group(string $calls, string $members, bool $covered): void
+    {
+        $result = $this->analyzeFiles([
+            ...$this->parcelFiles($members),
+            'bootstrap/app.php' => self::configuredBootstrap($calls),
+        ]);
+
+        if ($covered) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        }
+    }
+
+    public function test_auth_user_behind_a_constructor_group_sharing_an_alias_name_is_reported(): void
+    {
+        $files = $this->parcelFiles("    public function __construct()\n    {\n        \$this->middleware('staff');\n    }\n", "Route::get('/parcels', [ParcelController::class, 'index']);");
+        $files['app/Http/Controllers/ParcelController.php'] = str_replace("    public function index()\n    {\n        return 1;", "    public function index()\n    {\n        return \\Illuminate\\Support\\Facades\\Auth::user()->id;", $files['app/Http/Controllers/ParcelController.php']);
+        $files['bootstrap/app.php'] = self::configuredBootstrap("\$middleware->group('staff', ['web']);\n        \$middleware->alias(['staff' => \\Illuminate\\Auth\\Middleware\\Authenticate::class]);");
+
+        $this->assertHasIssueContaining('Unsafe Auth::user() usage without null check', $this->analyzeFiles($files));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function authenticateSubclassTraitProvider(): array
+    {
+        $handle = "    public function handle(\$request, \\Closure \$next, ...\$guards)\n    {\n        return \$next(\$request);\n    }\n";
+        $other = "    public function guestMessage()\n    {\n        return 'Sign in';\n    }\n";
+        $constructor = "    public function __construct()\n    {\n        \$this->middleware(%s);\n    }\n";
+
+        return [
+            'constructor, a trait handle()' => [$handle, sprintf($constructor, '\\App\\Http\\Middleware\\Authenticate::class'), false],
+            'HasMiddleware list, a trait handle()' => [$handle, "    public static function middleware(): array\n    {\n        return [\\App\\Http\\Middleware\\Authenticate::class];\n    }\n", false],
+            'constructor alias, a trait handle()' => [$handle, sprintf($constructor, "'member'"), false],
+            'constructor, a trait without handle()' => [$other, sprintf($constructor, '\\App\\Http\\Middleware\\Authenticate::class'), true],
+        ];
+    }
+
+    /**
+     * An Authenticate subclass whose handle() comes from a trait may let guests through, so
+     * controller middleware naming it is not auth.
+     *
+     * @dataProvider authenticateSubclassTraitProvider
+     */
+    #[DataProvider('authenticateSubclassTraitProvider')]
+    public function test_controller_middleware_naming_an_authenticate_subclass_using_a_trait_handle_is_not_auth(string $traitMembers, string $members, bool $covered): void
+    {
+        $result = $this->analyzeFiles([
+            ...$this->parcelFiles($members),
+            ...self::authenticateSubclassUsingATrait($traitMembers),
+        ]);
+
+        if ($covered) {
+            $this->assertPassed($result);
+        } else {
+            $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        }
+    }
+
+    public function test_route_middleware_naming_an_authenticate_subclass_using_a_trait_handle_is_read_as_master_read_it(): void
+    {
+        $handle = "    public function handle(\$request, \\Closure \$next, ...\$guards)\n    {\n        return \$next(\$request);\n    }\n";
+
+        $this->assertPassed($this->analyzeFiles([
+            ...$this->parcelFiles('', "Route::post('/parcels', [ParcelController::class, 'store'])->middleware(\\App\\Http\\Middleware\\Authenticate::class);"),
+            ...self::authenticateSubclassUsingATrait($handle),
+        ]));
+    }
+
+    /**
+     * bootstrap/app.php running $calls on the Middleware configurator.
+     */
+    private static function configuredBootstrap(string $calls): string
+    {
+        return "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(web: __DIR__.'/../routes/web.php')\n    ->withMiddleware(function (Middleware \$middleware): void {\n        {$calls}\n    })\n    ->create();\n";
+    }
+
+    /**
+     * An App\Http\Middleware\Authenticate extending the framework's, using a LetsGuests trait
+     * with $traitMembers, and a Kernel aliasing member to it.
+     *
+     * @return array<string, string>
+     */
+    private static function authenticateSubclassUsingATrait(string $traitMembers): array
+    {
+        return [
+            'app/Http/Middleware/LetsGuests.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\ntrait LetsGuests\n{\n{$traitMembers}}\n",
+            'app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Authenticate extends \\Illuminate\\Auth\\Middleware\\Authenticate\n{\n    use LetsGuests;\n}\n",
+            'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareAliases = [\n        'member' => \\App\\Http\\Middleware\\Authenticate::class,\n    ];\n}\n",
+        ];
+    }
+
+    /**
+     * @return array<string, array{string, string, string, bool}>
+     */
+    public static function groupOfATraitHandleSubclassProvider(): array
+    {
+        return [
+            "its own constructor's second call naming the group" => ['', "    public function __construct()\n    {\n        \$this->middleware('auth')->only('index');\n        \$this->middleware('members')->only('store');\n    }\n", '', true],
+            "its own constructor's first call naming the group" => ['', "    public function __construct()\n    {\n        \$this->middleware('members');\n    }\n", '', true],
+            'the route naming the group' => ['', '', 'route', true],
+        ];
+    }
+
+    /**
+     * A group whose only auth member is an Authenticate subclass taking handle() from a trait
+     * is read in each constructor call as master reads that call on its own, which credits it,
+     * and on a route as master reads it.
+     *
+     * @dataProvider groupOfATraitHandleSubclassProvider
+     */
+    #[DataProvider('groupOfATraitHandleSubclassProvider')]
+    public function test_a_group_of_an_authenticate_subclass_using_a_trait_handle_is_read_as_the_subclass(string $parentMembers, string $childMembers, string $implements, bool $covered): void
+    {
+        $handle = "    public function handle(\$request, \\Closure \$next, ...\$guards)\n    {\n        return \$next(\$request);\n    }\n";
+        $files = [...$this->kioskFiles($parentMembers, $childMembers, $implements === 'route' ? '' : $implements), ...self::authenticateSubclassUsingATrait($handle)];
+        if ($implements === 'route') {
+            $files['routes/web.php'] = str_replace("'store']);", "'store'])->middleware('members');", $files['routes/web.php']);
+        }
+        $files['app/Http/Kernel.php'] = self::kernelWith(['members' => ['App\\Http\\Middleware\\Authenticate']], ['member' => 'App\\Http\\Middleware\\Authenticate']);
+        $messages = $this->issueMessages($this->analyzeFiles($files));
+
+        $this->assertSame($covered, ! in_array('POST route without authentication middleware', $messages, true), implode(', ', $messages));
+    }
+
+    /**
+     * app/Http/Kernel.php defining $groups and $aliases.
+     *
+     * @param  array<string, list<string>>  $groups
+     * @param  array<string, string>  $aliases
+     */
+    private static function kernelWith(array $groups, array $aliases = []): string
+    {
+        return "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = ".var_export($groups, true).";\n\n    protected \$middlewareAliases = ".var_export($aliases, true).";\n}\n";
+    }
+
+    /**
+     * @return array<string, array{string, string, string, string}>
+     */
+    public static function newFormParityProvider(): array
+    {
+        $constructor = fn (string $statements): string => "    public function __construct()\n    {\n{$statements}    }\n";
+        $call = fn (string $argument): string => "        \$this->middleware({$argument});\n";
+        $forms = [
+            'the Authenticate class' => [$constructor($call('\\Illuminate\\Auth\\Middleware\\Authenticate::class')), $constructor($call("'auth'"))],
+            'the Authenticate class with a guard' => [$constructor($call("\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web'")), $constructor($call("'auth:web'"))],
+            'the Authenticate class with two guards' => [$constructor($call("\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web,api'")), $constructor($call("'auth:web,api'"))],
+            'the basic auth class with parameters' => [$constructor($call("\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':web,email'")), $constructor($call("'auth.basic:web,email'"))],
+            'the basic auth class with parameters in a HasMiddleware list' => ["    public static function middleware(): array\n    {\n        return [\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':web,email'];\n    }\n", "    public static function middleware(): array\n    {\n        return ['auth.basic:web,email'];\n    }\n"],
+            'the Authenticate class with two guards in a HasMiddleware list' => ["    public static function middleware(): array\n    {\n        return [\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web,api'];\n    }\n", "    public static function middleware(): array\n    {\n        return ['auth:web,api'];\n    }\n"],
+            'an App Authenticate subclass' => [$constructor($call('\\App\\Http\\Middleware\\Authenticate::class')), $constructor($call("'auth'"))],
+            'an alias of an App Authenticate subclass' => [$constructor($call("'member'")), $constructor($call("'auth'"))],
+            'a group holding auth' => [$constructor($call("'crew'")), $constructor($call("'auth'"))],
+            'a second constructor call' => [$constructor("        \$this->middleware('auth')->only('index');\n        \$this->middleware('auth')->only('store');\n"), $constructor("        \$this->middleware('auth')->only(['index', 'store']);\n")],
+            'the Authenticate class in a HasMiddleware list' => ["    public static function middleware(): array\n    {\n        return [\\Illuminate\\Auth\\Middleware\\Authenticate::class];\n    }\n", "    public static function middleware(): array\n    {\n        return ['auth'];\n    }\n"],
+        ];
+        $routes = [
+            'a POST route' => "Route::post('/parcels', [ParcelController::class, 'store']);",
+            'a resource' => "Route::resource('parcels', ParcelController::class);",
+            'a route excluding auth' => "Route::post('/parcels', [ParcelController::class, 'store'])->withoutMiddleware('auth');",
+            'a GET route reading the user' => "Route::get('/parcels', [ParcelController::class, 'index']);",
+        ];
+
+        $cases = [];
+        foreach (['no registration' => 'plain', 'a Laravel 10 RouteServiceProvider' => 'laravel10', 'a Laravel 11 bootstrap defining a group' => 'laravel11'] as $layoutName => $layout) {
+            foreach ($forms as $formName => [$form, $rewrite]) {
+                foreach ($routes as $routeName => $route) {
+                    $cases["{$formName}, {$routeName}, {$layoutName}"] = [$layout, $form, $rewrite, $route];
+                }
+            }
+        }
+
+        return $cases;
+    }
+
+    /**
+     * Each new form of controller auth (#689, #692) is credited exactly where master credits
+     * the same middleware written as 'auth', on every layout: what the analysis reports for
+     * it is what it reports for the 'auth' rewrite.
+     *
+     * @dataProvider newFormParityProvider
+     */
+    #[DataProvider('newFormParityProvider')]
+    public function test_a_new_form_of_controller_auth_reads_as_auth(string $layout, string $form, string $rewrite, string $routes): void
+    {
+        $this->assertSame(
+            $this->issueMessages($this->analyzeFiles($this->parityFiles($layout, $rewrite, $routes))),
+            $this->issueMessages($this->analyzeFiles($this->parityFiles($layout, $form, $routes))),
+        );
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function newFormOnRealLayoutsProvider(): array
+    {
+        $cases = [];
+        foreach (['laravel10', 'laravel11'] as $layout) {
+            $cases["#689 on {$layout}"] = [$layout, "    public function __construct()\n    {\n        \$this->middleware('auth')->only('index');\n        \$this->middleware('auth')->only('store');\n    }\n"];
+            $cases["#692 on {$layout}"] = [$layout, "    public function __construct()\n    {\n        \$this->middleware(\\Illuminate\\Auth\\Middleware\\Authenticate::class);\n    }\n"];
+        }
+
+        return $cases;
+    }
+
+    /**
+     * The new forms are credited on the stock Laravel 10 layout and on a Laravel 11 bootstrap
+     * that defines a middleware group.
+     *
+     * @dataProvider newFormOnRealLayoutsProvider
+     */
+    #[DataProvider('newFormOnRealLayoutsProvider')]
+    public function test_a_new_form_of_controller_auth_is_credited_on_real_layouts(string $layout, string $members): void
+    {
+        $messages = $this->issueMessages($this->analyzeFiles($this->parityFiles($layout, $members, "Route::post('/parcels', [ParcelController::class, 'store']);")));
+
+        $this->assertNotContains('POST route without authentication middleware', $messages);
+        $this->assertNotContains('Sensitive method ParcelController::store() without authentication check', $messages);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function authAliasMasterRejectsProvider(): array
+    {
+        $constructor = fn (string $argument): string => "    public function __construct()\n    {\n        \$this->middleware({$argument});\n    }\n";
+
+        return [
+            'two guards' => [$constructor("'auth:web,api'")],
+            'two other guards' => [$constructor("'auth:sanctum,web'")],
+            'a dotted guard' => [$constructor("'auth:api.v2'")],
+            'two guards in a HasMiddleware list' => ["    public static function middleware(): array\n    {\n        return ['auth:web,api'];\n    }\n"],
+            'an alias of the subclass with two guards' => [$constructor("'member:web,api'")],
+        ];
+    }
+
+    /**
+     * On the Laravel 10 layout, where the auth alias names the App Authenticate subclass, the
+     * auth alias is read only as master reads it, and another alias of the subclass only as
+     * master reads 'auth' with the same parameters, which it does not credit with a guard
+     * list such as 'web,api'.
+     *
+     * @dataProvider authAliasMasterRejectsProvider
+     */
+    #[DataProvider('authAliasMasterRejectsProvider')]
+    public function test_an_auth_alias_master_does_not_credit_stays_uncredited_on_the_laravel10_layout(string $members): void
+    {
+        $files = $this->parityFiles('laravel10', $members, "Route::post('/parcels', [ParcelController::class, 'store']);");
+        $files['app/Http/Kernel.php'] = self::kernelWith([], ['auth' => 'App\\Http\\Middleware\\Authenticate', 'member' => 'App\\Http\\Middleware\\Authenticate']);
+        $messages = $this->issueMessages($this->analyzeFiles($files));
+
+        $this->assertContains('POST route without authentication middleware', $messages);
+        $this->assertContains('Sensitive method ParcelController::store() without authentication check', $messages);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function basicAuthFormProvider(): array
+    {
+        $constructor = fn (string $argument): string => "    public function __construct()\n    {\n        \$this->middleware({$argument});\n    }\n";
+        $list = fn (string $item): string => "    public static function middleware(): array\n    {\n        return [{$item}];\n    }\n";
+
+        return [
+            'the class with parameters' => [$constructor("\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':web,email'")],
+            'the class with a dotted parameter' => [$constructor("\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':api.v2'")],
+            'an App subclass with parameters' => [$constructor("\\App\\Http\\Middleware\\BasicAuth::class.':web,email'")],
+            'an alias of the App subclass with parameters' => [$constructor("'basicsub:web,email'")],
+            'the class name as a string with parameters' => [$constructor("'Illuminate\\\\Auth\\\\Middleware\\\\AuthenticateWithBasicAuth:web,email'")],
+            'the class with parameters in a list' => [$constructor("[\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':web,email', 'throttle:60,1']")],
+            'the class with parameters in a HasMiddleware list' => [$list("\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':web,email'")],
+            'the class with parameters in a Middleware definition' => [$list("new \\Illuminate\\Routing\\Controllers\\Middleware(\\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth::class.':web,email', except: [])")],
+        ];
+    }
+
+    /**
+     * A form resolving to AuthenticateWithBasicAuth stands for the auth.basic alias, whose
+     * parameters master's reading accepts in any form, such as 'auth.basic:web,email'.
+     *
+     * @dataProvider basicAuthFormProvider
+     */
+    #[DataProvider('basicAuthFormProvider')]
+    public function test_a_basic_auth_form_reads_as_the_basic_auth_alias(string $members): void
+    {
+        $files = $this->parityFiles('laravel10', $members, "Route::post('/parcels', [ParcelController::class, 'store']);");
+        $files['app/Http/Kernel.php'] = self::kernelWith([], ['auth.basic' => 'Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth', 'basicsub' => 'App\\Http\\Middleware\\BasicAuth']);
+        $files['app/Http/Middleware/BasicAuth.php'] = "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass BasicAuth extends \\Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth\n{\n}\n";
+
+        $this->assertPassed($this->analyzeFiles($files));
+    }
+
+    /**
+     * A ParcelController with $members, an index() reading the user, store(), update() and
+     * destroy(), implementing HasMiddleware when $members declares middleware(); an App
+     * Authenticate subclass aliased as member; a crew group holding auth; routes/web.php
+     * running $routes; and, by $layout, a Laravel 10 RouteServiceProvider registering it or
+     * a Laravel 11 bootstrap/app.php defining a group.
+     *
+     * @return array<string, string>
+     */
+    private function parityFiles(string $layout, string $members, string $routes): array
+    {
+        $implements = str_contains($members, 'function middleware()') ? ' implements \\Illuminate\\Routing\\Controllers\\HasMiddleware' : '';
+        $files = [
+            'app/Http/Controllers/ParcelController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Illuminate\\Support\\Facades\\Auth;\n\nclass ParcelController extends \\Illuminate\\Routing\\Controller{$implements}\n{\n{$members}\n    public function index()\n    {\n        return Auth::user()->name;\n    }\n\n    public function store()\n    {\n        return 1;\n    }\n\n    public function update()\n    {\n        return 1;\n    }\n\n    public function destroy()\n    {\n        return 1;\n    }\n}\n",
+            'app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Authenticate extends \\Illuminate\\Auth\\Middleware\\Authenticate\n{\n}\n",
+            'app/Http/Kernel.php' => self::kernelWith(['crew' => ['auth']], ['member' => 'App\\Http\\Middleware\\Authenticate']),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\ParcelController;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ];
+        if ($layout === 'laravel10') {
+            $files['app/Providers/RouteServiceProvider.php'] = "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Foundation\\Support\\Providers\\RouteServiceProvider as ServiceProvider;\nuse Illuminate\\Support\\Facades\\Route;\n\nclass RouteServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        \$this->routes(function () {\n            Route::middleware('api')->prefix('api')->group(base_path('routes/api.php'));\n            Route::middleware('web')->group(base_path('routes/web.php'));\n        });\n    }\n}\n";
+            $files['config/app.php'] = "<?php\n\nreturn [\n    'providers' => [\n        App\\Providers\\RouteServiceProvider::class,\n    ],\n];\n";
+        } elseif ($layout === 'laravel11') {
+            $files['bootstrap/app.php'] = self::configuredBootstrap("\$middleware->group('admin', ['auth', 'can:admin']);");
+        }
+
+        return $files;
+    }
+
+    /**
+     * A DeskController parent with $parentMembers, implementing $implements, a KioskController
+     * child with $childMembers and store(), and a POST route to the child's store().
+     *
+     * @return array<string, string>
+     */
+    private function kioskFiles(string $parentMembers, string $childMembers, string $implements): array
+    {
+        return [
+            'app/Http/Controllers/DeskController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Illuminate\\Routing\\Controllers\\HasMiddleware;\n\nclass DeskController{$implements}\n{\n{$parentMembers}}\n",
+            'app/Http/Controllers/KioskController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass KioskController extends DeskController\n{\n{$childMembers}\n    public function store()\n    {\n        return 1;\n    }\n}\n",
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\KioskController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/kiosks', [KioskController::class, 'store']);\n",
+        ];
+    }
+
+    /**
+     * A ParcelController with $members, index() and store(), implementing HasMiddleware when
+     * $members declares middleware(), and routes/web.php importing it and Authenticate,
+     * running $routes, by default a POST route to store().
+     *
+     * @return array<string, string>
+     */
+    private function parcelFiles(string $members, string $routes = "Route::post('/parcels', [ParcelController::class, 'store']);"): array
+    {
+        $implements = str_contains($members, 'function middleware()') ? ' implements HasMiddleware' : '';
+
+        return [
+            'app/Http/Controllers/ParcelController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Illuminate\\Auth\\Middleware\\Authenticate;\nuse Illuminate\\Routing\\Controllers\\HasMiddleware;\n\nclass ParcelController{$implements}\n{\n{$members}\n    public function index()\n    {\n        return 1;\n    }\n\n    public function store()\n    {\n        return 1;\n    }\n}\n",
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\ParcelController;\nuse Illuminate\\Auth\\Middleware\\Authenticate;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ];
     }
 
     /**

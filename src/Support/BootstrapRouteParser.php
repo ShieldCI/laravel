@@ -1543,6 +1543,7 @@ class BootstrapRouteParser
      */
     private function pathBindings(array $statements, array $references = [], bool $globals = true, bool $fileScope = false, array $routers = []): array
     {
+        $entry = $routers;
         // The variables holding the router or a registrar so far, in statement order, so a
         // route or registrar made off one is read as one (see registrarChain())
         $known = $routers;
@@ -1661,7 +1662,9 @@ class BootstrapRouteParser
             $untracked += $conflicted;
         } while (array_intersect_key($routers, $untracked) !== []);
         if ($routers !== []) {
-            $untracked += $this->aliasedVariables($statements, $routers, $globals && $fileScope, $candidates);
+            // The router a group callback is given, while the scope writes it no way
+            $callbackRouters = array_diff_key(array_filter($entry, fn (mixed $hold): bool => $hold === self::HOLDS_ROUTER), array_flip($candidates), $untracked);
+            $untracked += $this->aliasedVariables($statements, $routers, $globals && $fileScope, $candidates, $callbackRouters);
         }
 
         return ['bindings' => array_diff($candidates, array_keys($untracked)), 'untracked' => $untracked, 'disabled' => false];
@@ -1853,13 +1856,18 @@ class BootstrapRouteParser
      * change the registrar (see {@see self::closureOnlyRegistersOn()}), or the scope writes
      * $a in or after the statement making the closure, by one of $candidates or a
      * $a->middleware(...); update, as the closure holds the same object and runs later.
+     * A write in a later statement leaves it read when the closure is a callback of a
+     * group(...) call on the router (see {@see self::groupCallbacks()}) that is the whole
+     * statement making it, or a whole statement of an if, elseif or else body of it, as
+     * Laravel runs the callback there, before the write.
      *
      * @param  array<Node>  $statements
      * @param  array<string, true>  $names
      * @param  array<int, string>  $candidates  The scope's direct writes, by spl_object_id() of their statement (see {@see self::pathBindings()})
+     * @param  array<string, mixed>  $routers  Variables that hold the router throughout the scope, such as a group callback's router the scope never writes
      * @return array<string, true>
      */
-    private function aliasedVariables(array $statements, array $names, bool $globals = false, array $candidates = []): array
+    private function aliasedVariables(array $statements, array $names, bool $globals = false, array $candidates = [], array $routers = []): array
     {
         if ($globals && $this->namesGlobals($statements)) {
             return $names;
@@ -1880,10 +1888,13 @@ class BootstrapRouteParser
         // Per statement of the scope, the chains on each name whose value escapes and every read of each name
         $escapes = [];
         $reads = [];
+        // The group callbacks among the closures, by spl_object_id()
+        $callbacks = [];
         foreach ($statements as $index => $statement) {
             $pending = [$statement];
             while ($pending !== []) {
                 $node = array_pop($pending);
+                $callbacks += $this->groupCallbacks($node, $routers);
                 if (($node instanceof Node\Expr\Variable && ! is_string($node->name))
                     || ($node instanceof FuncCall && $this->isFunction($node, ['compact', 'get_defined_vars']))) {
                     return $names;
@@ -1916,10 +1927,17 @@ class BootstrapRouteParser
                 }
 
                 if ($node instanceof Node\Expr\Closure) {
+                    // A group callback the statement itself makes, or a statement of an if,
+                    // elseif or else body of it, runs before any later statement
+                    $ranAtOnce = false;
+                    foreach ($this->branchStatements($statement) as $made) {
+                        $ranAtOnce = $ranAtOnce || ($made instanceof Node\Stmt\Expression && isset($this->groupCallbacks($made->expr, $routers)[spl_object_id($node)]));
+                    }
                     foreach ($node->uses as $use) {
                         // Imported by value, the registrar is read where the closure is made
                         if ($this->byValueCaptures && ! $use->byRef && is_string($use->var->name) && isset($names[$use->var->name])
-                            && ($lastWrite[$use->var->name] ?? -1) < $index && $this->closureOnlyRegistersOn($node, $use->var->name)) {
+                            && (($lastWrite[$use->var->name] ?? -1) < $index || $ranAtOnce)
+                            && $this->closureOnlyRegistersOn($node, $use->var->name, isset($callbacks[spl_object_id($node)]))) {
                             $receivers[spl_object_id($use->var)] = true;
                         }
                         $pending[] = $use->var;
@@ -1949,17 +1967,33 @@ class BootstrapRouteParser
      * Whether a closure reads the variable $name only to register routes on the registrar
      * it holds, so it neither changes the registrar nor hands it on: each read, in its own
      * scope or an arrow function's in it, is the receiver of a route verb, or of a group()
-     * whose value a statement drops, as group() returns the registrar. A nested closure
-     * importing it, or anything that may read or write variables the closure does not name,
-     * such as a require or include, eval(), a variable variable, extract(), compact() or
-     * get_defined_vars(), makes it false.
+     * whose value a statement drops, as group() returns the registrar, or the import of a
+     * group callback, passed to a group(...) call on the router or on the registrar itself
+     * (see {@see self::groupCallbacks()}), that imports it by value and itself only
+     * registers on it.
+     * A nested closure importing it otherwise, or anything that may read or write variables
+     * the closure does not name, such as a require or include, eval(), a variable variable,
+     * extract(), compact() or get_defined_vars(), makes it false.
+     *
+     * With $callback, the closure is a group callback, whose first parameter, taken by value
+     * and written nowhere in it, holds the router Laravel calls it with.
      */
-    private function closureOnlyRegistersOn(Node\Expr\Closure $closure, string $name): bool
+    private function closureOnlyRegistersOn(Node\Expr\Closure $closure, string $name, bool $callback = false): bool
     {
+        $routers = [];
+        $first = $closure->params[0] ?? null;
+        if ($callback && $first !== null && ! $first->byRef && ! $first->variadic && $first->var instanceof Node\Expr\Variable && is_string($first->var->name)
+            && ! $this->writesVariable($closure->stmts, $first->var->name)) {
+            $routers[$first->var->name] = self::HOLDS_ROUTER;
+        }
+
         $registers = [];
+        $callbacks = [];
         $pending = $closure->stmts;
         while ($pending !== []) {
             $node = array_pop($pending);
+            // A group on the registrar itself, which the closure never writes when it only registers on it
+            $callbacks += $this->groupCallbacks($node, $routers + [$name => self::HOLDS_REGISTRAR]);
             if ($node instanceof Include_ || $node instanceof Node\Expr\Eval_
                 || ($node instanceof Node\Expr\Variable && ! is_string($node->name))
                 || ($node instanceof FuncCall && $this->isFunction($node, ['extract', 'compact', 'get_defined_vars', 'parse_str']))) {
@@ -1977,7 +2011,13 @@ class BootstrapRouteParser
             }
 
             if ($node instanceof Node\Expr\Closure) {
-                array_push($pending, ...array_map(fn (Node\ClosureUse $use): Node => $use->var, $node->uses));
+                foreach ($node->uses as $use) {
+                    // A group callback holding the same registrar, which runs it at once
+                    if (! $use->byRef && $use->var->name === $name && isset($callbacks[spl_object_id($node)]) && $this->closureOnlyRegistersOn($node, $name, true)) {
+                        continue;
+                    }
+                    $pending[] = $use->var;
+                }
             } elseif (! $node instanceof Node\FunctionLike || $node instanceof Node\Expr\ArrowFunction) {
                 if (! $node instanceof Node\Stmt\ClassLike) {
                     array_push($pending, ...$this->childNodes($node));
@@ -1986,6 +2026,79 @@ class BootstrapRouteParser
         }
 
         return true;
+    }
+
+    /**
+     * The closures a group(...) call on the router (see {@see self::isGroupCall()}) is given
+     * as arguments, by spl_object_id(): its callbacks, which Laravel runs at once. None when
+     * the node is not such a call, or when the call is made on the router only by name (see
+     * {@see self::routerHold()}), such as on a $router variable that may hold anything.
+     *
+     * @param  array<string, mixed>  $routers  Variables that hold the router
+     * @return array<int, true>
+     */
+    private function groupCallbacks(Node $node, array $routers): array
+    {
+        $callbacks = [];
+        if ($this->isGroupCall($node, $routers) && ! $node->isFirstClassCallable()
+            && in_array($this->routerHold($node instanceof MethodCall ? $node->var : $node, $routers), [self::HOLDS_ROUTER, self::HOLDS_REGISTRAR], true)) {
+            foreach ($node->getArgs() as $arg) {
+                if ($arg->value instanceof Node\Expr\Closure && ! $arg->unpack) {
+                    $callbacks[spl_object_id($arg->value)] = true;
+                }
+            }
+        }
+
+        return $callbacks;
+    }
+
+    /**
+     * A statement and, for an if, the statements directly in its if, elseif and else
+     * bodies, each of which runs, if at all, before any statement after it.
+     *
+     * @return list<Node>
+     */
+    private function branchStatements(Node $statement): array
+    {
+        if (! $statement instanceof Node\Stmt\If_) {
+            return [$statement];
+        }
+
+        $bodies = [$statement->stmts, ...array_map(fn (Node\Stmt\ElseIf_ $elseif): array => $elseif->stmts, $statement->elseifs)];
+        if ($statement->else !== null) {
+            $bodies[] = $statement->else->stmts;
+        }
+
+        return array_values(array_merge([$statement], ...$bodies));
+    }
+
+    /**
+     * Whether a function body writes the variable $name in its own scope: assigns it, or
+     * writes it any other way {@see self::writtenVariables()} reads, such as passing it to
+     * a call or a closure importing it by reference.
+     *
+     * @param  array<Node>  $statements
+     */
+    private function writesVariable(array $statements, string $name): bool
+    {
+        $pending = $statements;
+        while ($pending !== []) {
+            $node = array_pop($pending);
+            $written = $this->writtenVariables($node, [$name => self::HOLDS_ROUTER]);
+            if ($node instanceof Node\Expr\Assign && $node->var instanceof Node\Expr\Variable) {
+                $written[] = $node->var;
+            }
+            foreach ($written as $variable) {
+                if ($variable->name === $name) {
+                    return true;
+                }
+            }
+            if (! $node instanceof Node\FunctionLike || $node instanceof Node\Expr\ArrowFunction) {
+                array_push($pending, ...$this->childNodes($node));
+            }
+        }
+
+        return false;
     }
 
     /**

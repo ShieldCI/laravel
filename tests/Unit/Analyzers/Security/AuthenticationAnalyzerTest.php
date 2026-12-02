@@ -9516,6 +9516,211 @@ PHP);
         $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
     }
 
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function nestedCapturedRegistrarProvider(): array
+    {
+        $groups = "\$admin = Route::middleware(%s);\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    Route::group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});";
+        $threeGroups = "\$admin = Route::middleware(%s);\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    Route::group(['prefix' => 'b'], function () use (\$admin) {\n        Route::group(['prefix' => 'c'], function () use (\$admin) {\n            \$admin->post('/x', fn () => 1);\n        });\n    });\n});";
+        $prefixes = "\$admin = Route::middleware(%s);\nRoute::prefix('a')->group(function () use (\$admin) {\n    Route::prefix('b')->group(function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});";
+        $group = 'Route group without authentication middleware';
+        $post = 'POST closure route without authentication middleware';
+
+        return [
+            'two group levels, the registrar gives auth' => [sprintf($groups, "'auth'"), []],
+            'three group levels, the registrar gives auth' => [sprintf($threeGroups, "'auth'"), []],
+            'two prefix group levels, the registrar gives auth' => [sprintf($prefixes, "'auth'"), []],
+            'two group levels, no auth' => [sprintf($groups, "'throttle'"), [$group, $group, $post]],
+            'two prefix group levels, no auth' => [sprintf($prefixes, "'throttle'"), [$post]],
+        ];
+    }
+
+    /**
+     * @dataProvider nestedCapturedRegistrarProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('nestedCapturedRegistrarProvider')]
+    public function test_reads_a_registrar_nested_group_closures_capture_by_value(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function nestedCaptureHandedOnProvider(): array
+    {
+        $nested = "\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    %s\n});";
+        $group = 'Route group without authentication middleware';
+
+        return [
+            'the inner closure captures by reference' => [sprintf($nested, "Route::group(['prefix' => 'b'], function () use (&\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });"), [$group, $group]],
+            'the inner closure reassigns the registrar' => [sprintf($nested, "Route::group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n        \$admin = Route::prefix('c');\n    });"), [$group, $group]],
+            'the inner closure passes the registrar on' => [sprintf($nested, "Route::group(['prefix' => 'b'], function () use (\$admin) {\n        report(\$admin);\n        \$admin->post('/x', fn () => 1);\n    });"), [$group, $group]],
+            'the inner closure is an each() callback' => [sprintf($nested, "collect(['b'])->each(function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });"), [$group]],
+            'the inner closure is a macro the file calls' => [sprintf($nested, "Route::macro('adminRoutes', function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });")."\nRoute::adminRoutes();", [$group]],
+            'the inner closure is stored in a variable' => [sprintf($nested, "\$routes = function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    };\n    Route::group(['prefix' => 'b'], \$routes);"), [$group, $group]],
+        ];
+    }
+
+    /**
+     * An inner closure that may change the registrar or hand it on, or that is not a group
+     * callback, leaves the registrar unread, as on master.
+     *
+     * @dataProvider nestedCaptureHandedOnProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('nestedCaptureHandedOnProvider')]
+    public function test_a_registrar_an_inner_closure_may_change_is_not_read(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+    }
+
+    public function test_a_registrar_one_group_closure_captures_still_gives_its_auth(): void
+    {
+        $this->assertPassed($this->analyzeWebRoutes("\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    \$admin->post('/x', fn () => 1);\n});"));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function nestedCaptureThroughCallbackRouterProvider(): array
+    {
+        $nested = "\$admin = Route::middleware(%s);\nRoute::group(['prefix' => 'a'], function (\$r) use (\$admin) {\n    %s\$r->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});";
+        $group = 'Route group without authentication middleware';
+        $post = 'POST closure route without authentication middleware';
+
+        return [
+            'the registrar gives auth' => [sprintf($nested, "'auth'", ''), []],
+            'no auth' => [sprintf($nested, "'throttle'", ''), [$group, $post]],
+            'three levels, each on the callback router' => ["\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function (\$r) use (\$admin) {\n    \$r->group(['prefix' => 'b'], function (\$q) use (\$admin) {\n        \$q->group(['prefix' => 'c'], function () use (\$admin) {\n            \$admin->post('/x', fn () => 1);\n        });\n    });\n});", []],
+            // Controls, as on master: the registrar stays unread, so a route the file
+            // registers on it after the groups is not reported
+            'the callback router reassigned before the inner group' => [sprintf($nested, "'throttle'", "\$r = collect();\n    ")."\n\$admin->post('/y', fn () => 1);", [$group]],
+            'the first parameter of a closure that is not a group callback' => ["\$admin = Route::middleware('throttle');\ncollect([app('router')])->each(function (\$r) use (\$admin) {\n    \$r->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});\n\$admin->post('/y', fn () => 1);", []],
+        ];
+    }
+
+    /**
+     * A group callback's router reads the group callbacks nested in it as the Route facade's.
+     *
+     * @dataProvider nestedCaptureThroughCallbackRouterProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('nestedCaptureThroughCallbackRouterProvider')]
+    public function test_reads_a_registrar_captured_through_a_group_on_the_callback_router(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function registrarWrittenAfterCapturingGroupsProvider(): array
+    {
+        $nested = "\$admin = Route::middleware(%s);\n%sRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    Route::group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});\n%s";
+        $single = "\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    \$admin->post('/x', fn () => 1);\n});\n%s";
+        $group = 'Route group without authentication middleware';
+        $post = 'POST closure route without authentication middleware';
+
+        return [
+            'auth taken off after the groups' => [sprintf($nested, "'auth'", '', "\$admin->withoutMiddleware('auth');"), []],
+            'reassigned after the groups' => [sprintf($nested, "'auth'", '', "\$admin = Route::prefix('q');"), []],
+            'no auth, reassigned after the groups' => [sprintf($nested, "'throttle'", '', "\$admin = Route::middleware('auth');"), [$group, $group, $post]],
+            'one level, reassigned after the group' => [sprintf($single, "\$admin = Route::prefix('q');"), []],
+            'inside a group callback, grouped on its router' => ["Route::group(['prefix' => 'a'], function (\$r) {\n    \$admin = Route::middleware('auth');\n    \$r->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n    \$admin = Route::prefix('q');\n});", []],
+            // Controls, as on master
+            'inside a group callback whose router it reassigns' => ["Route::group(['prefix' => 'a'], function (\$r) {\n    \$r = collect();\n    \$admin = Route::middleware('auth');\n    \$r->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n    \$admin = Route::prefix('q');\n    \$admin->post('/y', fn () => 1);\n});", [$group]],
+            'reassigned before the groups' => [sprintf($nested, "'auth'", "\$admin = Route::prefix('q');\n", ''), [$group, $group, $post]],
+            'reassigned in an if before the groups' => [sprintf($nested, "'auth'", "if (config('app.open')) {\n    \$admin = Route::prefix('q');\n}\n", ''), [$group, $group]],
+            'reassigned in an if after the groups' => [sprintf($nested, "'auth'", '', "if (config('app.open')) {\n    \$admin = Route::prefix('q');\n}"), [$group, $group]],
+            'a stored callback grouped after the write' => ["\$admin = Route::middleware('auth');\n\$routes = function () use (\$admin) {\n    \$admin->post('/x', fn () => 1);\n};\n\$admin = Route::prefix('q');\nRoute::group(['prefix' => 'a'], \$routes);", [$group]],
+        ];
+    }
+
+    /**
+     * Laravel runs a group callback when the group is made, so a write to the registrar
+     * after the groups that capture it leaves the routes they registered as they were.
+     *
+     * @dataProvider registrarWrittenAfterCapturingGroupsProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('registrarWrittenAfterCapturingGroupsProvider')]
+    public function test_reads_a_captured_registrar_written_after_the_groups_that_capture_it(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function nestedGroupOnAVariableProvider(): array
+    {
+        $group = 'Route group without authentication middleware';
+        $post = 'POST closure route without authentication middleware';
+        $onRegistrar = "\$admin = Route::middleware(%s);\nRoute::group(['prefix' => 'a'], function () use (\$admin) {\n    %s\$admin->group(function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});";
+
+        return [
+            'a group callback parameter named $router' => ["\$admin = Route::middleware('auth');\nRoute::group(['prefix' => 'a'], function (\$router) use (\$admin) {\n    \$router->group(['prefix' => 'b'], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n});", []],
+            'a group on the captured registrar' => [sprintf($onRegistrar, "'auth'", ''), []],
+            'a group on the captured registrar, no auth' => [sprintf($onRegistrar, "'throttle'", ''), [$group, $post]],
+            // Controls, as on master
+            'a $router variable holding something else' => ["\$admin = Route::middleware('auth');\nRoute::group([], function () use (\$admin) {\n    \$router = new \\App\\Support\\Deferred();\n    \$router->group([], function () use (\$admin) {\n        \$admin->post('/x', fn () => 1);\n    });\n    app()->instance('deferred', \$router);\n});\n\$admin->middleware('throttle');\napp('deferred')->run();", [$group]],
+            'the captured registrar reassigned before its group' => [sprintf($onRegistrar, "'auth'", "\$admin = Route::prefix('q');\n    "), [$group, $post]],
+            'the captured registrar captured by reference by its group' => [str_replace('$admin->group(function () use ($admin)', '$admin->group(function () use (&$admin)', sprintf($onRegistrar, "'auth'", '')), [$group]],
+        ];
+    }
+
+    /**
+     * @dataProvider nestedGroupOnAVariableProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('nestedGroupOnAVariableProvider')]
+    public function test_reads_a_nested_group_only_on_a_variable_proven_to_hold_the_router(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function capturingGroupInABranchProvider(): array
+    {
+        $group = 'Route group without authentication middleware';
+        $post = 'POST closure route without authentication middleware';
+        $nested = "Route::group(['prefix' => 'a'], function () use (\$admin) {\n        Route::group(['prefix' => 'b'], function () use (\$admin) {\n            \$admin->post('/x', fn () => 1);\n        });\n    });";
+        $write = "\n\$admin = Route::prefix('q');";
+
+        return [
+            'in an if' => ["\$admin = Route::middleware('auth');\nif (config('app.admin')) {\n    {$nested}\n}{$write}", []],
+            'in an elseif' => ["\$admin = Route::middleware('auth');\nif (config('app.kiosk')) {\n    Route::post('/k', fn () => 1)->middleware('auth');\n} elseif (config('app.admin')) {\n    {$nested}\n}{$write}", []],
+            'in an else' => ["\$admin = Route::middleware('auth');\nif (config('app.kiosk')) {\n    Route::post('/k', fn () => 1)->middleware('auth');\n} else {\n    {$nested}\n}{$write}", []],
+            // Controls, as on master
+            'in a foreach' => ["\$admin = Route::middleware('auth');\nforeach (['a'] as \$area) {\n    {$nested}\n}{$write}", [$group, $group]],
+            'written in the if before the group' => ["\$admin = Route::middleware('auth');\nif (config('app.admin')) {\n    \$admin = Route::prefix('q');\n    {$nested}\n}", [$group, $group]],
+        ];
+    }
+
+    /**
+     * A group call that is a whole statement of an if, elseif or else body runs its callback
+     * there, before a statement after the if.
+     *
+     * @dataProvider capturingGroupInABranchProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('capturingGroupInABranchProvider')]
+    public function test_reads_a_registrar_written_after_an_if_holding_the_capturing_group(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+    }
+
     public function test_a_captured_registrar_route_takes_the_registrar_prefix(): void
     {
         $routes = "\$admin = Route::prefix('admin')->middleware('throttle:6,1');\nRoute::middleware('web')->group(function () use (\$admin) {\n    \$admin->post('/users', fn () => 1);\n});";

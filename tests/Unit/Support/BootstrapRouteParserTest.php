@@ -3036,7 +3036,10 @@ PHP;
             'changed after the closure' => [$captured($group)."\n\$kiosk->prefix('lobby');", true, ['group']],
             'changed inside the closure' => [$captured("\$kiosk->prefix('lobby');\n    {$group}"), true, ['group']],
             'group value kept inside the closure' => [$captured("\$again = {$group}"), true, ['group']],
-            'captured again by a nested closure' => [$captured("Route::middleware('web')->group(function () use (\$kiosk) {\n        {$group}\n    });"), true, ['group']],
+            'captured again by a nested group callback' => [$captured("Route::middleware('web')->group(function () use (\$kiosk) {\n        {$group}\n    });"), true, ['prefix', 'group']],
+            'captured again by a nested group callback, by reference' => [$captured("Route::middleware('web')->group(function () use (&\$kiosk) {\n        {$group}\n    });"), true, ['group']],
+            'captured again by a nested group callback that changes it' => [$captured("Route::middleware('web')->group(function () use (\$kiosk) {\n        \$kiosk->prefix('lobby');\n        {$group}\n    });"), true, ['group']],
+            'captured again by a nested closure that is not a group callback' => [$captured("collect(['lobby'])->each(function () use (\$kiosk) {\n        {$group}\n    });"), true, ['group']],
             'closure requiring a file' => [$captured("require __DIR__.'/extra.php';\n    {$group}"), true, ['group']],
         ];
     }

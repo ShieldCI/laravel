@@ -434,7 +434,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * served at, one per registration of its file: each URL must match when the URLs are
      * required (see {@see self::resolveRouteFileBasePrefixes()}), any one otherwise.
      *
-     * @param  array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool}  $route
+     * @param  array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool, resource_actions: list<string>, registration: int}  $route
      */
     private function isRoutePublic(array $route): bool
     {
@@ -2569,11 +2569,16 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
 
             // Expand resource/apiResource routes to individual methods
-            $controllerMethods = $this->expandControllerMethods($controller, $route['action'], $route['http_methods']);
+            $controllerMethods = $this->expandControllerMethods($controller, $route['action'], $route['http_methods'], $route['resource_actions']);
 
             $isGuestRoute = $this->isGuestRoute($route);
             $isPublicUri = $this->isRoutePublic($route);
             $hasExplicitAuthRemoval = $this->routeOptsOutOfAuth($route, $base);
+            // A resource collected once per action reads each read action (index, create,
+            // show, edit) as the GET route it registers; a resource collected whole does not
+            $isReadOnly = $route['resource_actions'] !== []
+                ? array_intersect($route['resource_actions'], RouteAuthVisitor::RESOURCE_WRITE_ACTIONS) === []
+                : $this->isReadOnlyRoute($route['http_methods']);
 
             foreach ($controllerMethods as $method) {
                 if (! isset($this->routeAuthStats[$method])) {
@@ -2590,7 +2595,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 }
                 if (! $removesAuth && ! $isGuestRoute && $this->isRouteMiddlewareAuthenticated($route['middleware'], $route['removed'])) {
                     $this->routeAuthCarried[$method] = ($this->routeAuthCarried[$method] ?? 0) + 1;
-                } elseif ($hasExplicitAuthRemoval || $isGuestRoute || $this->isReadOnlyRoute($route['http_methods']) || ($isPublicUri && $removesAuth)) {
+                } elseif ($hasExplicitAuthRemoval || $isGuestRoute || $isReadOnly || ($isPublicUri && $removesAuth)) {
                     $this->routeOpenControllerMethods[$method] = true;
                 }
 
@@ -2607,7 +2612,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 // Unauthenticated GET routes are read-only, intentionally public. One that only
                 // the middleware its file's registration applies authenticates still counts, so
                 // reading that middleware never opens a finding on the method
-                if ($this->isReadOnlyRoute($route['http_methods']) && ! $this->isRouteMiddlewareAuthenticated($route['unregistered_middleware'], $route['removed'])) {
+                if ($isReadOnly && ! $this->isRouteMiddlewareAuthenticated($route['unregistered_middleware'], $route['removed'])) {
                     $this->publicControllerMethods[$method] = true;
                 }
             }
@@ -2619,21 +2624,22 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * accounting for resource / apiResource expansion.
      *
      * @param  list<string>  $httpMethods
+     * @param  list<string>  $resourceActions  The actions a resource route stands for, when collected once per action
      * @return list<string>
      */
-    private function expandControllerMethods(string $controller, ?string $action, array $httpMethods): array
+    private function expandControllerMethods(string $controller, ?string $action, array $httpMethods, array $resourceActions = []): array
     {
         if (in_array('RESOURCE', $httpMethods, true)) {
             return array_map(
                 fn ($m) => "{$controller}::{$m}",
-                ['index', 'create', 'store', 'show', 'edit', 'update', 'destroy']
+                $resourceActions !== [] ? $resourceActions : RouteAuthVisitor::RESOURCE_ACTIONS
             );
         }
 
         if (in_array('APIRESOURCE', $httpMethods, true)) {
             return array_map(
                 fn ($m) => "{$controller}::{$m}",
-                ['index', 'store', 'show', 'update', 'destroy']
+                $resourceActions !== [] ? $resourceActions : RouteAuthVisitor::API_RESOURCE_ACTIONS
             );
         }
 
@@ -2804,7 +2810,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * which strips them too (Router::gatherRouteMiddleware()). The controller is read from
      * the file Laravel's convention gives an App\ class.
      *
-     * @param  array{controller: string|null, action: string|null, http_methods: list<string>, removed: list<string>}  $route
+     * @param  array{controller: string|null, action: string|null, http_methods: list<string>, removed: list<string>, resource_actions: list<string>}  $route
      */
     private function controllerAuthCoversRoute(array $route): bool
     {
@@ -2817,7 +2823,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             return false;
         }
 
-        foreach ($this->expandControllerMethods($route['controller'], $route['action'], $route['http_methods']) as $key) {
+        foreach ($this->expandControllerMethods($route['controller'], $route['action'], $route['http_methods'], $route['resource_actions']) as $key) {
             $parts = explode('::', $key);
             if (! $this->controllerAuthCovers($parts[count($parts) - 1], $declaration[0])) {
                 return false;
@@ -2871,8 +2877,16 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
         }
 
-        // Check individual routes
+        // Check individual routes. A resource collected once per action is reported once, for
+        // any write action left without auth; its read actions raise no route finding, and the
+        // controller pass grades them as GET routes
+        $reported = [];
         foreach ($visitor->getCollectedRoutes() as $route) {
+            if ($route['resource_actions'] !== []
+                && (isset($reported[$route['registration']]) || array_intersect($route['resource_actions'], RouteAuthVisitor::RESOURCE_WRITE_ACTIONS) === [])) {
+                continue;
+            }
+
             // Skip public URIs
             if ($this->isRoutePublic($route)) {
                 continue;
@@ -2894,6 +2908,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             if ($isMutation && ! $this->isRouteMiddlewareAuthenticated($route['middleware'], $route['removed'])
                 && ! $this->controllerAuthCoversRoute($route)) {
                 $isClosure = $route['is_closure'];
+                $reported[$route['registration']] = true;
 
                 $issues[] = $this->createIssueWithSnippet(
                     message: $isClosure
@@ -2968,7 +2983,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * form, no group holding it and nothing that authenticates on its own, while the base's
      * auth aliases still authenticate with all of it excluded, as Router::resolveMiddleware()
      * compares both sides by class. A name read any other way, such as a variable, a config()
-     * value or a dynamic method name, may be auth.
+     * value or a dynamic method name, may be auth, except for an 'excluded_middleware' key
+     * of a resource's options array, given in place or in a variable, or a withoutMiddleware()
+     * call chained on a resource, which take no auth away when they cannot be read.
      *
      * @param  array<Node>  $ast
      * @param  list<string>  $base
@@ -2998,17 +3015,30 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             // withoutMiddleware() applies its first argument alone
             $arg = $call->isFirstClassCallable() ? null : $call->getArgs()[0] ?? null;
             $names = $arg !== null && ! $arg->unpack && $arg->name === null ? $this->literalMiddleware($arg->value) : null;
+            // One chained on a resource adds to its options' exclusions, which take no auth
+            // away when they cannot be read; what the visitor reads of it is excluded from
+            // each route the resource gives
+            if ($names === null && ! $call instanceof Node\Expr\StaticCall && $this->chainedOnResource($call)) {
+                $names = [];
+            }
             if ($names === null) {
                 return false;
             }
             $read++;
             array_push($excluded, ...$names);
         }
+        $resourceOptions = $this->resourceOptionItems($ast);
         foreach ($this->parser->findNodes($ast, Node\Expr\ArrayItem::class) as $item) {
             if (! $item instanceof Node\Expr\ArrayItem || ! $item->key instanceof Node\Scalar\String_ || strtolower($item->key->value) !== 'excluded_middleware') {
                 continue;
             }
             $names = $this->literalMiddleware($item->value);
+            // A resource's options exclusion that cannot be read takes no auth away; what the
+            // visitor reads of it is excluded from each route it gives. One whose registrar
+            // excludes middleware itself, which takes its place, excludes nothing
+            if (isset($resourceOptions[spl_object_id($item)]) && ($names === null || $resourceOptions[spl_object_id($item)])) {
+                $names = [];
+            }
             if ($names === null) {
                 return false;
             }
@@ -3248,15 +3278,220 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * The items of the options arrays the tree's resource() and apiResource() calls are given,
+     * by spl_object_id(): in place, or in a variable the visitor follows to its array literal,
+     * when the scope of the call writes it once, by that literal, and reads it only as a
+     * resource's options. A variable read any other way, such as a group's attributes, in
+     * the scope or an arrow function it declares, which captures the scope's variables, or
+     * written again, keeps its literal's exclusions read as any other; so does every variable
+     * of a scope that may read variables it does not name, through a variable variable,
+     * compact(), extract(), get_defined_vars(), parse_str(), eval() or an include. Each item
+     * maps to whether the registrar the resource is called on excludes middleware itself,
+     * which takes the place of the options' (RouteRegistrar::resource()), for every resource
+     * given it.
+     *
+     * @param  array<Node>  $ast
+     * @return array<int, bool>
+     */
+    private function resourceOptionItems(array $ast): array
+    {
+        $items = [];
+        $mark = function (Node\Expr\Array_ $options, bool $overridden) use (&$items): void {
+            foreach ($options->items as $item) {
+                if ($item instanceof Node\Expr\ArrayItem) {
+                    $items[spl_object_id($item)] = ($items[spl_object_id($item)] ?? true) && $overridden;
+                }
+            }
+        };
+
+        $scopes = [$ast];
+        foreach ($this->parser->findNodes($ast, Node\FunctionLike::class) as $function) {
+            if ($function instanceof Node\FunctionLike) {
+                $scopes[] = $function->getStmts() ?? [];
+            }
+        }
+
+        foreach ($scopes as $statements) {
+            $nodes = RouteAuthVisitor::scopeNodes($statements);
+            // The variables given as options here, the nodes reading them so, and whether
+            // every resource given one is on a registrar that excludes middleware
+            $optionReads = [];
+            $overrides = [];
+            // Each variable's array literal assignments, and every other node reading it
+            $literals = [];
+            $variables = [];
+            $dynamic = false;
+            foreach ($nodes as $node) {
+                if ($node instanceof Node\Expr\ArrowFunction) {
+                    // An arrow function reads the scope's variables, but those its parameters name
+                    foreach (self::arrowFunctionReads($node, []) as $inner) {
+                        if (! $inner instanceof Node\Expr\Variable || ! is_string($inner->name)) {
+                            $dynamic = true;
+                        } else {
+                            $variables[$inner->name][] = $inner;
+                        }
+                    }
+                } elseif (self::readsUnnamedVariables($node)) {
+                    $dynamic = true;
+                } elseif ($node instanceof Node\Expr\Assign && $node->var instanceof Node\Expr\Variable && is_string($node->var->name) && $node->expr instanceof Node\Expr\Array_) {
+                    $literals[$node->var->name][] = [$node->var, $node->expr];
+                } elseif ($node instanceof Node\Expr\Variable && is_string($node->name)) {
+                    $variables[$node->name][] = $node;
+                }
+
+                if (! ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\StaticCall)
+                    || ! $node->name instanceof Node\Identifier || ! in_array($node->name->toLowerString(), ['resource', 'apiresource'], true)) {
+                    continue;
+                }
+                $overridden = $node instanceof Node\Expr\MethodCall && $this->registrarExcludes($node);
+                foreach ($node->args as $index => $arg) {
+                    if (! $arg instanceof Node\Arg || ($arg->name !== null ? $arg->name->toLowerString() !== 'options' : $index !== 2)) {
+                        continue;
+                    }
+                    if ($arg->value instanceof Node\Expr\Variable && is_string($arg->value->name)) {
+                        $optionReads[$arg->value->name][spl_object_id($arg->value)] = true;
+                        $overrides[$arg->value->name] = ($overrides[$arg->value->name] ?? true) && $overridden;
+                    }
+                    if ($arg->value instanceof Node\Expr\Array_) {
+                        $mark($arg->value, $overridden);
+                    }
+                }
+            }
+            if ($optionReads === [] || $dynamic) {
+                continue;
+            }
+
+            $writes = RouteAuthVisitor::scopeWrites($statements);
+            foreach ($optionReads as $name => $reads) {
+                if (($writes[$name] ?? 0) !== 1 || count($literals[$name] ?? []) !== 1) {
+                    continue;
+                }
+                [$assigned, $literal] = $literals[$name][0];
+                $followed = true;
+                foreach ($variables[$name] ?? [] as $variable) {
+                    if ($variable !== $assigned && ! isset($reads[spl_object_id($variable)])) {
+                        $followed = false;
+                    }
+                }
+                if ($followed) {
+                    $mark($literal, $overrides[$name] ?? false);
+                }
+            }
+        }
+
+        return $items;
+    }
+
+    /**
+     * The variables an arrow function's body reads from the scope it captures, with each
+     * node that may read variables it does not name (see self::readsUnnamedVariables()). The
+     * parameters of the arrow function, and of each arrow function nested in it within that
+     * one's body, shadow the scope's variables. A closure in the body reads only what it
+     * imports; a class declared there has scopes of its own.
+     *
+     * @param  array<string, true>  $shadowed  The names enclosing arrow functions' parameters shadow
+     * @return list<Node>
+     */
+    private static function arrowFunctionReads(Node $node, array $shadowed): array
+    {
+        if ($node instanceof Node\Expr\ArrowFunction) {
+            foreach ($node->params as $param) {
+                if ($param->var instanceof Node\Expr\Variable && is_string($param->var->name)) {
+                    $shadowed[$param->var->name] = true;
+                }
+            }
+
+            return self::arrowFunctionReads($node->expr, $shadowed);
+        }
+        if ($node instanceof Node\Expr\Variable) {
+            return is_string($node->name) && isset($shadowed[$node->name]) ? [] : [$node];
+        }
+
+        $reads = self::readsUnnamedVariables($node) ? [$node] : [];
+        if ($node instanceof Node\Stmt\ClassLike) {
+            return $reads;
+        }
+        $children = $node instanceof Node\Expr\Closure ? $node->uses : [];
+        if (! $node instanceof Node\Expr\Closure) {
+            foreach ($node->getSubNodeNames() as $name) {
+                foreach (is_array($node->{$name}) ? $node->{$name} : [$node->{$name}] as $child) {
+                    if ($child instanceof Node) {
+                        $children[] = $child;
+                    }
+                }
+            }
+        }
+        foreach ($children as $child) {
+            $reads = [...$reads, ...self::arrowFunctionReads($child, $shadowed)];
+        }
+
+        return $reads;
+    }
+
+    /**
+     * Whether a node may read variables it does not name: a variable variable, compact(),
+     * extract(), get_defined_vars(), parse_str(), eval() or an include.
+     */
+    private static function readsUnnamedVariables(Node $node): bool
+    {
+        return ($node instanceof Node\Expr\Variable && ! is_string($node->name))
+            || $node instanceof Node\Expr\Eval_ || $node instanceof Node\Expr\Include_
+            || ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name
+                && in_array($node->name->toLowerString(), ['compact', 'extract', 'get_defined_vars', 'parse_str'], true));
+    }
+
+    /**
+     * Whether the registrar a resource() or apiResource() call is chained on excludes
+     * middleware through withoutMiddleware().
+     */
+    private function registrarExcludes(Node\Expr\MethodCall $resource): bool
+    {
+        $current = $resource->var;
+        while ($current instanceof Node\Expr\MethodCall || $current instanceof Node\Expr\StaticCall) {
+            if ($current->name instanceof Node\Identifier && $current->name->toLowerString() === 'withoutmiddleware') {
+                return true;
+            }
+            if ($current instanceof Node\Expr\StaticCall) {
+                return false;
+            }
+            $current = $current->var;
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a method call is chained on a resource() or apiResource() registration, on the
+     * PendingResourceRegistration it returns.
+     */
+    private function chainedOnResource(Node\Expr\MethodCall|Node\Expr\NullsafeMethodCall $call): bool
+    {
+        $current = $call->var;
+        while ($current instanceof Node\Expr\MethodCall || $current instanceof Node\Expr\StaticCall) {
+            if ($current->name instanceof Node\Identifier && in_array($current->name->toLowerString(), ['resource', 'apiresource'], true)) {
+                return true;
+            }
+            if ($current instanceof Node\Expr\StaticCall) {
+                return false;
+            }
+            $current = $current->var;
+        }
+
+        return false;
+    }
+
+    /**
      * Whether a tree needs the route parser's walk: it makes a ->group() call, by any case,
      * on a chain that does not start at a Route facade call that builds a registrar, such as
      * one on a variable, app('router') or Route::getFacadeRoot(), as only the walk tells
      * whether its receiver is the router; or it reads a variable only the walk resolves: the
      * receiver of a route verb call, assigned a chain the Route facade starts (directly or
-     * through another such variable), a ->middleware() / ->withoutMiddleware() argument, or a
-     * group's attribute array or its 'middleware' or 'excluded_middleware' value, each
-     * alone or as an item of a list.
-     * A verb on anything else, such as $request->get(...), needs no walk.
+     * through another such variable), a ->middleware() / ->withoutMiddleware() argument, a
+     * resource's ->middlewareFor() / ->withoutMiddlewareFor() argument, its options array or
+     * a value under a key of it the visitor reads (see self::hasVariableResourceOptions()),
+     * or a group's attribute array or its 'middleware' or 'excluded_middleware' value, each
+     * alone or as an item of a list. A verb on anything else, such as $request->get(...),
+     * needs no walk.
      *
      * @param  array<Node>  $ast
      */
@@ -3268,8 +3503,11 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
             $name = $call->name->toLowerString();
-            if ((in_array($name, ['middleware', 'withoutmiddleware'], true) && $this->hasVariableArgument($call))
+            if ((in_array($name, ['middleware', 'withoutmiddleware', 'middlewarefor', 'withoutmiddlewarefor'], true) && $this->hasVariableArgument($call))
                 || ($name === 'group' && $this->hasVariableMiddlewareAttribute($call))) {
+                return true;
+            }
+            if ($this->hasVariableResourceOptions($call)) {
                 return true;
             }
             if (! in_array($name, ['group', ...RouteAuthVisitor::ROUTE_VERBS], true)) {
@@ -3293,8 +3531,40 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         foreach ($this->parser->findNodes($ast, Node\Expr\StaticCall::class) as $call) {
             if ($call instanceof Node\Expr\StaticCall && $call->name instanceof Node\Identifier
                 && ((in_array($call->name->toLowerString(), ['middleware', 'withoutmiddleware'], true) && $this->hasVariableArgument($call))
-                    || ($call->name->toLowerString() === 'group' && $this->hasVariableMiddlewareAttribute($call)))) {
+                    || ($call->name->toLowerString() === 'group' && $this->hasVariableMiddlewareAttribute($call))
+                    || $this->hasVariableResourceOptions($call))) {
                 return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a resource() or apiResource() call is given its options array in a variable,
+     * or an options array with a variable anywhere under a key resourceMiddleware() reads:
+     * 'middleware', 'excluded_middleware' or 'middleware_for'.
+     */
+    private function hasVariableResourceOptions(Node\Expr\MethodCall|Node\Expr\StaticCall $call): bool
+    {
+        if (! $call->name instanceof Node\Identifier || ! in_array($call->name->toLowerString(), ['resource', 'apiresource'], true)) {
+            return false;
+        }
+
+        foreach ($call->args as $index => $arg) {
+            if (! $arg instanceof Node\Arg || ($arg->name !== null ? $arg->name->toLowerString() !== 'options' : $index !== 2)) {
+                continue;
+            }
+            if ($arg->value instanceof Node\Expr\Variable) {
+                return true;
+            }
+            // Only the keys resourceMiddleware() reads, at any depth
+            foreach ($arg->value instanceof Node\Expr\Array_ ? $arg->value->items : [] as $item) {
+                if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_
+                    && in_array($item->key->value, ['middleware', 'excluded_middleware', 'middleware_for'], true)
+                    && $this->parser->findNodes([$item->value], Node\Expr\Variable::class) !== []) {
+                    return true;
+                }
             }
         }
 
@@ -3401,7 +3671,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * non-whitelisted groups continue to be flagged.
      *
      * @param  array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, has_guest: bool, is_static_group: bool}  $group
-     * @param  list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool}>  $routes
+     * @param  list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool, resource_actions: list<string>, registration: int}>  $routes
      * @param  list<string>  $base  The middleware the file's registrations give it (see self::resolveRouteFileBaseMiddleware())
      */
     private function groupLeavesNoRouteOpen(array $group, array $routes, array $base): bool
@@ -5974,7 +6244,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     private array $opaqueStack = [];
 
     /**
-     * @var list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool}>
+     * @var list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool, resource_actions: list<string>, registration: int}>
      */
     private array $collectedRoutes = [];
 
@@ -5982,6 +6252,28 @@ class RouteAuthVisitor extends NodeVisitorAbstract
      * @var list<array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, has_guest: bool, is_static_group: bool}>
      */
     private array $collectedGroups = [];
+
+    /** @var list<string> The actions Route::resource() registers (ResourceRegistrar::$resourceDefaults) */
+    public const RESOURCE_ACTIONS = ['index', 'create', 'store', 'show', 'edit', 'update', 'destroy'];
+
+    /** @var list<string> The actions Route::apiResource() registers */
+    public const API_RESOURCE_ACTIONS = ['index', 'store', 'show', 'update', 'destroy'];
+
+    /**
+     * The middleware a resource is read as running when its options array cannot be
+     * followed, or its 'middleware' key cannot be read: auth, as options that cannot be read
+     * take no auth away.
+     */
+    public const UNREAD_MIDDLEWARE = 'auth';
+
+    /** @var list<string> The resource actions that write, answering POST, PUT, PATCH or DELETE */
+    public const RESOURCE_WRITE_ACTIONS = ['store', 'update', 'destroy'];
+
+    /**
+     * The route registrations collected so far, numbering each: a resource collected once
+     * per action gives each the same number.
+     */
+    private int $registrations = 0;
 
     /** @var list<string> Supported route HTTP verb method names (lowercase) */
     public const ROUTE_VERBS = ['get', 'post', 'put', 'patch', 'delete', 'match', 'any', 'resource', 'apiresource'];
@@ -6025,6 +6317,14 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     private array $scopeReads = [];
 
     /**
+     * Per function scope, keyed as $scopeReads, how many times it writes each variable (see
+     * {@see self::scopeWrites()}), searched once per scope.
+     *
+     * @var array<int, array<string, int>>
+     */
+    private array $scopeWrites = [];
+
+    /**
      * @param  BootstrapRouteParser  $routeParser  The parser that has walked the route file's tree,
      *                                             which reads the chain of each group call
      * @param  array<int, true>  $routerGroups  The group calls the parser finds made on the router,
@@ -6051,7 +6351,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * @return list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool}>
+     * @return list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool, resource_actions: list<string>, registration: int}>
      */
     public function getCollectedRoutes(): array
     {
@@ -6753,7 +7053,9 @@ class RouteAuthVisitor extends NodeVisitorAbstract
      * Walks the MethodCall chain from the outermost node down to the route verb call,
      * collecting ->middleware() / ->withoutMiddleware() / ->prefix() on the route along the
      * way. The verb is called on the Route facade, or on a registrar (see
-     * {@see self::registrarRouteCalls()}), whose attributes the route takes.
+     * {@see self::registrarRouteCalls()}), whose attributes the route takes. A resource reads
+     * its middleware as PendingResourceRegistration does (see self::resourceMiddleware()),
+     * and is collected once per action when some of its actions are given their own.
      *
      * A route assigned to variable $assignedTo is collected only when the scope reads the
      * variable nowhere else, as a later $route->middleware(...) would change it.
@@ -6803,18 +7105,22 @@ class RouteAuthVisitor extends NodeVisitorAbstract
         // replaces the last (RouteRegistrar::attribute()), and every withoutMiddleware()
         // call, as RouteRegistrar merges them
         $registrarAdd = [];
+        $registrarSetsMiddleware = false;
         $registrarCan = [];
         $directRemove = [];
+        $registrarExcludes = false;
         $registrarPrefix = null;
         foreach ($registrar as $call) {
             $name = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
             if ($name === 'middleware') {
                 $registrarAdd = $this->extractMiddlewareArgs($call->args);
+                $registrarSetsMiddleware = true;
             } elseif ($name === 'can') {
                 $registrarCan = [$this->canMiddleware($call)];
             } elseif ($name === 'withoutmiddleware') {
                 // RouteRegistrar passes on only the first argument, a list or one middleware
                 $directRemove = array_merge($directRemove, $this->extractMiddlewareArgs(array_slice($call->args, 0, 1)));
+                $registrarExcludes = true;
             } elseif ($name === 'prefix') {
                 $arg = $call->args[0] ?? null;
                 $registrarPrefix = $arg instanceof Node\Arg && $arg->value instanceof Node\Scalar\String_ ? trim($arg->value->value, '/') : null;
@@ -6826,6 +7132,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
         // left-to-right order: each later ->prefix() call prepends to the URI.
         $directAdd = [];
         $directPrefixes = [];
+        $isResource = in_array($current->name->toLowerString(), ['resource', 'apiresource'], true);
         foreach ($chain as $methodCall) {
             if (! ($methodCall->name instanceof Node\Identifier)) {
                 continue;
@@ -6837,12 +7144,23 @@ class RouteAuthVisitor extends NodeVisitorAbstract
                 // Route::can() adds can: middleware
                 $directAdd[] = $this->canMiddleware($methodCall);
             } elseif ($name === 'withoutmiddleware') {
-                // Route::withoutMiddleware() takes one argument, a list or one middleware
-                $directRemove = array_merge($directRemove, $this->extractMiddlewareArgs(array_slice($methodCall->args, 0, 1)));
+                // Route::withoutMiddleware() takes one argument, a list or one middleware. On a
+                // resource it adds to the options' exclusions, which name only their readable
+                // parts (see self::resourceMiddleware())
+                $directRemove = array_merge($directRemove, $isResource
+                    ? $this->readableResourceMiddlewareArgs(array_slice($methodCall->args, 0, 1))
+                    : $this->extractMiddlewareArgs(array_slice($methodCall->args, 0, 1)));
             } elseif ($name === 'prefix'
                 && ($arg = $methodCall->args[0]->value ?? null) instanceof Node\Scalar\String_) {
                 $directPrefixes[] = trim($arg->value, '/');
             }
+        }
+
+        $resource = $isResource
+            ? $this->resourceMiddleware($current, $chain, $registrarSetsMiddleware ? $registrarAdd : null, $registrarExcludes)
+            : null;
+        if ($resource !== null) {
+            $directRemove = [...$directRemove, ...$resource['excluded']];
         }
 
         // The Route constructor applies the registrar's prefix before any ->prefix() call on the route
@@ -6872,33 +7190,485 @@ class RouteAuthVisitor extends NodeVisitorAbstract
 
         [$uri, $matchUris] = $this->composeRouteUris($ownUri, $directPrefixes);
 
-        // Compute effective middleware: inherited from stack → apply direct. Every exclusion,
-        // the groups' and the route's own, drops the route's own middleware too
-        // (Router::resolveMiddleware())
-        $removed = array_values(array_unique([...$this->stackRemovals(), ...$directRemove, ...$actionRemove]));
-        $own = [...$registrarAdd, ...$registrarCan, ...$directAdd];
-        $effective = array_diff(array_unique([...$this->computeStackMiddleware(), ...$own]), $removed);
         // What the route would carry without its own exclusions, which may opt it out of auth
         $groupRemoved = array_values(array_unique([...$this->stackRemovals(), ...$actionRemove]));
+        // A resource's chained exclusions that cannot be read take no auth away
+        $opaque = in_array(true, $this->opaqueStack, true) || ! $this->routeExclusionsReadable($isResource ? $registrar : [...$registrar, ...$chain], $actionExcluded);
+        $registration = $this->registrations++;
 
-        $this->collectedRoutes[] = [
-            'uri' => $uri,
-            'match_uris' => $matchUris,
-            'http_methods' => $httpMethods,
-            'controller' => $controller,
-            'action' => $action,
-            'is_closure' => $isClosure,
-            'middleware' => array_values($effective),
-            'unregistered_middleware' => array_values(array_diff(array_unique([...$this->computeStackMiddleware(false), ...$own]), $removed)),
-            'direct_remove' => $directRemove,
-            'action_remove' => $actionRemove,
-            'removed' => $removed,
-            'middleware_before_direct' => array_values(array_diff(array_unique([...$this->computeStackMiddleware(), ...$own]), $groupRemoved)),
-            'removed_before_direct' => $groupRemoved,
-            'opaque_removals' => in_array(true, $this->opaqueStack, true) || ! $this->routeExclusionsReadable([...$registrar, ...$chain], $actionExcluded),
-            'line' => $current->getStartLine(),
-            'every_url' => $this->everyUrl,
+        // A resource given middleware or exclusions for some of its actions is collected once
+        // per action, each with what Laravel gives it
+        $actions = $resource === null || ($resource['for'] === [] && $resource['remove'] === [])
+            ? [null]
+            : ($current->name->toLowerString() === 'resource' ? self::RESOURCE_ACTIONS : self::API_RESOURCE_ACTIONS);
+        foreach ($actions as $resourceAction) {
+            $forRemove = $resource !== null && $resourceAction !== null ? $resource['remove'][$resourceAction] ?? [] : [];
+            // A read action's own exclusions opt it out as a route's withoutMiddleware() does;
+            // a write action's only drop its middleware, so one excluding auth is reported
+            $ownRemove = in_array($resourceAction, self::RESOURCE_WRITE_ACTIONS, true) ? $directRemove : array_values(array_unique([...$directRemove, ...$forRemove]));
+
+            // Compute effective middleware: inherited from stack → apply direct. Every exclusion,
+            // the groups' and the route's own, drops the route's own middleware too
+            // (Router::resolveMiddleware())
+            $removed = array_values(array_unique([...$this->stackRemovals(), ...$directRemove, ...$actionRemove, ...$forRemove]));
+            $own = $resource === null
+                ? [...$registrarAdd, ...$registrarCan, ...$directAdd]
+                : [...($resourceAction !== null ? $resource['for'][$resourceAction] ?? $resource['middleware'] : $resource['middleware']), ...$registrarCan];
+            $effective = array_diff(array_unique([...$this->computeStackMiddleware(), ...$own]), $removed);
+
+            $this->collectedRoutes[] = [
+                'uri' => $uri,
+                'match_uris' => $matchUris,
+                'http_methods' => $httpMethods,
+                'controller' => $controller,
+                'action' => $action,
+                'is_closure' => $isClosure,
+                'middleware' => array_values($effective),
+                'unregistered_middleware' => array_values(array_diff(array_unique([...$this->computeStackMiddleware(false), ...$own]), $removed)),
+                'direct_remove' => $ownRemove,
+                'action_remove' => $actionRemove,
+                'removed' => $removed,
+                'middleware_before_direct' => array_values(array_diff(array_unique([...$this->computeStackMiddleware(), ...$own]), $groupRemoved)),
+                'removed_before_direct' => $groupRemoved,
+                'opaque_removals' => $opaque,
+                'line' => $current->getStartLine(),
+                'every_url' => $this->everyUrl,
+                'resource_actions' => $resourceAction !== null ? [$resourceAction] : [],
+                'registration' => $registration,
+            ];
+        }
+    }
+
+    /**
+     * The middleware a resource registration applies, as Laravel 9 to 13 read it: the
+     * middleware every action runs, the middleware some actions run in its place, the
+     * exclusions some actions add, and the exclusions the options array gives.
+     *
+     * RouteRegistrar::resource() passes its attributes over the options array (the third
+     * argument), so the registrar's last middleware() call takes the place of the options'
+     * 'middleware' key, and its withoutMiddleware() calls the place of 'excluded_middleware'.
+     * ResourceRegistrar::getResourceAction() applies both. The calls chained after the
+     * registration then change them in order, as PendingResourceRegistration does:
+     * middleware() replaces the middleware with its one argument and adds it to every action
+     * given its own; middlewareFor() gives the listed actions the middleware set so far plus
+     * its own; withoutMiddlewareFor() replaces the listed actions' own exclusions, which add
+     * to the route's. Each takes one action or a list of them, by position or by parameter
+     * name. The options' 'middleware_for' key adds middleware to the actions it lists, as
+     * Laravel before 11.38 ignores it; its 'excluded_middleware_for' key is not read, for the
+     * same reason, as it may leave auth in place.
+     *
+     * Middleware that cannot be read, such as a call or a class constant other than ::class,
+     * counts as none, as for any route: a middleware(), middlewareFor() or 'middleware_for'
+     * value names only its readable parts. A middleware() or middlewareFor() call whose value
+     * cannot be read, or is unpacked, adds those parts to what the action ran before rather
+     * than replacing it, as the replacement may keep auth.
+     *
+     * What can take auth away credits it when it cannot be read. An exclusion names only its
+     * readable parts, and one that cannot be read does not withhold the middleware the route
+     * file's registration applies. A method list with an action that cannot be read, or that
+     * is unpacked, credits auth: middlewareFor() adds its middleware to every action, and
+     * withoutMiddlewareFor() removes nothing, keeping of each action's earlier exclusions only
+     * what it would also exclude. An options array that cannot be followed, such as one built
+     * by a call, unpacking another, or held in a variable written again after its literal, or
+     * a 'middleware' key that cannot be read, is read as running auth, under
+     * self::UNREAD_MIDDLEWARE, unless the registrar sets the middleware. A value held in a
+     * variable is read as the value the route parser's walk gives it (see
+     * AuthenticationAnalyzer::registersOffTheFacade()).
+     *
+     * @param  list<Node\Expr\MethodCall>  $chain  The calls chained after the registration, outermost first
+     * @param  list<string>|null  $registrarMiddleware  The registrar's middleware, null when it sets none
+     * @param  bool  $registrarExcludes  Whether the registrar excludes middleware, in place of the options
+     * @return array{middleware: list<string>, for: array<string, list<string>>, remove: array<string, list<string>>, excluded: list<string>}
+     */
+    private function resourceMiddleware(Node\Expr\MethodCall|Node\Expr\StaticCall $registration, array $chain, ?array $registrarMiddleware, bool $registrarExcludes): array
+    {
+        $optionsArg = $this->callArgument($registration, 'options', 2);
+        $options = $optionsArg !== null ? BootstrapRouteParser::heldValue($optionsArg->value) : null;
+        $options = $options instanceof Node\Expr\Array_ && $this->resourceOptionsReadable($optionsArg, $options) ? $options : null;
+
+        // Options given but not read, or perhaps unpacked from an argument
+        $optionsUnread = $options === null && ($optionsArg !== null
+            || array_filter($registration->args, fn (Node $arg): bool => $arg instanceof Node\Arg && $arg->unpack) !== []);
+
+        $optionMiddleware = $options !== null ? $this->actionAttribute($options, 'middleware') : null;
+        $middleware = $registrarMiddleware ?? match (true) {
+            // Options that cannot be read, or a middleware key that cannot, take no auth away
+            $optionsUnread,
+            $optionMiddleware !== null && ! $this->resourceMiddlewareReadable($optionMiddleware) => [self::UNREAD_MIDDLEWARE],
+            $optionMiddleware !== null => $this->extractMiddlewareValue($optionMiddleware),
+            default => [],
+        };
+
+        $optionExcluded = ! $registrarExcludes && $options !== null ? $this->actionAttribute($options, 'excluded_middleware') : null;
+        $excluded = $optionExcluded !== null ? $this->readableResourceMiddleware($optionExcluded) : [];
+
+        // Laravel before 11.38 ignores the options' middleware_for, leaving an action the
+        // middleware every action runs, so the key is read as adding to it
+        $for = [];
+        $optionFor = $options !== null ? BootstrapRouteParser::heldValue($this->actionAttribute($options, 'middleware_for') ?? new Node\Expr\Array_) : null;
+        foreach ($optionFor instanceof Node\Expr\Array_ ? $optionFor->items : [] as $item) {
+            if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_) {
+                $for[$item->key->value] = [...$middleware, ...$this->readableResourceMiddleware($item->value)];
+            }
+        }
+
+        $remove = [];
+        foreach (array_reverse($chain) as $call) {
+            $name = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
+            if ($name === 'middleware') {
+                // Middleware that cannot be read, or unpacked, adds what can be read to the
+                // middleware so far rather than replacing it, so it takes no auth away
+                $arg = $this->callArgument($call, 'middleware', 0);
+                // A literal null wraps to no middleware (Arr::wrap()), replacing it as [] does
+                $null = $arg !== null && $arg->value instanceof Node\Expr\ConstFetch && $arg->value->name->toLowerString() === 'null';
+                $readable = $null || ($arg !== null && $this->resourceMiddlewareReadable($arg->value));
+                $added = $null ? [] : ($readable && $arg !== null ? $this->extractMiddlewareValue($arg->value) : $this->readableResourceMiddlewareArgs($call->args));
+                $middleware = $readable ? $added : [...$middleware, ...$added];
+                foreach ($for as $method => $names) {
+                    $for[$method] = [...$names, ...$added];
+                }
+
+                continue;
+            }
+            if ($name !== 'middlewarefor' && $name !== 'withoutmiddlewarefor') {
+                continue;
+            }
+
+            $methods = $this->callArgument($call, 'methods', 0);
+            $arg = $this->callArgument($call, 'middleware', 1);
+            $readable = $arg !== null && $this->resourceMiddlewareReadable($arg->value);
+            // Middleware that is unpacked is read from every argument after the method list,
+            // or from every argument when the list is unpacked too
+            $names = $arg !== null ? $this->readableResourceMiddleware($arg->value) : $this->readableResourceMiddlewareArgs(array_slice($call->args, $methods !== null ? 1 : 0));
+            $listed = $methods !== null ? $this->resourceMethodNames($methods->value) : [null];
+
+            if (in_array(null, $listed, true)) {
+                // A method list that cannot be read credits auth: middlewareFor() adds its
+                // middleware to every action, and withoutMiddlewareFor() removes nothing,
+                // keeping of an action's earlier exclusions, which it may replace, only what
+                // it would exclude too
+                if ($name === 'middlewarefor') {
+                    foreach (self::RESOURCE_ACTIONS as $method) {
+                        $for[$method] = [...$for[$method] ?? [], ...$middleware, ...$names];
+                    }
+                } else {
+                    foreach ($remove as $method => $earlier) {
+                        $remove[$method] = $readable ? array_values(array_intersect($earlier, $names)) : [];
+                    }
+                }
+
+                continue;
+            }
+
+            foreach ($listed as $method) {
+                if ($name === 'middlewarefor') {
+                    // Middleware that cannot be read keeps what the action ran before
+                    $for[$method] = $readable ? [...$middleware, ...$names] : [...$for[$method] ?? [], ...$middleware, ...$names];
+
+                    continue;
+                }
+
+                $remove[$method] = $names;
+            }
+        }
+
+        return [
+            'middleware' => $middleware,
+            'for' => $for,
+            'remove' => $remove,
+            'excluded' => $excluded,
         ];
+    }
+
+    /**
+     * Whether a resource's options array can be read: it unpacks no other array, and a
+     * variable holding it is written at most once in its scope, by the assignment the route
+     * parser's walk reads; reading it, such as for another resource, does not change it.
+     */
+    private function resourceOptionsReadable(Node\Arg $arg, Node\Expr\Array_ $options): bool
+    {
+        foreach ($options->items as $item) {
+            if ($item instanceof Node\Expr\ArrayItem && $item->unpack) {
+                return false;
+            }
+        }
+
+        if (! $arg->value instanceof Node\Expr\Variable) {
+            return true;
+        }
+
+        $writes = is_string($arg->value->name) ? $this->variableWrites($arg->value->name) : null;
+
+        return $writes !== null && $writes <= 1;
+    }
+
+    /**
+     * How many times the scope being visited writes a variable (see self::scopeWrites()).
+     * Null when the scope may write variables it does not name (see self::variableReads()).
+     * Each scope is searched once, for every variable it writes.
+     */
+    private function variableWrites(string $name): ?int
+    {
+        if ($this->scopeReads() === null) {
+            return null;
+        }
+
+        $function = end($this->functionStack) ?: null;
+        $key = $function !== null ? spl_object_id($function) : 0;
+        $this->scopeWrites[$key] ??= self::scopeWrites($function !== null ? $function->getStmts() ?? [] : $this->fileNodes);
+
+        return $this->scopeWrites[$key][$name] ?? 0;
+    }
+
+    /**
+     * How many times one function scope writes each variable: assigns it or an element or
+     * property of it, in any form of assignment or destructuring, binds it by reference,
+     * imports it by reference into a closure, unsets it or iterates into it. A function,
+     * closure, arrow function or class declared in the scope has a scope of its own, so its
+     * body is not searched; a closure's imports are read in this one.
+     *
+     * @param  array<Node>  $nodes  The scope's statements
+     * @return array<string, int>
+     *
+     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
+     */
+    public static function scopeWrites(array $nodes): array
+    {
+        $writes = [];
+        foreach (self::scopeNodes($nodes) as $node) {
+            $targets = match (true) {
+                $node instanceof Node\Expr\Assign, $node instanceof Node\Expr\AssignOp => [$node->var],
+                $node instanceof Node\Expr\AssignRef => [$node->var, $node->expr],
+                $node instanceof Node\Expr\PreInc, $node instanceof Node\Expr\PreDec, $node instanceof Node\Expr\PostInc, $node instanceof Node\Expr\PostDec => [$node->var],
+                $node instanceof Node\ClosureUse => $node->byRef ? [$node->var] : [],
+                $node instanceof Node\Stmt\Unset_ => $node->vars,
+                $node instanceof Node\Stmt\Foreach_ => [$node->valueVar, $node->keyVar],
+                default => [],
+            };
+            $written = [];
+            foreach ($targets as $target) {
+                foreach (self::writtenVariables($target) as $variable) {
+                    $written[$variable] = true;
+                }
+            }
+            foreach (array_keys($written) as $variable) {
+                $writes[$variable] = ($writes[$variable] ?? 0) + 1;
+            }
+        }
+
+        return $writes;
+    }
+
+    /**
+     * The nodes of one function scope: its statements and everything within them, but the
+     * body of a function, closure, arrow function or class declared there, each a scope of
+     * its own. A closure's imports belong to this scope and are kept.
+     *
+     * @param  array<Node>  $nodes  The scope's statements
+     * @return list<Node>
+     *
+     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
+     */
+    public static function scopeNodes(array $nodes): array
+    {
+        $found = [];
+        $pending = array_reverse($nodes);
+        while ($pending !== []) {
+            $node = array_pop($pending);
+            $found[] = $node;
+            if ($node instanceof Node\Expr\Closure) {
+                array_push($pending, ...array_reverse($node->uses));
+
+                continue;
+            }
+            if ($node instanceof Node\Expr\ArrowFunction || $node instanceof Node\Stmt\Function_
+                || $node instanceof Node\Stmt\ClassLike || $node instanceof Node\Stmt\ClassMethod) {
+                continue;
+            }
+            $children = [];
+            foreach ($node->getSubNodeNames() as $name) {
+                foreach (is_array($node->{$name}) ? $node->{$name} : [$node->{$name}] as $child) {
+                    if ($child instanceof Node) {
+                        $children[] = $child;
+                    }
+                }
+            }
+            array_push($pending, ...array_reverse($children));
+        }
+
+        return $found;
+    }
+
+    /**
+     * The names of the variables a write target writes: the variable at the root of an
+     * element or property fetch, or each one a list or array destructures into.
+     *
+     * @return list<string>
+     */
+    private static function writtenVariables(?Node $target): array
+    {
+        if ($target instanceof Node\Expr\List_ || $target instanceof Node\Expr\Array_) {
+            $names = [];
+            foreach ($target->items as $item) {
+                if ($item instanceof Node\Expr\ArrayItem) {
+                    $names = [...$names, ...self::writtenVariables($item->value)];
+                }
+            }
+
+            return $names;
+        }
+        while ($target instanceof Node\Expr\ArrayDimFetch || $target instanceof Node\Expr\PropertyFetch || $target instanceof Node\Expr\NullsafePropertyFetch) {
+            $target = $target->var;
+        }
+
+        return $target instanceof Node\Expr\Variable && is_string($target->name) ? [$target->name] : [];
+    }
+
+    /**
+     * The middleware a resource's middleware value names that can be read: each item of a
+     * list, or the value itself, a variable read as the value the route parser's walk gives
+     * it. A part that cannot be read, such as a call or a class constant other than ::class,
+     * names none, so it is never read as the class the constant is on.
+     *
+     * @return list<string>
+     */
+    private function readableResourceMiddleware(Node\Expr $value): array
+    {
+        $held = BootstrapRouteParser::heldValue($value);
+        if (! $held instanceof Node\Expr\Array_) {
+            return $this->resourceMiddlewareReadable($value) ? $this->extractMiddlewareValue($value) : [];
+        }
+
+        $names = [];
+        foreach ($held->items as $item) {
+            if ($item instanceof Node\Expr\ArrayItem && ! $item->unpack) {
+                $names = [...$names, ...$this->readableResourceMiddleware($item->value)];
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * The middleware a resource call's arguments name that can be read (see
+     * self::readableResourceMiddleware()), an unpacked argument read as the list it unpacks.
+     *
+     * @param  array<Node>  $args
+     * @return list<string>
+     */
+    private function readableResourceMiddlewareArgs(array $args): array
+    {
+        $names = [];
+        foreach ($args as $arg) {
+            if ($arg instanceof Node\Arg) {
+                $names = [...$names, ...$this->readableResourceMiddleware($arg->value)];
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * Whether a resource's middleware can be read, as self::middlewareReadable() reads it,
+     * with no class constant other than ::class anywhere in it outside a using() call's
+     * arguments, such as one a guard is appended to, as the visitor does not know its value.
+     */
+    private function resourceMiddlewareReadable(Node\Expr $value): bool
+    {
+        if (! $this->middlewareReadable($value)) {
+            return false;
+        }
+
+        $value = BootstrapRouteParser::heldValue($value);
+        if ($value instanceof Node\Expr\Array_) {
+            foreach ($value->items as $item) {
+                if ($item instanceof Node\Expr\ArrayItem && ! $this->resourceMiddlewareReadable($item->value)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return ! self::holdsUnknownConstant($value);
+    }
+
+    /**
+     * Whether a node holds a class constant other than ::class, which the visitor does not
+     * know the value of. The arguments of a Class::using(...) call are not searched, as the
+     * call is read as naming its class whatever they are (see self::extractMiddlewareValue()).
+     */
+    private static function holdsUnknownConstant(Node $node): bool
+    {
+        if ($node instanceof Node\Expr\ClassConstFetch) {
+            return ! ($node->name instanceof Node\Identifier && $node->name->toLowerString() === 'class');
+        }
+        if ($node instanceof Node\Expr\StaticCall && $node->class instanceof Node\Name
+            && $node->name instanceof Node\Identifier && $node->name->toLowerString() === 'using') {
+            return false;
+        }
+
+        foreach ($node->getSubNodeNames() as $name) {
+            $children = $node->{$name};
+            foreach (is_array($children) ? $children : [$children] as $child) {
+                if ($child instanceof Node && self::holdsUnknownConstant($child)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The argument a call passes a parameter, by its name or, when not named, by its
+     * position. Null when it passes none, or an unpacked argument at or before that
+     * position may hold it.
+     */
+    private function callArgument(Node\Expr\MethodCall|Node\Expr\StaticCall $call, string $name, int $position): ?Node\Arg
+    {
+        foreach ($call->args as $index => $arg) {
+            if (! $arg instanceof Node\Arg) {
+                continue;
+            }
+            if ($arg->unpack) {
+                if ($index <= $position) {
+                    return null;
+                }
+
+                continue;
+            }
+            if ($arg->name !== null ? $arg->name->toLowerString() === strtolower($name) : $index === $position) {
+                return $arg;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The resource actions a middlewareFor() or withoutMiddlewareFor() argument names, as
+     * Arr::wrap() reads it: each item of an array, or the value itself, a variable read as the
+     * value the route parser's walk gives it, when the walk runs. Null stands for one that
+     * cannot be read.
+     *
+     * @return list<string|null>
+     */
+    private function resourceMethodNames(Node\Expr $value): array
+    {
+        $value = BootstrapRouteParser::heldValue($value);
+        $items = [];
+        if ($value instanceof Node\Expr\Array_) {
+            foreach ($value->items as $item) {
+                if ($item instanceof Node\Expr\ArrayItem) {
+                    $items[] = BootstrapRouteParser::heldValue($item->value);
+                }
+            }
+        } else {
+            $items[] = $value;
+        }
+
+        return array_map(fn (Node\Expr $item): ?string => $item instanceof Node\Scalar\String_ ? $item->value : null, $items);
     }
 
     /**

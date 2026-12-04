@@ -645,6 +645,468 @@ PHP;
         $this->assertHasIssueContaining('APIRESOURCE route without authentication middleware', $result);
     }
 
+    /**
+     * @dataProvider resourceMiddlewareForProvider
+     */
+    #[DataProvider('resourceMiddlewareForProvider')]
+    public function test_resource_reads_middleware_for_each_action(string $routes, ?string $reported): void
+    {
+        $tempDir = $this->createTempDirectory(['routes/web.php' => "<?php\n\n{$routes}\n"]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        if ($reported !== null) {
+            $this->assertFailed($result);
+            $this->assertHasIssueContaining($reported, $result);
+            $this->assertIssueCount(1, $result);
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string|null}>
+     */
+    public static function resourceMiddlewareForProvider(): array
+    {
+        $resource = "Route::resource('albums', AlbumController::class)";
+        $apiResource = "Route::apiResource('albums', AlbumController::class)";
+        $writes = "['store', 'update', 'destroy']";
+        $reported = 'RESOURCE route without authentication middleware';
+
+        return [
+            // PendingResourceRegistration::middlewareFor() gives the listed actions their own middleware.
+            'auth for every write action' => ["{$resource}->middlewareFor({$writes}, 'auth');", null],
+            'auth for each write action as a string' => ["{$resource}->middlewareFor('store', 'auth')->middlewareFor('update', 'auth')->middlewareFor('destroy', 'auth');", null],
+            'a guarded auth for every write action' => ["{$resource}->middlewareFor({$writes}, 'auth:sanctum');", null],
+            'auth for every write action of an api resource' => ["{$apiResource}->middlewareFor({$writes}, 'auth');", null],
+            // A later middleware() adds to the middleware middlewareFor() gave.
+            'auth for the writes kept by a later middleware() call' => ["{$resource}->middlewareFor({$writes}, 'auth')->middleware('verified');", null],
+            'auth from a later middleware() call' => ["{$resource}->middlewareFor({$writes}, 'verified')->middleware('auth');", null],
+            'auth for the writes after other middleware' => ["{$resource}->middleware('throttle:60,1')->middlewareFor({$writes}, 'auth');", null],
+            'auth for the writes on a registrar' => ["Route::prefix('studio')->resource('albums', AlbumController::class)->middlewareFor({$writes}, 'auth');", null],
+            'auth for the writes on a registrar variable' => ["\$studio = Route::prefix('studio');\n\$studio->resource('albums', AlbumController::class)->middlewareFor({$writes}, 'auth');", null],
+            // withoutMiddlewareFor() excludes middleware from the listed actions alone.
+            'auth excluded from a read action' => ["{$resource}->middleware('auth')->withoutMiddlewareFor(['index', 'show'], 'auth');", null],
+            'auth excluded from a write action' => ["{$resource}->middleware('auth')->withoutMiddlewareFor(['store'], 'auth');", $reported],
+            'auth excluded from an api resource write action' => ["{$apiResource}->middleware('auth')->withoutMiddlewareFor('destroy', 'auth');", 'APIRESOURCE route without authentication middleware'],
+            // A method list that cannot be read, or is unpacked, is read as crediting auth:
+            // middlewareFor() covers every action and withoutMiddlewareFor() removes nothing.
+            'auth for an unread method list' => ["\$actions = config('studio.actions');\n{$resource}->middlewareFor(\$actions, 'auth');", null],
+            'auth excluded from an unread method list' => ["\$actions = config('studio.actions');\n{$resource}->middleware('auth')->withoutMiddlewareFor(\$actions, 'auth');", null],
+            'auth excluded from an unread list before a readable one' => ["\$a = config('studio.actions');\n{$resource}->middleware('auth')->withoutMiddlewareFor(\$a, 'auth')->withoutMiddlewareFor('store', 'throttle');", null],
+            'auth for an unpacked method list' => ["\$w = config('studio.actions');\n{$resource}->middlewareFor(...[\$w, 'auth']);", null],
+            'auth excluded from an unpacked method list' => ["\$w = config('studio.actions');\n{$resource}->middleware('auth')->withoutMiddlewareFor(...[\$w, 'auth']);", null],
+            // Controls
+            'auth for a read action only' => ["{$resource}->middlewareFor(['index'], 'auth');", $reported],
+            'auth for some write actions' => ["{$resource}->middlewareFor(['store', 'update'], 'auth');", $reported],
+            'throttle for every write action' => ["{$resource}->middlewareFor({$writes}, 'throttle:6,1');", $reported],
+            'auth replaced by a later middlewareFor() call' => ["{$resource}->middlewareFor({$writes}, 'auth')->middlewareFor('store', 'verified');", $reported],
+            // An action's own auth exclusion opts a read action out, as a route's withoutMiddleware() does.
+            'auth excluded from read actions in a group' => ["Route::group(['middleware' => 'web'], function () {\n    {$resource}->middleware('auth')->withoutMiddlewareFor(['index', 'show'], 'auth');\n});", null],
+            'auth excluded from the form actions in a group' => ["Route::group(['middleware' => 'web'], function () {\n    {$resource}->middleware('auth')->withoutMiddlewareFor(['create', 'edit'], 'auth');\n});", null],
+            // A method list assigned in the file is read.
+            'auth for a method list held in a variable' => ["\$actions = {$writes};\n{$resource}->middlewareFor(\$actions, 'auth');", null],
+            // PendingResourceRegistration::middleware() replaces the middleware the registrar or the options gave.
+            'registrar auth replaced by middleware()' => ["Route::middleware('auth')->resource('albums', AlbumController::class)->middleware('verified');", $reported],
+            'auth replaced by a later middleware() call' => ["{$resource}->middleware('auth')->middleware('throttle:6,1');", $reported],
+            'auth for the writes replaced by a later middleware() call' => ["{$resource}->middleware('auth')->middlewareFor(['index'], 'verified')->middleware('throttle:6,1');", $reported],
+            'auth as a second middleware() argument' => ["{$resource}->middleware('verified', 'auth');", $reported],
+            'options auth replaced by middleware()' => ["Route::resource('albums', AlbumController::class, ['middleware' => 'auth'])->middleware('verified');", $reported],
+            'registrar auth over the options' => ["Route::middleware('auth')->resource('albums', AlbumController::class, ['middleware' => 'verified']);", null],
+            'auth as the last middleware() call' => ["{$resource}->middleware('verified')->middleware('auth');", null],
+            // Named arguments are read by name.
+            'auth for the writes by named arguments' => ["{$resource}->middlewareFor(middleware: 'auth', methods: {$writes});", null],
+            'auth excluded from a write action by named arguments' => ["{$resource}->middleware('auth')->withoutMiddlewareFor(middleware: 'auth', methods: 'store');", $reported],
+            // ResourceRegistrar::getResourceAction() applies the options array's middleware.
+            'auth in the options' => ["Route::resource('albums', AlbumController::class, ['middleware' => 'auth']);", null],
+            'a guarded auth in the api resource options' => ["Route::apiResource('albums', AlbumController::class, ['middleware' => ['auth:sanctum']]);", null],
+            'auth for the writes in the options' => ["Route::resource('albums', AlbumController::class, ['middleware_for' => ['store' => 'auth', 'update' => 'auth', 'destroy' => 'auth']]);", null],
+            'auth for some writes in the options' => ["Route::resource('albums', AlbumController::class, ['middleware_for' => ['store' => 'auth']]);", $reported],
+            // Unpacked middleware() arguments are read, and one that cannot be read takes no auth away.
+            'auth unpacked into middleware()' => ["{$resource}->middleware(...['auth']);", null],
+            'auth unpacked from a variable into middleware()' => ["\$guards = ['auth'];\n{$resource}->middleware(...\$guards);", null],
+            'auth kept by an unread middleware() call' => ["{$resource}->middleware('auth')->middleware(config('studio.middleware'));", null],
+            'auth for the writes kept by an unread middlewareFor() call' => ["{$resource}->middlewareFor({$writes}, 'auth')->middlewareFor('store', config('studio.middleware'));", null],
+            'auth for the writes kept by an unpacked middlewareFor() call' => ["\$rest = [config('studio.middleware')];\n{$resource}->middlewareFor({$writes}, 'auth')->middlewareFor('store', ...\$rest);", null],
+            // A null middleware() argument wraps to no middleware, replacing auth.
+            'registrar auth replaced by a null middleware()' => ["Route::middleware('auth')->resource('albums', AlbumController::class)->middleware(null);", $reported],
+            'auth replaced by a null middleware()' => ["{$resource}->middleware('auth')->middleware(null);", $reported],
+            // A class constant other than ::class cannot be read, so it takes no auth away.
+            'auth kept by a class constant' => ["{$resource}->middleware('auth')->middleware(\\App\\Mw::GUARDS);", null],
+            'registrar auth kept by a class constant' => ["Route::middleware('auth')->resource('albums', AlbumController::class)->middleware(\\App\\Mw::ADMIN);", null],
+            // A class constant other than ::class anywhere in the middleware cannot be read.
+            'auth kept by a class constant with a guard' => ["{$resource}->middleware('auth')->middleware(\\App\\Mw::GUARD.':web');", null],
+            'auth kept by a list with a class constant with a guard' => ["{$resource}->middleware('auth')->middleware(['verified', \\App\\Mw::GUARD.':web']);", null],
+            'auth for the writes kept by a class constant with a guard' => ["{$resource}->middlewareFor({$writes}, 'auth')->middlewareFor('store', \\App\\Mw::GUARD.':web');", null],
+            // A using() call names its class, whatever guard it is given.
+            'auth by using() with a guard constant' => ["{$resource}->middleware(\\Illuminate\\Auth\\Middleware\\Authenticate::using(\\App\\Guard::WEB));", null],
+            'auth by using() with a guard constant in a list' => ["{$resource}->middleware([\\Illuminate\\Auth\\Middleware\\Authenticate::using(\\App\\Guard::WEB)]);", null],
+            'auth by using() with an enum case value' => ["{$resource}->middleware(\\Illuminate\\Auth\\Middleware\\Authenticate::using(\\App\\Guard::Web->value));", null],
+            'auth by using() held in a variable' => ["\$m = \\Illuminate\\Auth\\Middleware\\Authenticate::using(\\App\\Guard::WEB);\n{$resource}->middleware(\$m);", null],
+            // A constant other than ::class excludes nothing, though it is on the Authenticate class.
+            'auth excluded by a constant on the Authenticate class' => ["{$resource}->middleware('auth')->withoutMiddlewareFor('store', \\Illuminate\\Auth\\Middleware\\Authenticate::GUARD);", null],
+            'auth excluded by a list with a constant on the Authenticate class' => ["{$resource}->middleware('auth')->withoutMiddlewareFor('store', [\\Illuminate\\Auth\\Middleware\\Authenticate::GUARD]);", null],
+            'auth excluded by a variable holding a constant on the Authenticate class' => ["\$g = \\Illuminate\\Auth\\Middleware\\Authenticate::GUARD;\n{$resource}->middleware('auth')->withoutMiddlewareFor('store', \$g);", null],
+            // An unread method list may cover any action, so it keeps no earlier exclusion of auth.
+            'auth exclusion replaced from an unread method list' => ["\$a = config('studio.actions');\n{$resource}->middleware('auth')->withoutMiddlewareFor('store', 'auth')->withoutMiddlewareFor(\$a, 'throttle');", null],
+            'auth exclusion replaced from an unpacked method list' => ["\$a = [config('studio.actions'), 'throttle'];\n{$resource}->middleware('auth')->withoutMiddlewareFor('store', 'auth')->withoutMiddlewareFor(...\$a);", null],
+            'auth exclusion replaced from a partly read method list' => ["\$x = config('studio.action');\n{$resource}->middleware('auth')->withoutMiddlewareFor('store', 'auth')->withoutMiddlewareFor(['index', \$x], 'throttle');", null],
+            // An options array that cannot be read takes no auth away.
+            'auth in options written after their literal' => ["\$o = ['middleware' => 'auth'];\n\$o['names'] = 'albums';\nRoute::resource('albums', AlbumController::class, \$o);", null],
+            'auth in options replaced after their literal' => ["\$o = ['middleware' => 'verified'];\n\$o['middleware'] = 'auth';\nRoute::resource('albums', AlbumController::class, \$o);", null],
+            'auth unpacked into the options' => ["Route::resource('albums', AlbumController::class, [...['middleware' => 'auth']]);", null],
+            'auth in options unpacked from a variable' => ["\$o = ['middleware' => 'auth'];\nRoute::resource('albums', AlbumController::class, [...\$o]);", null],
+            'auth in options built by a call' => ["Route::resource('albums', AlbumController::class, array_merge(['middleware' => 'auth'], []));", null],
+            'unread middleware in the options' => ["Route::resource('albums', AlbumController::class, ['middleware' => config('studio.middleware')]);", null],
+            'options middleware without auth' => ["Route::resource('albums', AlbumController::class, ['middleware' => 'throttle']);", $reported],
+            // Middleware unpacked into middlewareFor() is read.
+            'auth unpacked into middlewareFor()' => ["\$g = ['auth'];\n{$resource}->middlewareFor({$writes}, ...\$g);", null],
+            'auth unpacked from a list into middlewareFor()' => ["{$resource}->middlewareFor({$writes}, ...['auth']);", null],
+            // A variable nested in an options key that is read starts the walk.
+            'auth for the writes in a nested list held in a variable' => ["\$g = 'auth';\nRoute::resource('albums', AlbumController::class, ['middleware_for' => ['store' => [\$g], 'update' => [\$g], 'destroy' => [\$g]]]);", null],
+            // Laravel before 11.38 ignores the options' middleware_for key, so it only adds middleware.
+            'registrar auth beside the options middleware_for' => ["Route::middleware('auth')->resource('albums', AlbumController::class, ['middleware_for' => ['store' => 'throttle:6,1']]);", null],
+            'options auth beside the options middleware_for' => ["Route::resource('albums', AlbumController::class, ['middleware' => 'auth', 'middleware_for' => ['store' => 'throttle:6,1']]);", null],
+            // An options array held in a variable is read.
+            'auth in options held in a variable' => ["\$options = ['middleware' => 'auth'];\nRoute::resource('albums', AlbumController::class, \$options);", null],
+            'auth held in a variable in the options' => ["\$guard = 'auth';\nRoute::resource('albums', AlbumController::class, ['middleware' => \$guard]);", null],
+            'auth for the writes held in a variable in the options' => ["\$writes = ['store' => 'auth', 'update' => 'auth', 'destroy' => 'auth'];\nRoute::resource('albums', AlbumController::class, ['middleware_for' => \$writes]);", null],
+        ];
+    }
+
+    public function test_resource_middleware_for_credits_each_controller_action(): void
+    {
+        $routes = <<<'PHP'
+<?php
+
+use App\Http\Controllers\AlbumController;
+use Illuminate\Support\Facades\Route;
+
+Route::resource('albums', AlbumController::class)->middlewareFor(['store', 'update', 'destroy'], 'auth');
+PHP;
+
+        $controller = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class AlbumController extends Controller
+{
+    public function create()
+    {
+        return view('albums.create');
+    }
+
+    public function store()
+    {
+        return redirect('/albums');
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => $routes,
+            'app/Http/Controllers/AlbumController.php' => $controller,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        // create() is a read action without auth, graded as a GET route is: public
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @dataProvider unreadResourceExclusionProvider
+     */
+    #[DataProvider('unreadResourceExclusionProvider')]
+    public function test_unread_resource_exclusion_keeps_the_registration_auth(string $registration, string $routes): void
+    {
+        $registrations = [
+            'bootstrap' => ['bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },")],
+            'provider' => ['app/Providers/RouteServiceProvider.php' => self::routeServiceProvider("Route::middleware('auth')->group(base_path('routes/members.php'));")],
+        ];
+
+        $result = $this->analyzeMembersRegistration(
+            $registrations[$registration],
+            "<?php\n\nuse App\\Http\\Controllers\\PhotoController;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        );
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function unreadResourceExclusionProvider(): array
+    {
+        $resource = "Route::resource('photos', PhotoController::class)";
+
+        return [
+            'a call' => ['bootstrap', "{$resource}->withoutMiddlewareFor('store', config('studio.middleware'));"],
+            'a variable holding a call' => ['bootstrap', "\$m = config('studio.middleware');\n{$resource}->withoutMiddlewareFor('store', \$m);"],
+            'an unpacked list holding a call' => ['bootstrap', "\$m = [config('studio.middleware')];\n{$resource}->withoutMiddlewareFor('store', ...\$m);"],
+            'a class constant' => ['bootstrap', "{$resource}->withoutMiddlewareFor('store', \\App\\Mw::GUARD);"],
+            'a constant on the Authenticate class' => ['bootstrap', "{$resource}->withoutMiddlewareFor('store', \\Illuminate\\Auth\\Middleware\\Authenticate::GUARD);"],
+            'a constant on the app Authenticate class in a provider' => ['provider', "{$resource}->withoutMiddlewareFor('store', \\App\\Http\\Middleware\\Authenticate::GUARD);"],
+            // An options exclusion that cannot be read takes no auth away either.
+            'an unread options exclusion' => ['bootstrap', "Route::resource('photos', PhotoController::class, ['excluded_middleware' => config('photos.excluded')]);"],
+            'an options exclusion held in a variable' => ['bootstrap', "\$excluded = config('photos.excluded');\nRoute::resource('photos', PhotoController::class, ['excluded_middleware' => \$excluded]);"],
+            'an unread options exclusion in a provider' => ['provider', "Route::resource('photos', PhotoController::class, ['excluded_middleware' => config('photos.excluded')]);"],
+            'an unread exclusion in options held in a variable' => ['bootstrap', "\$o = ['excluded_middleware' => config('photos.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);"],
+            // A resource's chained withoutMiddleware() adds to its options' exclusions
+            'an unread chained exclusion' => ['bootstrap', "{$resource}->withoutMiddleware(config('photos.excluded'));"],
+            'an unread chained exclusion in a provider' => ['provider', "{$resource}->withoutMiddleware(config('photos.excluded'));"],
+            // A nested arrow function's parameter shadows the variable in its own body
+            'options shadowed in a nested arrow function' => ['bootstrap', "\$o = ['excluded_middleware' => config('photos.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);\n\$f = fn () => fn (\$o) => \$o;"],
+            // RouteRegistrar::resource() passes its attributes over the options
+            'a registrar exclusion over the options' => ['bootstrap', "Route::withoutMiddleware('throttle')->resource('photos', PhotoController::class, ['excluded_middleware' => 'auth']);\nRoute::post('/photos/import', [PhotoController::class, 'import']);"],
+            'a readable options exclusion sparing auth' => ['bootstrap', "Route::resource('photos', PhotoController::class, ['excluded_middleware' => 'throttle']);"],
+            // An explicit opt-out, as withoutMiddleware('auth') is
+            'a readable options exclusion of auth' => ['bootstrap', "Route::resource('photos', PhotoController::class, ['excluded_middleware' => 'auth']);"],
+        ];
+    }
+
+    /**
+     * @dataProvider nestedOptionsWriteProvider
+     */
+    #[DataProvider('nestedOptionsWriteProvider')]
+    public function test_resource_options_ignore_writes_in_nested_functions(string $nested): void
+    {
+        $routes = "<?php\n\n{$nested}\n\$options = ['only' => ['index', 'store']];\nRoute::resource('photos', PhotoController::class, \$options);\n";
+        $tempDir = $this->createTempDirectory(['routes/web.php' => $routes]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('RESOURCE route without authentication middleware', $result);
+        $this->assertSame(substr_count($routes, "\n", 0, (int) strpos($routes, "Route::resource('photos'")) + 1, $result->getIssues()[0]->location?->line);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function nestedOptionsWriteProvider(): array
+    {
+        return [
+            'a group closure' => ["Route::prefix('admin')->group(function () {\n    \$options = ['middleware' => 'auth'];\n    Route::resource('albums', PhotoController::class, \$options);\n});"],
+            'a closure assigned to a variable' => ['$f = function () { $options = []; };'],
+        ];
+    }
+
+    /**
+     * @dataProvider sharedOptionsVariableProvider
+     */
+    #[DataProvider('sharedOptionsVariableProvider')]
+    public function test_unread_exclusion_in_options_read_elsewhere_withholds_the_registration_auth(string $routes): void
+    {
+        $result = $this->analyzeMembersRegistration(
+            ['bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },")],
+            "<?php\n\nuse App\\Http\\Controllers\\MemberController;\nuse App\\Http\\Controllers\\PhotoController;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        );
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function sharedOptionsVariableProvider(): array
+    {
+        $routes = "\$routes = function () {\n    Route::post('/members', [MemberController::class, 'store']);\n};";
+
+        return [
+            'also group attributes' => ["\$o = ['excluded_middleware' => config('members.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);\n{$routes}\nRoute::group(\$o, \$routes);"],
+            'read in a nested arrow function without the parameter' => ["\$o = ['excluded_middleware' => config('members.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);\n{$routes}\n\$apply = fn () => fn (\$other) => Route::group(\$o, \$routes);\n\$apply()(1);"],
+            'read in an arrow function' => ["\$o = ['excluded_middleware' => config('members.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);\n{$routes}\n\$apply = fn () => Route::group(\$o, \$routes);\n\$apply();"],
+            'read through a variable variable' => ["\$o = ['excluded_middleware' => config('members.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);\n{$routes}\n\$name = 'o';\nRoute::group(\$\$name, \$routes);"],
+            'read through compact()' => ["\$o = ['excluded_middleware' => config('members.excluded')];\nRoute::resource('photos', PhotoController::class, \$o);\n{$routes}\nRoute::group(compact('o')['o'], \$routes);"],
+            'read in an arrow function in an anonymous class' => ["new class {\n    public function map(): void\n    {\n        \$o = ['excluded_middleware' => config('members.excluded')];\n        Route::resource('photos', PhotoController::class, \$o);\n        \$routes = function () {\n            Route::post('/members', [MemberController::class, 'store']);\n        };\n        \$apply = fn () => Route::group(\$o, \$routes);\n        \$apply();\n    }\n};"],
+            'reassigned as group attributes' => ["\$o = ['names' => 'gallery'];\nRoute::resource('photos', PhotoController::class, \$o);\n{$routes}\n\$o = ['excluded_middleware' => config('members.excluded')];\nRoute::group(\$o, \$routes);"],
+        ];
+    }
+
+    public function test_unread_route_exclusion_still_withholds_the_registration_auth(): void
+    {
+        // A plain route's withoutMiddleware() that cannot be read may be auth, as on master
+        $result = $this->analyzeMembersRegistration(
+            ['bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },")],
+            "<?php\n\nuse App\\Http\\Controllers\\MemberController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/members', [MemberController::class, 'store'])->withoutMiddleware(config('members.excluded'));\n",
+        );
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+    }
+
+    /**
+     * @dataProvider sharedResourceOptionsProvider
+     */
+    #[DataProvider('sharedResourceOptionsProvider')]
+    public function test_resource_options_variable_read_by_two_resources_is_read(string $routes): void
+    {
+        $tempDir = $this->createTempDirectory(['routes/web.php' => "<?php\n\n{$routes}\n"]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('RESOURCE route without authentication middleware', $result);
+        $this->assertIssueCount(2, $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function sharedResourceOptionsProvider(): array
+    {
+        $resources = "Route::resource('albums', AlbumController::class, \$options);\nRoute::resource('photos', AlbumController::class, \$options);";
+
+        return [
+            'only' => ["\$options = ['only' => ['index', 'store']];\n{$resources}"],
+            'names' => ["\$options = ['names' => 'gallery'];\n{$resources}"],
+            'middleware without auth' => ["\$options = ['middleware' => 'throttle'];\n{$resources}"],
+            'inside a group closure' => ["Route::prefix('studio')->group(function () {\n    \$options = ['middleware' => 'throttle'];\n    {$resources}\n});"],
+        ];
+    }
+
+    public function test_resource_middleware_for_grades_each_read_action_of_a_full_controller_as_a_get_route(): void
+    {
+        $routes = <<<'PHP'
+<?php
+
+use App\Http\Controllers\AlbumController;
+use Illuminate\Support\Facades\Route;
+
+Route::resource('albums', AlbumController::class)->middlewareFor(['store', 'update', 'destroy'], 'auth');
+PHP;
+
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => $routes,
+            'app/Http/Controllers/AlbumController.php' => $this->fullResourceController(),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    public function test_resource_middleware_for_keeps_a_write_action_without_auth_sensitive(): void
+    {
+        $routes = <<<'PHP'
+<?php
+
+use App\Http\Controllers\AlbumController;
+use Illuminate\Support\Facades\Route;
+
+Route::resource('albums', AlbumController::class)->middlewareFor(['store', 'update'], 'auth');
+PHP;
+
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => $routes,
+            'app/Http/Controllers/AlbumController.php' => $this->fullResourceController(),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('RESOURCE route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method AlbumController::destroy() without authentication check', $result);
+        $this->assertIssueCount(2, $result);
+    }
+
+    public function test_plain_resource_without_auth_keeps_its_form_actions_sensitive(): void
+    {
+        $routes = <<<'PHP'
+<?php
+
+use App\Http\Controllers\AlbumController;
+use Illuminate\Support\Facades\Route;
+
+Route::resource('albums', AlbumController::class);
+PHP;
+
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => $routes,
+            'app/Http/Controllers/AlbumController.php' => $this->fullResourceController(),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Sensitive method AlbumController::create() without authentication check', $result);
+        $this->assertHasIssueContaining('Sensitive method AlbumController::edit() without authentication check', $result);
+    }
+
+    /**
+     * A controller with the seven actions a resource controller declares.
+     */
+    private function fullResourceController(): string
+    {
+        return <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class AlbumController extends Controller
+{
+    public function index()
+    {
+        return view('albums.index');
+    }
+
+    public function create()
+    {
+        return view('albums.create');
+    }
+
+    public function store()
+    {
+        return redirect('/albums');
+    }
+
+    public function show($album)
+    {
+        return view('albums.show');
+    }
+
+    public function edit($album)
+    {
+        return view('albums.edit');
+    }
+
+    public function update($album)
+    {
+        return redirect('/albums');
+    }
+
+    public function destroy($album)
+    {
+        return redirect('/albums');
+    }
+}
+PHP;
+    }
+
     public function test_passes_with_route_auth_middleware(): void
     {
         $routes = <<<'PHP'

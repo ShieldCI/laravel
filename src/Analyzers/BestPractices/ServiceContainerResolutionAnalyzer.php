@@ -1038,9 +1038,8 @@ class ServiceContainerVisitor extends NodeVisitorAbstract
         }
 
         // Service providers: bootstrap infrastructure where app() is always intentional.
-        // Suppresses ALL resolution across all methods (boot, register, private helpers).
-        // Binding detection (bind/singleton/instance/scoped) outside service providers is
-        // still flagged via the ! $this->isServiceProvider guards further below.
+        // Suppresses ALL resolution across all methods (boot, register, private helpers),
+        // so the binding detection (bind/singleton/instance/scoped) below runs only outside them.
         if ($this->isServiceProvider) {
             return null;
         }
@@ -1095,8 +1094,7 @@ class ServiceContainerVisitor extends NodeVisitorAbstract
 
                 // Detect app()->bind() / singleton() outside service providers
                 // These are ALWAYS problematic, even in closures
-                if (! $this->isServiceProvider &&
-                    in_array($methodName, ['bind', 'singleton', 'instance', 'scoped'], true)) {
+                if (in_array($methodName, ['bind', 'singleton', 'instance', 'scoped'], true)) {
                     $this->addIssue(
                         pattern: "app()->{$methodName}()",
                         line: $node->getStartLine(),
@@ -1184,8 +1182,7 @@ class ServiceContainerVisitor extends NodeVisitorAbstract
                     }
 
                     // Detect $this->app->bind() etc. outside service providers
-                    if (! $this->isServiceProvider &&
-                        in_array($methodName, ['bind', 'singleton', 'instance', 'scoped'], true)) {
+                    if (in_array($methodName, ['bind', 'singleton', 'instance', 'scoped'], true)) {
                         $this->addIssue(
                             pattern: "\$this->app->{$methodName}()",
                             line: $node->getStartLine(),

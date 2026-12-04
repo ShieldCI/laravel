@@ -3220,7 +3220,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $onRouter = function (Node\Expr $call): bool {
             $root = $this->chainRoot($call);
             if ($root instanceof Node\Expr\StaticCall) {
-                return $root->class instanceof Node\Name && strcasecmp(basename(str_replace('\\', '/', $this->resolvedName($root->class))), 'Route') === 0;
+                return $this->isRouteFacadeCall($root);
             }
 
             return ($root instanceof Node\Expr\Variable && $root->name === 'router')
@@ -3255,7 +3255,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * receiver of a route verb call, assigned a chain the Route facade starts (directly or
      * through another such variable), a ->middleware() / ->withoutMiddleware() argument, or a
      * group's attribute array or its 'middleware' or 'excluded_middleware' value, each
-     * alone or as an item of a list.
+     * alone or as an item of a list, or the action of a route verb or the class of a
+     * controller() call on a chain the Route facade starts (see
+     * {@see self::hasVariableAction()}).
      * A verb on anything else, such as $request->get(...), needs no walk.
      *
      * @param  array<Node>  $ast
@@ -3269,7 +3271,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
             $name = $call->name->toLowerString();
             if ((in_array($name, ['middleware', 'withoutmiddleware'], true) && $this->hasVariableArgument($call))
-                || ($name === 'group' && $this->hasVariableMiddlewareAttribute($call))) {
+                || ($name === 'group' && $this->hasVariableMiddlewareAttribute($call))
+                || ($this->hasVariableAction($call) && $this->isRouteFacadeCall($this->chainRoot($call)))) {
                 return true;
             }
             if (! in_array($name, ['group', ...RouteAuthVisitor::ROUTE_VERBS], true)) {
@@ -3293,12 +3296,51 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         foreach ($this->parser->findNodes($ast, Node\Expr\StaticCall::class) as $call) {
             if ($call instanceof Node\Expr\StaticCall && $call->name instanceof Node\Identifier
                 && ((in_array($call->name->toLowerString(), ['middleware', 'withoutmiddleware'], true) && $this->hasVariableArgument($call))
-                    || ($call->name->toLowerString() === 'group' && $this->hasVariableMiddlewareAttribute($call)))) {
+                    || ($call->name->toLowerString() === 'group' && $this->hasVariableMiddlewareAttribute($call))
+                    || ($this->hasVariableAction($call) && $this->isRouteFacadeCall($call)))) {
                 return true;
             }
         }
 
         return false;
+    }
+
+    /**
+     * Whether a call is given in a variable what only the walk resolves: the class of a
+     * controller() call, or a route verb's action, such as an action array or a handler,
+     * or an item of an inline one, such as its 'uses' or 'middleware' value or a tuple's
+     * class, or the verbs of match() (see {@see self::holdsVariable()}).
+     */
+    private function hasVariableAction(Node\Expr\MethodCall|Node\Expr\StaticCall $call): bool
+    {
+        if (! $call->name instanceof Node\Identifier) {
+            return false;
+        }
+        $name = $call->name->toLowerString();
+        if ($name === 'controller') {
+            $argument = $call->args[0] ?? null;
+
+            return $argument instanceof Node\Arg && $argument->value instanceof Node\Expr\Variable;
+        }
+        if (! in_array($name, RouteAuthVisitor::ROUTE_VERBS, true)) {
+            return false;
+        }
+        $verbs = $call->args[0] ?? null;
+        if ($name === 'match' && $verbs instanceof Node\Arg && $this->holdsVariable($verbs->value)) {
+            return true;
+        }
+        $action = $call->args[RouteAuthVisitor::actionPosition($call)] ?? null;
+
+        return $action instanceof Node\Arg && $this->holdsVariable($action->value);
+    }
+
+    /**
+     * Whether an expression is a static call on the Route facade, under any import alias.
+     */
+    private function isRouteFacadeCall(Node\Expr $expr): bool
+    {
+        return $expr instanceof Node\Expr\StaticCall && $expr->class instanceof Node\Name
+            && strcasecmp(basename(str_replace('\\', '/', $this->resolvedName($expr->class))), 'Route') === 0;
     }
 
     /**
@@ -3316,16 +3358,20 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Whether a value is a variable, or a list with a variable among its items.
+     * Whether a value is a variable, or a list or a concatenation with a variable among its
+     * items or operands, at any depth.
      */
     private function holdsVariable(Node\Expr $value): bool
     {
         if ($value instanceof Node\Expr\Array_) {
             foreach ($value->items as $item) {
-                if ($item instanceof Node\Expr\ArrayItem && $item->value instanceof Node\Expr\Variable) {
+                if ($item instanceof Node\Expr\ArrayItem && $this->holdsVariable($item->value)) {
                     return true;
                 }
             }
+        }
+        if ($value instanceof Node\Expr\BinaryOp\Concat) {
+            return $this->holdsVariable($value->left) || $this->holdsVariable($value->right);
         }
 
         return $value instanceof Node\Expr\Variable;
@@ -3333,7 +3379,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * Whether a group call is given its attribute array in a variable, or one whose
-     * 'middleware' or 'excluded_middleware' key holds a variable (see
+     * 'middleware', 'excluded_middleware', 'can' or 'controller' key holds a variable (see
      * {@see self::holdsVariable()}).
      */
     private function hasVariableMiddlewareAttribute(Node\Expr\MethodCall|Node\Expr\StaticCall $call): bool
@@ -3348,7 +3394,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         foreach ($attributes->value instanceof Node\Expr\Array_ ? $attributes->value->items : [] as $item) {
             if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_
-                && in_array($item->key->value, ['middleware', 'excluded_middleware', 'can'], true) && $this->holdsVariable($item->value)) {
+                && in_array($item->key->value, ['middleware', 'excluded_middleware', 'can', 'controller'], true) && $this->holdsVariable($item->value)) {
                 return true;
             }
         }
@@ -6451,7 +6497,8 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     /**
      * The controller class this group node names, or null if it names none: the 'controller'
      * key of a group's attribute array, or the last ->controller() call of a ->group() chain
-     * (the first one found walking outward-in), a ::class constant or a class name string.
+     * (the first one found walking outward-in), a ::class constant or a class name string,
+     * or a variable holding one.
      */
     private function extractGroupController(Node $node): ?string
     {
@@ -6477,10 +6524,12 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * The class a ::class constant or class name string names, without a leading backslash.
+     * The class a ::class constant or class name string, or a variable holding one, names,
+     * without a leading backslash.
      */
     private function controllerName(Node\Expr $value): ?string
     {
+        $value = BootstrapRouteParser::heldValue($value);
         if ($value instanceof Node\Expr\ClassConstFetch) {
             $class = $this->resolveClassFqcn($value->class);
 
@@ -6492,7 +6541,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
 
     /**
      * The value an attribute or action array gives under a string key, the last one when
-     * the key repeats, as PHP keeps it.
+     * the key repeats, as PHP keeps it, or the value a variable given there holds.
      */
     private function actionAttribute(Node\Expr\Array_ $array, string $key): ?Node\Expr
     {
@@ -6503,7 +6552,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
             }
         }
 
-        return $value;
+        return $value !== null ? BootstrapRouteParser::heldValue($value) : null;
     }
 
     /**
@@ -6938,7 +6987,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
      * The position of a route verb call's action argument: the third for Route::match(),
      * which takes its verbs before the URI, the second for the others.
      */
-    private function actionPosition(Node\Expr\MethodCall|Node\Expr\StaticCall $call): int
+    public static function actionPosition(Node\Expr\MethodCall|Node\Expr\StaticCall $call): int
     {
         return $call->name instanceof Node\Identifier && $call->name->toLowerString() === 'match' ? 2 : 1;
     }
@@ -7045,7 +7094,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
      */
     private function extractUri(Node\Expr\MethodCall|Node\Expr\StaticCall $call): string
     {
-        $uriArg = $call->args[$this->actionPosition($call) - 1]->value ?? null;
+        $uriArg = $call->args[self::actionPosition($call) - 1]->value ?? null;
         if ($uriArg instanceof Node\Scalar\String_) {
             return $uriArg->value;
         }
@@ -7121,17 +7170,27 @@ class RouteAuthVisitor extends NodeVisitorAbstract
      *   Closure / ArrowFunction        — closure route
      *   ['uses' => ..., ...]           — an action array, read as the controller its 'uses'
      *                                    key gives
+     *   a variable holding any of these, or a class or method in a tuple, or a class
+     *                                    before '@method'
      *
      * @return array{0: string|null, 1: string|null, 2: bool} [controller, action, isClosure]
      */
     private function extractHandler(Node\Expr\MethodCall|Node\Expr\StaticCall $call): array
     {
-        $position = $this->actionPosition($call);
+        $position = self::actionPosition($call);
         if (count($call->args) <= $position) {
             return [null, null, false];
         }
 
-        $handlerArg = $call->args[$position]->value ?? null;
+        $given = $call->args[$position]->value ?? null;
+        $handlerArg = $given instanceof Node\Expr ? BootstrapRouteParser::heldValue($given) : null;
+
+        // A closure a variable holds has no controller and keeps the route message of a
+        // handler that cannot be read, as the variable was reported before its value was
+        // read and the message is baseline-hashed
+        if (($handlerArg instanceof Node\Expr\Closure || $handlerArg instanceof Node\Expr\ArrowFunction) && $handlerArg !== $given) {
+            return [null, null, false];
+        }
 
         // An action array's 'uses' handler; one whose handler is a closure, under 'uses' or
         // listed without a key, has no controller and keeps the route message of any other
@@ -7150,18 +7209,21 @@ class RouteAuthVisitor extends NodeVisitorAbstract
             return [null, null, true];
         }
 
-        // [Controller::class, 'method']
+        // [Controller::class, 'method'], or a fully qualified class name string in place of
+        // the constant: Laravel puts no namespace before a tuple's class, so a short name,
+        // with a leading backslash or without, names no controller
         if ($handlerArg instanceof Node\Expr\Array_
             && count($handlerArg->items) >= 2) {
             $classItem = $handlerArg->items[0];
             $methodItem = $handlerArg->items[1];
-            if ($classItem instanceof Node\Expr\ArrayItem
-                && $methodItem instanceof Node\Expr\ArrayItem
-                && $classItem->value instanceof Node\Expr\ClassConstFetch
-                && $methodItem->value instanceof Node\Scalar\String_) {
-                $controller = $this->resolveClassFqcn($classItem->value->class);
-
-                return [$controller, $methodItem->value->value, false];
+            $controller = null;
+            if ($classItem instanceof Node\Expr\ArrayItem) {
+                $class = BootstrapRouteParser::heldValue($classItem->value);
+                $controller = $class instanceof Node\Scalar\String_ && ! str_contains(ltrim($class->value, '\\'), '\\') ? null : $this->controllerName($class);
+            }
+            $method = $methodItem instanceof Node\Expr\ArrayItem ? BootstrapRouteParser::heldValue($methodItem->value) : null;
+            if ($controller !== null && $method instanceof Node\Scalar\String_) {
+                return [$controller, $method->value, false];
             }
         }
 
@@ -7172,12 +7234,13 @@ class RouteAuthVisitor extends NodeVisitorAbstract
             return [$controller, '__invoke', false];
         }
 
-        // Controller::class.'@method'
+        // Controller::class.'@method', or a variable holding the class
+        $concatenated = $handlerArg instanceof Node\Expr\BinaryOp\Concat ? BootstrapRouteParser::heldValue($handlerArg->left) : null;
         if ($handlerArg instanceof Node\Expr\BinaryOp\Concat
-            && $handlerArg->left instanceof Node\Expr\ClassConstFetch
+            && $concatenated instanceof Node\Expr\ClassConstFetch
             && $handlerArg->right instanceof Node\Scalar\String_
             && str_starts_with($handlerArg->right->value, '@')) {
-            return [$this->resolveClassFqcn($handlerArg->left->class), substr($handlerArg->right->value, 1), false];
+            return [$this->resolveClassFqcn($concatenated->class), substr($handlerArg->right->value, 1), false];
         }
 
         // 'Controller@method' or 'Controller' (legacy string)
@@ -7210,7 +7273,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
      */
     private function actionArray(Node\Expr\MethodCall|Node\Expr\StaticCall $call): ?Node\Expr\Array_
     {
-        $value = $call->args[$this->actionPosition($call)]->value ?? null;
+        $value = $call->args[self::actionPosition($call)]->value ?? null;
         $value = $value instanceof Node\Expr ? BootstrapRouteParser::heldValue($value) : null;
         if (! $value instanceof Node\Expr\Array_) {
             return null;

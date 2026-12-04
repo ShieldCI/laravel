@@ -7899,6 +7899,222 @@ PHP));
     /**
      * @return array<string, array{string}>
      */
+    public static function variableActionArrayProvider(): array
+    {
+        return [
+            'verb on the facade' => ["\$action = ['middleware' => 'auth', 'uses' => 'App\\Http\\Controllers\\VoucherController@store'];\nRoute::post('/vouchers', \$action);"],
+            'match on the facade' => ["\$action = ['middleware' => 'auth', 'uses' => 'App\\Http\\Controllers\\VoucherController@store'];\nRoute::match(['PUT', 'POST'], '/vouchers', \$action);"],
+            'verb on a facade chain' => ["\$action = ['middleware' => 'auth', 'uses' => 'App\\Http\\Controllers\\VoucherController@store'];\nRoute::prefix('shop')->post('/vouchers', \$action);"],
+        ];
+    }
+
+    /**
+     * @dataProvider variableActionArrayProvider
+     */
+    #[DataProvider('variableActionArrayProvider')]
+    public function test_reads_the_middleware_of_a_route_action_array_held_in_a_variable(string $routes): void
+    {
+        $result = $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+            'app/Http/Controllers/VoucherController.php' => $this->plainController('VoucherController', ['store']),
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_still_reports_an_action_array_held_in_a_variable_without_auth(): void
+    {
+        $result = $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$action = ['middleware' => 'web', 'uses' => 'App\\Http\\Controllers\\VoucherController@store'];\nRoute::post('/vouchers', \$action);\n",
+            'app/Http/Controllers/VoucherController.php' => $this->plainController('VoucherController', ['store']),
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method VoucherController::store() without authentication check', $result);
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function variableRouteArgumentProvider(): array
+    {
+        return [
+            'handler tuple' => ["\$handler = [VoucherController::class, 'store'];\nRoute::post('/vouchers', \$handler)->middleware('auth');", ['store']],
+            'class of a handler tuple' => ["\$controller = VoucherController::class;\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('auth');", ['store']],
+            'handler string' => ["\$handler = 'App\\Http\\Controllers\\VoucherController@store';\nRoute::post('/vouchers', \$handler)->middleware('auth');", ['store']],
+            'resource controller' => ["\$controller = VoucherController::class;\nRoute::resource('vouchers', \$controller)->middleware('auth');", ['store', 'update', 'destroy']],
+            'api resource controller' => ["\$controller = VoucherController::class;\nRoute::apiResource('vouchers', \$controller)->middleware('auth');", ['store', 'update', 'destroy']],
+            'resource controller a group closure imports' => ["\$controller = VoucherController::class;\nRoute::middleware('auth')->group(function () use (\$controller) {\n    Route::resource('vouchers', \$controller);\n});", ['store', 'update', 'destroy']],
+            'action array on an aliased facade' => ["use Illuminate\\Support\\Facades\\Route as Router;\n\n\$action = ['middleware' => 'auth', 'uses' => 'App\\Http\\Controllers\\VoucherController@store'];\nRouter::post('/vouchers', \$action);", ['store']],
+            'uses value' => ["\$uses = 'App\\Http\\Controllers\\VoucherController@store';\nRoute::post('/vouchers', ['middleware' => 'auth', 'uses' => \$uses]);", ['store']],
+            'middleware value' => ["\$guard = 'auth';\nRoute::post('/vouchers', ['middleware' => \$guard, 'uses' => 'App\\Http\\Controllers\\VoucherController@store']);", ['store']],
+            'middleware list item' => ["\$guard = 'auth';\nRoute::post('/vouchers', ['middleware' => ['web', \$guard], 'uses' => 'App\\Http\\Controllers\\VoucherController@store']);", ['store']],
+            'method of a handler tuple' => ["\$method = 'store';\nRoute::post('/vouchers', [VoucherController::class, \$method])->middleware('auth');", ['store']],
+            'class and method of a handler tuple' => ["\$controller = VoucherController::class;\n\$method = 'store';\nRoute::post('/vouchers', [\$controller, \$method])->middleware('auth');", ['store']],
+            'class name string of a handler tuple' => ["\$controller = 'App\\Http\\Controllers\\VoucherController';\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('auth');", ['store']],
+            'class name string with a leading backslash of a handler tuple' => ["\$controller = '\\App\\Http\\Controllers\\VoucherController';\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('auth');", ['store']],
+            'class of a concatenated handler' => ["\$controller = VoucherController::class;\nRoute::post('/vouchers', \$controller.'@store')->middleware('auth');", ['store']],
+            'match verbs' => ["\$verbs = ['POST'];\nRoute::match(\$verbs, '/vouchers', ['middleware' => 'auth', 'uses' => 'App\\Http\\Controllers\\VoucherController@store']);", ['store']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $methods
+     *
+     * @dataProvider variableRouteArgumentProvider
+     */
+    #[DataProvider('variableRouteArgumentProvider')]
+    public function test_reads_a_route_argument_held_in_a_variable(string $routes, array $methods): void
+    {
+        $this->assertPassed($this->analyzeVoucherRoutes($routes, $methods));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function variableRouteArgumentWithoutAuthProvider(): array
+    {
+        return [
+            'handler tuple' => ["\$handler = [VoucherController::class, 'store'];\nRoute::post('/vouchers', \$handler)->middleware('web');", ['store']],
+            'class of a handler tuple' => ["\$controller = VoucherController::class;\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('web');", ['store']],
+            'resource controller' => ["\$controller = VoucherController::class;\nRoute::resource('vouchers', \$controller)->middleware('web');", ['store', 'update', 'destroy']],
+            'resource controller a group closure imports' => ["\$controller = VoucherController::class;\nRoute::middleware('web')->group(function () use (\$controller) {\n    Route::resource('vouchers', \$controller);\n});", ['store', 'update', 'destroy']],
+            'action array on an aliased facade' => ["use Illuminate\\Support\\Facades\\Route as Router;\n\n\$action = ['middleware' => 'web', 'uses' => 'App\\Http\\Controllers\\VoucherController@store'];\nRouter::post('/vouchers', \$action);", ['store']],
+            'uses value' => ["\$uses = 'App\\Http\\Controllers\\VoucherController@store';\nRoute::post('/vouchers', ['middleware' => 'web', 'uses' => \$uses]);", ['store']],
+            'middleware list item' => ["\$limit = 'throttle:60,1';\nRoute::post('/vouchers', ['middleware' => ['web', \$limit], 'uses' => 'App\\Http\\Controllers\\VoucherController@store']);", ['store']],
+            'method of a handler tuple' => ["\$method = 'store';\nRoute::post('/vouchers', [VoucherController::class, \$method])->middleware('web');", ['store']],
+            'class name string of a handler tuple' => ["\$controller = 'App\\Http\\Controllers\\VoucherController';\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('web');", ['store']],
+            'class of a concatenated handler' => ["\$controller = VoucherController::class;\nRoute::post('/vouchers', \$controller.'@store')->middleware('web');", ['store']],
+            'match verbs' => ["\$verbs = ['POST'];\nRoute::match(\$verbs, '/vouchers', ['middleware' => 'web', 'uses' => 'App\\Http\\Controllers\\VoucherController@store']);", ['store']],
+        ];
+    }
+
+    /**
+     * @param  list<string>  $methods
+     *
+     * @dataProvider variableRouteArgumentWithoutAuthProvider
+     */
+    #[DataProvider('variableRouteArgumentWithoutAuthProvider')]
+    public function test_still_reports_a_route_argument_held_in_a_variable_without_auth(string $routes, array $methods): void
+    {
+        $result = $this->analyzeVoucherRoutes($routes, $methods);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Sensitive method VoucherController::store() without authentication check', $result);
+    }
+
+    public function test_reads_a_handler_tuple_naming_its_class_in_a_string(): void
+    {
+        $this->assertPassed($this->analyzeVoucherRoutes("Route::post('/vouchers', ['App\\Http\\Controllers\\VoucherController', 'store'])->middleware('auth');", ['store']));
+    }
+
+    public function test_reads_a_handler_tuple_naming_its_class_in_a_string_with_a_leading_backslash(): void
+    {
+        $this->assertPassed($this->analyzeVoucherRoutes("Route::post('/vouchers', ['\\App\\Http\\Controllers\\VoucherController', 'store'])->middleware('auth');", ['store']));
+    }
+
+    public function test_still_reports_a_handler_tuple_naming_its_class_in_a_string_without_auth(): void
+    {
+        $result = $this->analyzeVoucherRoutes("Route::post('/vouchers', ['App\\Http\\Controllers\\VoucherController', 'store'])->middleware('web');", ['store']);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Sensitive method VoucherController::store() without authentication check', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function shortClassNameTupleProvider(): array
+    {
+        return [
+            'literal' => ["Route::post('/vouchers', ['VoucherController', 'store'])->middleware('auth');"],
+            'held in a variable' => ["\$controller = 'VoucherController';\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('auth');"],
+            'literal with a leading backslash' => ["Route::post('/vouchers', ['\\VoucherController', 'store'])->middleware('auth');"],
+            'double-quoted with a leading backslash' => ["Route::post('/vouchers', [\"\\\\VoucherController\", 'store'])->middleware('auth');"],
+            'held with a leading backslash' => ["\$controller = '\\VoucherController';\nRoute::post('/vouchers', [\$controller, 'store'])->middleware('auth');"],
+        ];
+    }
+
+    /**
+     * Laravel puts no namespace before the class of a handler tuple, so a short class name
+     * names no controller, and the route covers none.
+     *
+     * @dataProvider shortClassNameTupleProvider
+     */
+    #[DataProvider('shortClassNameTupleProvider')]
+    public function test_a_handler_tuple_naming_a_short_class_name_covers_no_controller(string $routes): void
+    {
+        $result = $this->analyzeVoucherRoutes($routes, ['store']);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Sensitive method VoucherController::store() without authentication check', $result);
+    }
+
+    public function test_a_handler_tuple_naming_a_short_class_name_leaves_a_null_check_to_the_authenticated_routes(): void
+    {
+        $controller = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class VoucherController
+{
+    public function show()
+    {
+        return Auth::user()->name;
+    }
+
+    public function store()
+    {
+        return 1;
+    }
+}
+PHP;
+
+        $routes = <<<'PHP'
+Route::get('/vouchers/mine', [VoucherController::class, 'show'])->middleware('auth');
+Route::post('/vouchers', [VoucherController::class, 'store'])->middleware('auth');
+Route::get('/vouchers/other', ['VoucherController', 'show']);
+PHP;
+
+        $result = $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\VoucherController;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+            'app/Http/Controllers/VoucherController.php' => $controller,
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_keeps_the_route_message_of_a_closure_held_in_a_variable(): void
+    {
+        // The message is baseline-hashed, and a closure the route reads through a variable
+        // was reported as any route whose handler cannot be read
+        $result = $this->analyzeWebRoutes("\$handler = function () {\n    return 1;\n};\nRoute::post('/vouchers', \$handler);");
+
+        $this->assertFailed($result);
+        $this->assertSame(['POST route without authentication middleware'], $this->issueMessages($result));
+    }
+
+    /**
+     * Analyze $routes in routes/web.php, after the Route facade and VoucherController imports,
+     * beside a VoucherController with a method per name in $methods.
+     *
+     * @param  list<string>  $methods
+     */
+    private function analyzeVoucherRoutes(string $routes, array $methods): ResultInterface
+    {
+        return $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\VoucherController;\nuse Illuminate\\Support\\Facades\\Route;\n{$routes}\n",
+            'app/Http/Controllers/VoucherController.php' => $this->plainController('VoucherController', $methods),
+        ]);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
     public static function groupWithoutMiddlewareFirstArgumentProvider(): array
     {
         return [
@@ -8662,6 +8878,46 @@ PHP;
     {
         $result = $this->analyzeFiles([
             'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\LedgerController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::controller(LedgerController::class)->middleware('web')->group(function () {\n    Route::post('/ledgers', 'store');\n});\n",
+            'app/Http/Controllers/LedgerController.php' => $this->plainController('LedgerController', ['store']),
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST route without authentication middleware', $result);
+        $this->assertHasIssueContaining('Sensitive method LedgerController::store() without authentication check', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function variableGroupControllerProvider(): array
+    {
+        return [
+            'registrar controller' => ["\$controller = LedgerController::class;\nRoute::controller(\$controller)->middleware('auth')->group(function () {\n    Route::post('/ledgers', 'store');\n});"],
+            'controller after middleware' => ["\$controller = LedgerController::class;\nRoute::middleware('auth')->controller(\$controller)->group(function () {\n    Route::post('/ledgers', 'store');\n});"],
+            'attribute array' => ["\$controller = LedgerController::class;\nRoute::group(['controller' => \$controller, 'middleware' => 'auth'], function () {\n    Route::post('/ledgers', 'store');\n});"],
+            'class name string' => ["\$controller = 'App\\Http\\Controllers\\LedgerController';\nRoute::controller(\$controller)->middleware('auth')->group(function () {\n    Route::post('/ledgers', 'store');\n});"],
+            'in a file the parser already walks' => ["\$controller = LedgerController::class;\n\$guard = 'auth';\nRoute::controller(\$controller)->middleware(\$guard)->group(function () {\n    Route::post('/ledgers', 'store');\n});"],
+        ];
+    }
+
+    /**
+     * @dataProvider variableGroupControllerProvider
+     */
+    #[DataProvider('variableGroupControllerProvider')]
+    public function test_resolves_a_bare_method_against_a_group_controller_held_in_a_variable(string $routes): void
+    {
+        $result = $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\LedgerController;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+            'app/Http/Controllers/LedgerController.php' => $this->plainController('LedgerController', ['store']),
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    public function test_still_reports_a_method_of_a_group_controller_held_in_a_variable_without_auth(): void
+    {
+        $result = $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\LedgerController;\nuse Illuminate\\Support\\Facades\\Route;\n\n\$controller = LedgerController::class;\nRoute::controller(\$controller)->middleware('web')->group(function () {\n    Route::post('/ledgers', 'store');\n});\n",
             'app/Http/Controllers/LedgerController.php' => $this->plainController('LedgerController', ['store']),
         ]);
 

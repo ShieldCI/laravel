@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.29.0
+
+### Fixed
+- `authentication-authorization` credits a route action, handler, controller, middleware or `match()` verb list held in a variable assigned in the route file (#869)
+- `authentication-authorization` credits `auth` on a handler tuple naming its controller in a string, such as `['App\Http\Controllers\PostController', 'store']` (#869)
+- `authentication-authorization` reports `Route::match()` given its verbs in a variable, which fails a default `fail_on: high` build (#869)
+- `authentication-authorization` credits `auth` that `middlewareFor()` or the `middleware_for` option gives a resource action (#875)
+- `authentication-authorization` credits a resource's `middleware` option holding `auth`, or one it cannot read (#875)
+- `authentication-authorization` reads `auth` in a resource's `excluded_middleware` option as an opt-out, like `withoutMiddleware('auth')` (#875)
+- `authentication-authorization` keeps a route file's registration `auth` on a resource whose exclusion it cannot read, such as one from `config()` (#875)
+- `authentication-authorization` keeps a route file's registration `auth` when a registrar's `withoutMiddleware()` replaces a resource's `excluded_middleware` option (#875)
+- `authentication-authorization` reports a resource write action excluded from `auth` by `withoutMiddlewareFor()`, which fails a default `fail_on: high` build (#875)
+- `authentication-authorization` reports a resource whose `auth` a later `middleware()` call replaces, which fails a default `fail_on: high` build (#875)
+- `authentication-authorization` reports a resource given `auth` as the ignored second argument of `middleware()`, which fails a default `fail_on: high` build (#875)
+- `authentication-authorization` reads `RedirectIfAuthenticated`, its App subclasses and a class aliased as `guest` as guest middleware (#877)
+- `authentication-authorization` reads `guest` middleware a controller gives a method as making its route a guest route (#877)
+- `authentication-authorization` credits a group member given a guard, such as `Authenticate::using('admin')` or `Authenticate::class.':admin'` (#877)
+- `authentication-authorization` credits `auth` in a provider's middleware group beside a member it cannot read (#877)
+- `authentication-authorization` keeps guarded auth such as `auth:admin` beside an exclusion of `auth`, as the router does (#877)
+- `authentication-authorization` reports a `guest` route excluding a class `guest` may resolve to or its parent, such as `RedirectIfAuthenticated`, which fails a default `fail_on: high` build (#877)
+- `authentication-authorization` reports a group's routes when `removeFromGroup()` is given a class constant, such as `Mw::AUTH`, which fails a default `fail_on: high` build (#877)
+
 ## v1.28.0
 
 ### Changed

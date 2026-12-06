@@ -101,6 +101,14 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     private ?array $routerDefinedGroups = null;
 
     /**
+     * The classes any alias source maps guest to (see self::guestAliasTargets()). Null until
+     * read.
+     *
+     * @var list<string>|null
+     */
+    private ?array $guestAliasTargets = null;
+
+    /**
      * Memoized middleware group name => members map, parsed from bootstrap/app.php
      * (`$middleware->group(...)` and the calls that add to or remove from a group),
      * app/Http/Kernel.php ($middlewareGroups) and the listed providers' router calls. Null
@@ -178,9 +186,10 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     /**
      * Controller methods a route reaches with auth removed at any level, which strips the
      * controller's own auth middleware too (Router::gatherRouteMiddleware()). Read by the
-     * Auth::user() null check only.
+     * Auth::user() null check and the sensitive-method check only, each with what every such
+     * route excludes, or null for one that also excludes middleware the analysis cannot read.
      *
-     * @var array<string, true>
+     * @var array<string, list<list<string>|null>>
      */
     private array $routeAuthRemovedMethods = [];
 
@@ -222,6 +231,15 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * @var array<string, list<string>>
      */
     private array $routeFileBaseMiddleware = [];
+
+    /**
+     * The middleware each registration of a route file gives it, by basename, for the files
+     * $routeFileBaseMiddleware holds: each load runs its own, so the auth a file's exclusions
+     * leave must survive on every one (see {@see self::authSurvivesEveryLoad()}).
+     *
+     * @var array<string, list<list<string>>>
+     */
+    private array $routeFileLoadMiddleware = [];
 
     /**
      * Per FormRequest class, lowercase, the public controller methods that take it (see
@@ -284,6 +302,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $this->middlewareAliasMap = null;
         $this->onApplicationBuilder = null;
         $this->routerDefinedGroups = null;
+        $this->guestAliasTargets = null;
         $this->middlewareGroupMap = null;
         $this->publicControllerMethods = [];
         $this->routeAuthStats = [];
@@ -789,7 +808,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * Per-file middleware from the registrations of the route files directly under routes/,
      * keyed by basename: when each registration of a file authenticates, as Laravel runs the
      * file's routes under each registration's, the middleware every one of them gives it, with
-     * the middleware each authenticates by when they share none that authenticates.
+     * the middleware each authenticates by, each registration's own list kept apart in
+     * $routeFileLoadMiddleware.
      *
      * A file's registrations are those the route parser follows (see
      * {@see self::extractFollowedRoutePrefixes()}), each giving what its groups would give
@@ -809,6 +829,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      */
     private function resolveRouteFileBaseMiddleware(BootstrapRouteParser $routeParser): array
     {
+        $this->routeFileLoadMiddleware = [];
         $routesDir = realpath($this->buildPath('routes'));
         if ($routesDir === false) {
             return [];
@@ -963,21 +984,25 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         foreach ($registrations as $basename => $layers) {
             $shared = null;
             $authenticating = [];
+            $loads = [];
             foreach ($layers as $layer) {
                 if ($layer === null || $this->removesAuthInAnyForm($layer['remove']) || ! $this->isRouteMiddlewareAuthenticated($layer['add'], $layer['remove'])) {
                     continue 2;
                 }
                 $shared = $shared === null ? $layer['add'] : array_values(array_intersect($shared, $layer['add']));
+                $loads[] = $layer['add'];
                 foreach ($layer['add'] as $middleware) {
                     if ($this->isRouteMiddlewareAuthenticated([$middleware], $layer['remove'])) {
                         $authenticating[] = $middleware;
                     }
                 }
             }
-            // Every registration authenticates, each by its own middleware when they share none
-            // that does, such as auth under one and auth:sanctum under another
+            // Every registration authenticates: the middleware they share, with what each
+            // authenticates by, such as auth:web under one and auth:sanctum under another, which
+            // the file's exclusions may leave in place where they take out what is shared
             if ($shared !== null) {
-                $map[$basename] = $this->isRouteMiddlewareAuthenticated($shared) ? $shared : array_values(array_unique([...$shared, ...$authenticating]));
+                $map[$basename] = array_values(array_unique([...$shared, ...$authenticating]));
+                $this->routeFileLoadMiddleware[$basename] = $loads;
             }
         }
 
@@ -2571,7 +2596,6 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             // Expand resource/apiResource routes to individual methods
             $controllerMethods = $this->expandControllerMethods($controller, $route['action'], $route['http_methods'], $route['resource_actions']);
 
-            $isGuestRoute = $this->isGuestRoute($route);
             $isPublicUri = $this->isRoutePublic($route);
             $hasExplicitAuthRemoval = $this->routeOptsOutOfAuth($route, $base);
             // A resource collected once per action reads each read action (index, create,
@@ -2579,6 +2603,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $isReadOnly = $route['resource_actions'] !== []
                 ? array_intersect($route['resource_actions'], RouteAuthVisitor::RESOURCE_WRITE_ACTIONS) === []
                 : $this->isReadOnlyRoute($route['http_methods']);
+            // A route opting out of auth is open whatever its controller's guest middleware
+            $isGuestRoute = $this->isGuestRoute($route, true, $hasExplicitAuthRemoval);
 
             foreach ($controllerMethods as $method) {
                 if (! isset($this->routeAuthStats[$method])) {
@@ -2591,7 +2617,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 // here only on a public URI, where master already counts the method public
                 $removesAuth = $this->routeDirectRemoveHasAuth($route['removed']);
                 if ($this->removesAuthInAnyForm($route['removed'])) {
-                    $this->routeAuthRemovedMethods[$method] = true;
+                    $this->routeAuthRemovedMethods[$method][] = $route['opaque_removals'] ? null : $route['removed'];
                 }
                 if (! $removesAuth && ! $isGuestRoute && $this->isRouteMiddlewareAuthenticated($route['middleware'], $route['removed'])) {
                     $this->routeAuthCarried[$method] = ($this->routeAuthCarried[$method] ?? 0) + 1;
@@ -2731,7 +2757,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 }
             } elseif ($this->isAuthMiddleware($mw) && $this->excludedAsClass($mw, $removed)) {
                 continue;
-            } elseif ($this->isAuthMiddleware($mw) || ($this->isAuthMiddlewareClass($mw) && ! $this->excludesAuth($removed))) {
+            } elseif ($this->isAuthMiddleware($mw) || ($this->isAuthMiddlewareClass($mw) && ! $this->excludedAsResolved($mw, $removed))) {
                 return true;
             }
 
@@ -2753,7 +2779,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
             // Class-like strings (contain backslash = FQCN from NameResolver)
             if (str_contains($mw, '\\')) {
-                if ($this->isCustomAuthMiddlewareClass($mw) || ($this->extendsAuthenticateClass($mw) && ! $this->excludesAuth($removed))) {
+                if ($this->isCustomAuthMiddlewareClass($mw) || ($this->extendsAuthenticateClass($mw) && ! $this->excludedAsResolved($mw, $removed))) {
                     return true;
                 }
 
@@ -2767,7 +2793,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $alias = explode(':', $mw, 2)[0];
             $aliasMap = $this->resolveMiddlewareAliases();
             if (isset($aliasMap[$alias]) && ($this->isCustomAuthMiddlewareClass($aliasMap[$alias])
-                || ($this->extendsAuthenticateClass($aliasMap[$alias]) && ! $this->excludesAuth($removed)))) {
+                || ($this->extendsAuthenticateClass($aliasMap[$alias]) && ! $this->excludedAsResolved($mw, $removed)))) {
                 return true;
             }
         }
@@ -2776,20 +2802,273 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Whether a route is for guests: it carries the 'guest' middleware, or the guest
-     * middleware with a guard and no auth middleware beside it.
+     * Whether a route is for guests: it runs the guest middleware without a guard, or with a
+     * guard and no auth middleware beside it. The guest middleware is read as
+     * self::retainedGuestMiddleware() reads it, or from the controller the route reaches (see
+     * self::controllerGuestMiddleware()) when no middleware of the route's authenticates.
      *
-     * Read without the middleware its file's registration applies, which never makes a
-     * route for guests or stops it being one.
+     * The route's own guest middleware is read without the middleware its file's
+     * registration applies: a registration gives a file middleware only where it
+     * authenticates (see self::resolveRouteFileBaseMiddleware()), so a guest-only one gives
+     * none. The registration's auth, read with the rest of the route's middleware, does keep
+     * the controller's guest middleware from making it a guest route.
      *
-     * @param  array{unregistered_middleware: list<string>, removed: list<string>}  $route
+     * @param  array{middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, controller: string|null, action: string|null, http_methods: list<string>}  $route
+     * @param  bool  $readOnlyOpen  Whether the caller reads a read-only route as open already, so its controller need not be read
+     * @param  bool  $optsOut  Whether the route opts out of auth, which the caller reads as open already, so its controller need not be read
      */
-    private function isGuestRoute(array $route): bool
+    private function isGuestRoute(array $route, bool $readOnlyOpen = false, bool $optsOut = false): bool
     {
         $middleware = $route['unregistered_middleware'];
+        $guest = $this->retainedGuestMiddleware($middleware, $route['removed']);
+        if (array_filter($guest, fn (string $mw): bool => ! str_contains($mw, ':')) !== []
+            || ($guest !== [] && ! $this->isRouteMiddlewareAuthenticated($middleware, $route['removed']))) {
+            return true;
+        }
 
-        return in_array('guest', $middleware, true)
-            || (RouteAuthVisitor::hasGuestMiddleware($middleware) && ! $this->isRouteMiddlewareAuthenticated($middleware, $route['removed']));
+        // The controller's guest middleware opens no route its own middleware, its file's
+        // registration's included, authenticates, which is read first as it costs less; nor,
+        // given $readOnlyOpen, a read-only route, which the caller reads as open already
+        return ! $optsOut && ! ($readOnlyOpen && $this->isReadOnlyRoute($route['http_methods']))
+            && ! $this->isRouteMiddlewareAuthenticated($route['middleware'], $route['removed']) && $this->controllerGuestMiddleware($route) !== [];
+    }
+
+    /**
+     * The guest middleware (see self::isGuestMiddleware()) a middleware list names directly,
+     * less what the route excludes (see self::excludedAsResolved()). A middleware group is not
+     * read for guest, as master reads it.
+     *
+     * @param  list<string>  $middleware
+     * @param  list<string>  $removed  The middleware the route excludes
+     * @return list<string>
+     */
+    private function retainedGuestMiddleware(array $middleware, array $removed): array
+    {
+        return array_values(array_filter($middleware, fn (string $mw): bool => $this->isGuestMiddleware($mw) && ! $this->excludedAsResolved($mw, $removed, [], false)));
+    }
+
+    /**
+     * Whether a middleware is the guest middleware, with or without a guard: the 'guest'
+     * alias or Laravel's RedirectIfAuthenticated class, named with or without a leading
+     * backslash and compared case-insensitively, the class the app's alias map registers as
+     * guest, such as the App\Http\Middleware\RedirectIfAuthenticated a Laravel 9 or 10 kernel
+     * does, or a class that extends
+     * RedirectIfAuthenticated, directly or through App\ classes read from the files Laravel's
+     * convention places them in, none declaring handle() (see self::extendsGuestClass()),
+     * named by class. An alias other than guest is not, as master reads it.
+     */
+    private function isGuestMiddleware(string $middleware): bool
+    {
+        if ($middleware === 'guest' || str_starts_with($middleware, 'guest:')
+            || strcasecmp(ltrim(explode(':', $middleware, 2)[0], '\\'), 'Illuminate\\Auth\\Middleware\\RedirectIfAuthenticated') === 0) {
+            return true;
+        }
+        // An alias other than guest is not read as guest, as master reads it: which class it
+        // names at runtime depends on alias() calls that may replace one another
+        $name = explode(':', $middleware, 2)[0];
+        if (! str_contains($name, '\\')) {
+            return false;
+        }
+        $class = ltrim($name, '\\');
+        $aliases = $this->resolveMiddlewareAliases();
+
+        return (isset($aliases['guest']) && strcasecmp($class, ltrim($aliases['guest'], '\\')) === 0)
+            || $this->extendsGuestClass($class);
+    }
+
+    /**
+     * Whether a class is RedirectIfAuthenticated, or an App\ class extending it, directly or
+     * through other App\ classes read from the files Laravel's convention places them in,
+     * none of which declares handle() or takes it from a trait, or uses a trait that cannot be
+     * read (see self::traitMethod()): one that does may let anyone through, as
+     * self::authenticatesWithoutTraitHandle() reads an Authenticate subclass.
+     *
+     * @param  array<string, true>  $seen  The classes already read, lowercase
+     */
+    private function extendsGuestClass(string $class, array $seen = []): bool
+    {
+        $class = ltrim($class, '\\');
+        if (strcasecmp($class, 'Illuminate\\Auth\\Middleware\\RedirectIfAuthenticated') === 0) {
+            return true;
+        }
+        if (isset($seen[strtolower($class)])) {
+            return false;
+        }
+        $declaration = $this->appClass($class);
+        // A handle() of its own, or one a trait gives it or may give it, may let anyone through
+        if ($declaration === null || $declaration[0]->getMethod('handle') !== null || $declaration[0]->extends === null
+            || $this->traitMethod($declaration[0], $declaration[1], 'handle', []) !== false) {
+            return false;
+        }
+
+        return $this->extendsGuestClass($this->resolvedName($declaration[0]->extends), $seen + [strtolower($class) => true]);
+    }
+
+    /**
+     * The guest middleware (see self::isGuestMiddleware()) the controller a route reaches
+     * applies to every method the route runs, through its constructor's
+     * $this->middleware(...) calls or its HasMiddleware middleware() list, each read as
+     * self::controllerMiddlewareEntries() reads it, less what the route excludes, which strips
+     * the controller's middleware too (Router::gatherRouteMiddleware()), as
+     * self::retainedGuestMiddleware() reads them. A middleware group is not read for guest.
+     * The controller is read from the file Laravel's convention gives an App\ class.
+     *
+     * @param  array{removed: list<string>, controller: string|null, action: string|null, http_methods: list<string>}  $route
+     * @return list<string>
+     */
+    private function controllerGuestMiddleware(array $route): array
+    {
+        $declaration = $route['controller'] !== null ? $this->appClass(ltrim($route['controller'], '\\')) : null;
+        if ($declaration === null) {
+            return [];
+        }
+
+        $methods = [];
+        foreach ($this->expandControllerMethods($route['controller'] ?? '', $route['action'], $route['http_methods']) as $key) {
+            $parts = explode('::', $key);
+            $methods[] = $parts[count($parts) - 1];
+        }
+
+        $guest = [];
+        foreach ($this->controllerMiddlewareEntries($declaration[0], $this->isGuestMiddleware(...), true) as [$name, $limits]) {
+            foreach ($methods as $method) {
+                if ((isset($limits['only']) && ! in_array($method, $limits['only'], true))
+                    || (isset($limits['except']) && in_array($method, $limits['except'], true))) {
+                    continue 2;
+                }
+            }
+            $guest = [...$guest, ...$this->retainedGuestMiddleware(array_values(array_diff([$name], $route['removed'])), $route['removed'])];
+        }
+
+        return $guest;
+    }
+
+    /**
+     * The middleware a controller applies that $accepts takes, each as it names it, with
+     * the only and except lists that limit it: an entry of the list a HasMiddleware
+     * controller's middleware() returns (see self::controllerMiddlewareDefinition()), or, on
+     * any other controller, as Route::controllerMiddleware() reads one or the other, a
+     * constructor's $this->middleware(...) call, its options array's lists replaced by a
+     * chained ->only() or ->except() (ControllerMiddlewareOptions). An entry whose lists
+     * cannot be read covers no method and is left out.
+     *
+     * @param  Closure(string): bool  $accepts
+     * @param  bool  $untilReturn  Whether to stop reading the constructor at the first statement that may return
+     * @return list<array{string, array{only?: list<string>, except?: list<string>}}>
+     */
+    private function controllerMiddlewareEntries(Node\Stmt\Class_ $class, Closure $accepts, bool $untilReturn = false): array
+    {
+        // Route::controllerMiddleware() reads a HasMiddleware controller's list alone
+        if (! $this->implementsHasMiddleware($class)) {
+            $entries = [];
+            foreach ($class->getMethod('__construct')->stmts ?? [] as $statement) {
+                if ($untilReturn && $this->mayReturn($statement)) {
+                    break;
+                }
+                if ($statement instanceof Node\Stmt\Expression) {
+                    $entries = [...$entries, ...$this->constructorMiddlewareEntries($statement->expr, $accepts)];
+                }
+            }
+
+            return $entries;
+        }
+
+        $entries = [];
+        foreach ($class->getMethod('middleware')->stmts ?? [] as $statement) {
+            if (! $statement instanceof Node\Stmt\Return_ || ! $statement->expr instanceof Node\Expr\Array_) {
+                continue;
+            }
+            foreach ($statement->expr->items as $item) {
+                if (! $item instanceof Node\Expr\ArrayItem || $item->key !== null || $item->unpack) {
+                    continue;
+                }
+                foreach ($this->controllerMiddlewareDefinition($item->value, true) as [$name, $limits]) {
+                    if ($accepts($name)) {
+                        $entries[] = [$name, array_map(array_values(...), $limits)];
+                    }
+                }
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
+     * The middleware $accepts takes that a constructor statement's $this->middleware(...)
+     * call applies, as self::controllerMiddlewareEntries() reads it; none when it is no such
+     * call, or when a list limiting it cannot be read.
+     *
+     * @param  Closure(string): bool  $accepts
+     * @return list<array{string, array{only?: list<string>, except?: list<string>}}>
+     */
+    private function constructorMiddlewareEntries(Node\Expr $expr, Closure $accepts): array
+    {
+        $limits = [];
+        while ($expr instanceof Node\Expr\MethodCall && $expr->name instanceof Node\Identifier
+            && in_array($expr->name->toLowerString(), ['only', 'except'], true)) {
+            // The outermost call is the last made, which replaces any list before it. A list
+            // given first is read alone, as ControllerMiddlewareOptions reads it
+            // (is_array($methods) ? $methods : func_get_args()); otherwise each argument names a
+            // method, and a list among them, kept whole, names none
+            $methods = [];
+            $first = $expr->args[0] ?? null;
+            $listFirst = $first instanceof Node\Arg && $first->value instanceof Node\Expr\Array_;
+            foreach ($listFirst ? [$first] : $expr->args as $arg) {
+                if (! $listFirst && $arg instanceof Node\Arg && ! $arg->unpack && $arg->value instanceof Node\Expr\Array_) {
+                    continue;
+                }
+                $list = $arg instanceof Node\Arg && ! $arg->unpack ? $this->stringList($arg->value) : null;
+                if ($list === null) {
+                    return [];
+                }
+                $methods = [...$methods, ...$list];
+            }
+            $limits[$expr->name->toLowerString()] ??= $methods;
+            $expr = $expr->var;
+        }
+
+        // An unpacked argument may carry the middleware or its options, which are not read
+        $first = $expr instanceof Node\Expr\MethodCall ? $expr->args[0] ?? null : null;
+        $second = $expr instanceof Node\Expr\MethodCall ? $expr->args[1] ?? null : null;
+        if (! $expr instanceof Node\Expr\MethodCall || ! $expr->name instanceof Node\Identifier || $expr->name->toLowerString() !== 'middleware'
+            || ! $expr->var instanceof Node\Expr\Variable || $expr->var->name !== 'this'
+            || ! $first instanceof Node\Arg || $first->unpack || ($second instanceof Node\Arg && $second->unpack)) {
+            return [];
+        }
+
+        $options = $expr->args[1] ?? null;
+        if ($options !== null) {
+            if (! $options instanceof Node\Arg || ! $options->value instanceof Node\Expr\Array_) {
+                return [];
+            }
+            // A key given twice keeps its last value, as PHP builds the array; a chained only()
+            // or except(), made after the options, replaces it
+            $given = [];
+            foreach ($options->value->items as $option) {
+                if (! $option instanceof Node\Expr\ArrayItem || ! $option->key instanceof Node\Scalar\String_) {
+                    return [];
+                }
+                if (in_array($option->key->value, ['only', 'except'], true)) {
+                    $methods = $this->stringList($option->value);
+                    if ($methods === null) {
+                        return [];
+                    }
+                    $given[$option->key->value] = $methods;
+                }
+            }
+            foreach ($given as $key => $methods) {
+                $limits[$key] ??= $methods;
+            }
+        }
+
+        $entries = [];
+        foreach ($this->controllerMiddlewareNames($first->value) as $name) {
+            if ($accepts($name)) {
+                $entries[] = [$name, $limits];
+            }
+        }
+
+        return $entries;
     }
 
     /**
@@ -2806,15 +3085,22 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     /**
      * Whether the controller a route reaches applies auth to every method the route runs,
      * through its constructor's $this->middleware(...) or its middleware() list, which
-     * Route::controllerMiddleware() gathers for the route, unless the route removes auth,
-     * which strips them too (Router::gatherRouteMiddleware()). The controller is read from
-     * the file Laravel's convention gives an App\ class.
+     * Route::controllerMiddleware() gathers for the route, less what the route's exclusions
+     * take out of them (Router::gatherRouteMiddleware()) when they take out auth in any form,
+     * compared as Router::resolveMiddleware() compares them (see self::excludedAsResolved()),
+     * so excluding auth leaves an auth:<guard> entry in place; none, when they also exclude
+     * middleware the analysis cannot read, which may be any of them. The controller is read
+     * from the file Laravel's convention gives an App\ class.
      *
-     * @param  array{controller: string|null, action: string|null, http_methods: list<string>, removed: list<string>, resource_actions: list<string>}  $route
+     * @param  array{controller: string|null, action: string|null, http_methods: list<string>, removed: list<string>, resource_actions: list<string>, opaque_removals: bool}  $route
      */
     private function controllerAuthCoversRoute(array $route): bool
     {
-        if ($route['controller'] === null || $this->removesAuthInAnyForm($route['removed'])) {
+        if ($route['controller'] === null) {
+            return false;
+        }
+        $removed = $this->removesAuthInAnyForm($route['removed']) ? $route['removed'] : [];
+        if ($removed !== [] && $route['opaque_removals']) {
             return false;
         }
 
@@ -2825,7 +3111,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         foreach ($this->expandControllerMethods($route['controller'], $route['action'], $route['http_methods'], $route['resource_actions']) as $key) {
             $parts = explode('::', $key);
-            if (! $this->controllerAuthCovers($parts[count($parts) - 1], $declaration[0])) {
+            if (! $this->controllerAuthCovers($parts[count($parts) - 1], $declaration[0], $removed)) {
                 return false;
             }
         }
@@ -2859,7 +3145,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
             $hasAuth = $this->isRouteMiddlewareAuthenticated($group['effective_middleware'], $group['removed']);
 
-            if (! $hasAuth && ! $group['has_guest']) {
+            // The group's guest middleware less what it and the groups around it exclude
+            if (! $hasAuth && $this->retainedGuestMiddleware(array_values(array_diff($group['middleware'], $group['removed'])), $group['removed']) === []) {
                 // Skip when every route inside this group is explicitly public (the user has
                 // opted these URIs out via the public_routes config) or carries auth of its own.
                 if ($this->groupLeavesNoRouteOpen($group, $visitor->getCollectedRoutes(), $base)) {
@@ -2892,13 +3179,13 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
-            // Skip guest routes (guest middleware means for unauthenticated users)
-            if ($this->isGuestRoute($route)) {
+            // Skip if the route explicitly opted out of auth (withoutMiddleware)
+            if ($this->routeOptsOutOfAuth($route, $base)) {
                 continue;
             }
 
-            // Skip if the route explicitly opted out of auth (withoutMiddleware)
-            if ($this->routeOptsOutOfAuth($route, $base)) {
+            // Skip guest routes (guest middleware means for unauthenticated users)
+            if ($this->isGuestRoute($route, true)) {
                 continue;
             }
 
@@ -2960,15 +3247,18 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         // as an exclusion the visitor does not attach to a route, such as one on a group given
         // a closure variable, may take it out
         $base = $this->routeFileBaseMiddleware[basename($file)] ?? [];
-        $base = $base !== [] && $this->exclusionsSpareAuth($ast, $base) && ! $this->registersRoutesThroughOtherCalls($ast) ? $base : [];
+        // Each load runs its own registration's middleware, whose auth must survive on each
+        $loads = $this->routeFileLoadMiddleware[basename($file)] ?? [$base];
+        $base = $base !== [] && $this->exclusionsSpareAuth($ast, $base, $loads) && ! $this->registersRoutesThroughOtherCalls($ast) ? $base : [];
         $visitor = new RouteAuthVisitor($routeParser, $routerGroups, $prefixes['prefixes'], $prefixes['required'], $base, $this->isLaravel11OrNewer());
         $traverser = new NodeTraverser;
         $traverser->addVisitor($visitor);
         $traverser->traverse($ast);
 
-        // Router::resolveMiddleware() drops auth in any form a route excludes, and excluded
-        // middleware that cannot be read may be auth
-        $visitor->withholdRegistration(fn (array $removed, bool $opaque): bool => $opaque || $this->removesAuthInAnyForm($removed));
+        // Router::resolveMiddleware() drops the auth a route excludes, compared as it compares
+        // them, and excluded middleware that cannot be read may be auth
+        $visitor->withholdRegistration(fn (array $removed, bool $opaque): bool => $opaque
+            || ($this->removesAuthInAnyForm($removed) && ! $this->authSurvivesEveryLoad($loads, $removed)));
 
         return $this->routeVisitors[$file] = $visitor;
     }
@@ -2979,18 +3269,21 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * names, in any case, as a method, a key or an attribute name (a comment or a string that
      * only mentions one does not), must be a withoutMiddleware() call given a literal first
      * argument or an 'excluded_middleware' key given a literal (see
-     * {@see self::literalMiddleware()}), and what they exclude must take out no auth in any
-     * form, no group holding it and nothing that authenticates on its own, while the base's
-     * auth aliases still authenticate with all of it excluded, as Router::resolveMiddleware()
-     * compares both sides by class. A name read any other way, such as a variable, a config()
-     * value or a dynamic method name, may be auth, except for an 'excluded_middleware' key
-     * of a resource's options array, given in place or in a variable, or a withoutMiddleware()
-     * call chained on a resource, which take no auth away when they cannot be read.
+     * {@see self::literalMiddleware()}), and what they exclude must leave the base's auth in
+     * place on every load of the file (see self::authSurvivesEveryLoad()), as
+     * Router::resolveMiddleware() compares them; name no group holding auth and nothing else
+     * that authenticates on its own; and leave the base's auth aliases authenticating with
+     * all of it excluded, as Router::resolveMiddleware() compares both sides by class. A name
+     * read any other way, such as a variable, a config() value or a dynamic method name, may
+     * be auth, except for an 'excluded_middleware' key of a resource's options array, given
+     * in place or in a variable, or a withoutMiddleware() call chained on a resource, which
+     * take no auth away when they cannot be read.
      *
      * @param  array<Node>  $ast
      * @param  list<string>  $base
+     * @param  list<list<string>>  $loads  The middleware each registration of the file gives it
      */
-    private function exclusionsSpareAuth(array $ast, array $base): bool
+    private function exclusionsSpareAuth(array $ast, array $base, array $loads): bool
     {
         $named = 0;
         foreach ([Node\Identifier::class, Node\Scalar\String_::class] as $type) {
@@ -3045,11 +3338,13 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $read++;
             array_push($excluded, ...$names);
         }
-        if ($read !== $named || $this->removesAuthInAnyForm($excluded)) {
+        if ($read !== $named || ($this->removesAuthInAnyForm($excluded) && ! $this->authSurvivesEveryLoad($loads, $excluded))) {
             return false;
         }
         foreach ($excluded as $name) {
-            if (! $this->namesNoGroup($name) || $this->isRouteMiddlewareAuthenticated([$name])) {
+            // Auth the base keeps beside the exclusions is read above; an excluded auth alias
+            // must still name no group
+            if ($this->isStrictAuthMiddleware($name) ? ! $this->namesNoGroup($name, false) : ! $this->namesNoGroup($name) || $this->isRouteMiddlewareAuthenticated([$name])) {
                 return false;
             }
         }
@@ -3075,6 +3370,46 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * Whether middleware, such as a registration's, still authenticates with what a route
+     * excludes taken out as Router::resolveMiddleware() takes it out: a member the exclusions
+     * do not take out (see self::excludedAsResolved()) that authenticates by a strict signal
+     * (see self::isStrictAuthMiddleware()), or any other way beside them (see
+     * self::isRouteMiddlewareAuthenticated()), such as a custom auth class.
+     *
+     * @param  list<string>  $middleware
+     * @param  list<string>  $removed
+     */
+    private function authSurvivesExclusions(array $middleware, array $removed): bool
+    {
+        foreach (array_diff($middleware, $removed) as $mw) {
+            if (! $this->excludedAsResolved($mw, $removed)
+                && ($this->isStrictAuthMiddleware($mw) || $this->isRouteMiddlewareAuthenticated([$mw], $removed))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the auth each registration of a route file gives it survives what a route
+     * excludes (see self::authSurvivesExclusions()), as each load runs only its own.
+     *
+     * @param  list<list<string>>  $loads
+     * @param  list<string>  $removed
+     */
+    private function authSurvivesEveryLoad(array $loads, array $removed): bool
+    {
+        foreach ($loads as $load) {
+            if (! $this->authSurvivesExclusions($load, $removed)) {
+                return false;
+            }
+        }
+
+        return $loads !== [];
+    }
+
+    /**
      * Whether the class an auth alias without parameters resolves to, through the app's alias
      * map or to the class Laravel registers it for, is read to the end of its chain of
      * parents: each an App\ class read from the file Laravel's convention places it in, up
@@ -3087,8 +3422,18 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             'auth' => 'Illuminate\\Auth\\Middleware\\Authenticate',
             'auth.basic' => 'Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth',
         ][strtolower($alias)] ?? null;
+
+        return $class !== null && $this->classChainRead($class);
+    }
+
+    /**
+     * Whether a class is read to the end of its chain of parents, as
+     * self::authClassChainRead() reads an auth alias's class.
+     */
+    private function classChainRead(string $class): bool
+    {
         $seen = [];
-        while ($class !== null) {
+        while (true) {
             $class = ltrim($class, '\\');
             if ($this->isAuthMiddlewareClass($class)) {
                 return true;
@@ -3106,24 +3451,23 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
             $class = $this->resolvedName($declaration[0]->extends);
         }
-
-        return false;
     }
 
     /**
      * Whether an excluded name provably names no middleware group, which may hold auth where
      * the analysis cannot read it, such as one a route file or a provider defines: a name with
      * parameters, which MiddlewareNameResolver never reads as a group, a class name, or an
-     * alias of the app's alias map that names no group the analysis reads and none it cannot.
+     * alias of the app's alias map, or, without $alias, any name, that names no group the
+     * analysis reads and none it cannot.
      */
-    private function namesNoGroup(string $name): bool
+    private function namesNoGroup(string $name, bool $alias = true): bool
     {
         if (str_contains($name, ':') || str_contains($name, '\\')) {
             return true;
         }
         $defined = $this->routerDefinedGroups();
 
-        return isset($this->exclusionAliases()[$name]) && ! isset($this->resolveMiddlewareGroups()[$name])
+        return (! $alias || isset($this->exclusionAliases()[$name])) && ! isset($this->resolveMiddlewareGroups()[$name])
             && ! isset($this->unreadMiddlewareGroups[$name]) && ! isset($this->unreadMiddlewareGroups['*'])
             && ! isset($defined['names'][$name]) && ! $defined['unread'];
     }
@@ -3716,7 +4060,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * Returns false when the group contains no routes, so genuinely empty or
      * non-whitelisted groups continue to be flagged.
      *
-     * @param  array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, has_guest: bool, is_static_group: bool}  $group
+     * @param  array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, is_static_group: bool}  $group
      * @param  list<array{uri: string, match_uris: list<list<string>>, http_methods: list<string>, controller: string|null, action: string|null, is_closure: bool, middleware: list<string>, unregistered_middleware: list<string>, direct_remove: list<string>, action_remove: list<string>, removed: list<string>, middleware_before_direct: list<string>, removed_before_direct: list<string>, opaque_removals: bool, line: int, every_url: bool, resource_actions: list<string>, registration: int}>  $routes
      * @param  list<string>  $base  The middleware the file's registrations give it (see self::resolveRouteFileBaseMiddleware())
      */
@@ -3733,8 +4077,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $found = true;
 
             $isClosed = $this->isRoutePublic($route)
-                || $this->isGuestRoute($route)
                 || $this->routeOptsOutOfAuth($route, $base)
+                || $this->isGuestRoute($route)
                 || $this->isRouteMiddlewareAuthenticated($route['middleware'], $route['removed'])
                 || $this->controllerAuthCoversRoute($route);
 
@@ -4541,9 +4885,16 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * Whether controller-level auth that Laravel applies covers a method, read only as far as
      * it can be: the constructor's auth middleware, less any whose method list cannot be
      * read, and a HasMiddleware controller's middleware() list. The keyed middleware() form
-     * is left out, as Laravel never reads it.
+     * is left out, as Laravel never reads it. Given $removed, the middleware a route excludes,
+     * the method must also be covered by a middleware the controller applies as it names it,
+     * as self::controllerMiddlewareEntries() reads it, that they leave in place (see
+     * self::excludedAsResolved()), a group among them only while its members still
+     * authenticate; none covers any once they name the Authenticate class with parameters,
+     * read as excluding the auth alias.
+     *
+     * @param  list<string>  $removed
      */
-    private function controllerAuthCovers(string $methodName, Node\Stmt\Class_ $class): bool
+    private function controllerAuthCovers(string $methodName, Node\Stmt\Class_ $class, array $removed = []): bool
     {
         $id = spl_object_id($class);
         if (! isset($this->controllerAuthEntriesMemo[$id])) {
@@ -4567,23 +4918,69 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $this->controllerAuthEntriesMemo[$id] = [...$entries, ...$this->getMiddlewareMethodInfo($class, false) ?? [], ...$this->getMiddlewareMethodInfo($class, false, true, false) ?? []];
         }
 
-        return $this->middlewareMethodProvidesAuthentication($methodName, $this->controllerAuthEntriesMemo[$id]);
+        $entries = $this->controllerAuthEntriesMemo[$id];
+        // The Authenticate class with parameters excluded is read as excluding the auth alias,
+        // as a route's own withoutMiddleware() of it is (see self::routeOptsOutOfAuth())
+        if (array_filter($removed, fn (string $excluded): bool => str_contains($excluded, ':') && $this->isAuthMiddlewareClass($excluded)) !== []) {
+            return false;
+        }
+        if (! $this->middlewareMethodProvidesAuthentication($methodName, $entries)) {
+            return false;
+        }
+        if ($removed === []) {
+            return true;
+        }
+
+        // What the route excludes is compared with the middleware as the controller names it,
+        // not as the entries above read it, such as an Authenticate subclass read as auth
+        foreach ($this->controllerMiddlewareEntries($class, $this->isControllerAuthMiddleware(...)) as [$name, $limits]) {
+            if ((! isset($limits['only']) || in_array($methodName, $limits['only'], true))
+                && (! isset($limits['except']) || ! in_array($methodName, $limits['except'], true))
+                && ! $this->excludedAsResolved($name, $removed)
+                && (! isset($this->resolveMiddlewareGroups()[$name]) || $this->isRouteMiddlewareAuthenticated([$name], $removed))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * The middleware() entries the sensitive-method and Auth::user() checks credit a method
      * with: those given, less a HasMiddleware list when a route reaching the method removes
-     * auth, which strips the controller's middleware too. The keyed form is read as master
-     * read it.
+     * auth, which strips the controller's middleware too, unless controller auth still
+     * covers the method beside what each such route excludes (see
+     * self::controllerAuthSurvivesRoutes()). The keyed form is read as master read it.
      *
      * @param  list<array{string, array{only?: array<string>, except?: array<string>}, bool}>|null  $middlewareMethodInfo
      * @return list<array{string, array{only?: array<string>, except?: array<string>}, bool}>|null
      */
     private function controllerMiddlewareInfoFor(Node\Stmt\Class_ $class, ?array $middlewareMethodInfo, string $fqcnKey, string $shortKey): ?array
     {
-        return isset($this->routeAuthRemovedMethods[$fqcnKey]) || isset($this->routeAuthRemovedMethods[$shortKey])
+        $parts = explode('::', $shortKey);
+
+        return (isset($this->routeAuthRemovedMethods[$fqcnKey]) || isset($this->routeAuthRemovedMethods[$shortKey]))
+            && ! $this->controllerAuthSurvivesRoutes($parts[count($parts) - 1], $class, $fqcnKey, $shortKey)
             ? $this->getMiddlewareMethodInfo($class, true, false)
             : $middlewareMethodInfo;
+    }
+
+    /**
+     * Whether controller-level auth covers a method (see self::controllerAuthCovers()) on
+     * every route reaching it that removes auth in any form, less what each excludes; never
+     * beside one that also excludes middleware the analysis cannot read.
+     */
+    private function controllerAuthSurvivesRoutes(string $methodName, Node\Stmt\Class_ $class, string $fqcnKey, string $shortKey): bool
+    {
+        $removals = [...$this->routeAuthRemovedMethods[$fqcnKey] ?? [], ...$fqcnKey !== $shortKey ? $this->routeAuthRemovedMethods[$shortKey] ?? [] : []];
+        foreach ($removals === [] ? [[]] : $removals as $removed) {
+            // Excluded middleware that cannot be read may be the controller's own auth
+            if ($removed === null || ! $this->controllerAuthCovers($methodName, $class, $removed)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -4833,9 +5230,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         }
 
         // Controller-level auth covering the method runs on every route that reaches it,
-        // open or not, unless one of them removes auth
-        if (! isset($this->routeAuthRemovedMethods[$fqcnKey]) && ! isset($this->routeAuthRemovedMethods[$shortKey])
-            && $this->controllerAuthCovers($methodName, $classNode)) {
+        // open or not, less what a route removing auth excludes
+        if ($this->controllerAuthSurvivesRoutes($methodName, $classNode, $fqcnKey, $shortKey)) {
             return true;
         }
 
@@ -5168,6 +5564,238 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * Whether an excluded name provably names no middleware group: auth or auth.basic, the
+     * exclusions an auth middleware is read beside, with or without parameters, and only
+     * where no group of that exact name is read (see self::resolveMiddlewareGroups()), may be
+     * left unread, or is defined by a route file or bootstrap/app.php on any path (see
+     * self::routerDefinedGroups()). Any other name, an alias, a name with parameters or a
+     * class name included, may be a group defined where the analysis does not read it, which
+     * MiddlewareNameResolver reads under the full name before anything else.
+     */
+    private function provablyNamesNoGroup(string $name): bool
+    {
+        if (! in_array(explode(':', $name, 2)[0], ['auth', 'auth.basic'], true)) {
+            return false;
+        }
+        $defined = $this->routerDefinedGroups();
+
+        return ! isset($this->resolveMiddlewareGroups()[$name])
+            && ! isset($this->unreadMiddlewareGroups[$name]) && ! isset($this->unreadMiddlewareGroups['*'])
+            && ! isset($defined['names'][$name]) && ! $defined['unread'];
+    }
+
+    /**
+     * Whether a route's exclusions take out a middleware, read without trusting which alias
+     * map runs.
+     *
+     * Where they take out authentication in some form (see self::excludesAuth()), a member
+     * without parameters never survives them, as master reads it, and one with parameters,
+     * such as Authenticate::class.':api', survives only exclusions that are all auth or
+     * auth.basic, provably naming no group (see self::provablyNamesNoGroup()), none with the
+     * member's parameters: Router::resolveMiddleware() compares the strings, and a bare alias
+     * never equals a class with parameters.
+     *
+     * Given $unreadExcludes false, as guest middleware is read, an exclusion takes out a
+     * member whose parameters it shares, both none or the same, as self::guestExcluded()
+     * reads the two, whatever alias map runs.
+     *
+     * Otherwise an exclusion takes out the member as Router::resolveMiddleware() does, read
+     * through the app's alias map (see self::resolvedMiddleware()): the same string, or,
+     * without parameters, a class extending the excluded one, a leading backslash on one side
+     * alone making another string. An excluded group takes out what its members do, and one
+     * that cannot be read may take out anything.
+     *
+     * @param  list<string>  $removed
+     * @param  array<string, true>  $expanded  The excluded groups already read as their members
+     */
+    private function excludedAsResolved(string $middleware, array $removed, array $expanded = [], bool $unreadExcludes = true): bool
+    {
+        $own = explode(':', $middleware, 2)[1] ?? null;
+        if ($unreadExcludes && $expanded === [] && $this->excludesAuth($removed)) {
+            if ($own === null || $own === '') {
+                return true;
+            }
+            foreach ($removed as $excluded) {
+                if (! $this->provablyNamesNoGroup($excluded) || (explode(':', $excluded, 2)[1] ?? null) === $own) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        [$class, $parameters] = $this->resolvedMiddleware($middleware);
+        foreach ($removed as $excluded) {
+            $groups = $this->resolveMiddlewareGroups();
+            if (isset($groups[$excluded])) {
+                if (! isset($expanded[$excluded])
+                    && (($unreadExcludes && (isset($this->unreadMiddlewareGroups[$excluded])
+                        || (isset($this->unreadMiddlewareGroups['*']) && ! isset($this->definedMiddlewareGroups[$excluded]))))
+                        || $this->excludedAsResolved($middleware, $groups[$excluded], $expanded + [$excluded => true], $unreadExcludes))) {
+                    return true;
+                }
+
+                continue;
+            }
+            if (! $unreadExcludes) {
+                if ((explode(':', $excluded, 2)[1] ?? null) === $own && $this->guestExcluded(explode(':', $middleware, 2)[0], explode(':', $excluded, 2)[0], $own === null)) {
+                    return true;
+                }
+
+                continue;
+            }
+            [$excludedClass, $excludedParameters] = $this->resolvedMiddleware($excluded);
+            if ($parameters === $excludedParameters
+                && (strcasecmp($class, $excludedClass) === 0
+                    || ($parameters === null && strcasecmp(ltrim($class, '\\'), ltrim($excludedClass, '\\')) !== 0
+                        && $this->isClassOrSubclassOf($class, $excludedClass)))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether an excluded name takes out a guest middleware with the same parameters, as
+     * Router::resolveMiddleware() would whatever alias map runs: the same string, or a class
+     * the member may be (see self::guestMemberClasses()) that is a class the excluded name may
+     * be, the same string, or, the member without parameters, extends one, read as
+     * self::isClassOrSubclassOf() reads it. A member's class whose chain stops at a class that
+     * cannot be read (see self::unreadChainStop()) may extend an excluded class outside the
+     * framework: an App\ class stopping it any such class, one outside App\ any outside App\
+     * too, as it extends no App\ class. A leading backslash on one side alone makes another string, and no class
+     * extends itself.
+     */
+    private function guestExcluded(string $member, string $excluded, bool $parameterless): bool
+    {
+        if (strcasecmp($member, $excluded) === 0) {
+            return true;
+        }
+        $candidates = str_contains($excluded, '\\') ? [$excluded] : $this->guestMemberClasses($excluded);
+        foreach ($this->guestMemberClasses($member) as $class) {
+            foreach ($candidates as $candidate) {
+                if (strcasecmp($class, $candidate) === 0) {
+                    return true;
+                }
+                if (! $parameterless || strcasecmp(ltrim($class, '\\'), ltrim($candidate, '\\')) === 0) {
+                    continue;
+                }
+                // A chain stopping at an App\ class that cannot be read may reach any class
+                // outside the framework; one stopping outside App\ extends no App\ class
+                $framework = str_starts_with(strtolower(ltrim($candidate, '\\')), 'illuminate\\');
+                $app = str_starts_with(strtolower(ltrim($candidate, '\\')), 'app\\');
+                $stop = $framework ? null : $this->unreadChainStop($class);
+                if ($this->isClassOrSubclassOf($class, $candidate) || $stop === 'app' || ($stop === 'outside' && ! $app)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Where a class's chain of parents stops at a class that cannot be read, which may extend
+     * anything: 'app' for an App\ class, such as one with no file at Laravel's conventional
+     * path, 'outside' for any other class outside the framework, null for a chain read to the
+     * end, reaching a framework class or a class with no parent. App\ parents are read from
+     * the files Laravel's convention places them in.
+     */
+    private function unreadChainStop(string $class): ?string
+    {
+        $seen = [];
+        for ($current = ltrim($class, '\\'); ! isset($seen[strtolower($current)]);) {
+            $seen[strtolower($current)] = true;
+            if (str_starts_with(strtolower($current), 'illuminate\\')) {
+                return null;
+            }
+            $declaration = $this->appClass($current);
+            if ($declaration === null) {
+                return str_starts_with(strtolower($current), 'app\\') ? 'app' : 'outside';
+            }
+            if ($declaration[0]->extends === null) {
+                return null;
+            }
+            $current = ltrim($this->resolvedName($declaration[0]->extends), '\\');
+        }
+
+        return null;
+    }
+
+    /**
+     * The classes a guest middleware, named without its parameters, may be: the class it
+     * names; for the guest alias, Laravel's RedirectIfAuthenticated, each class any alias
+     * source maps guest to (see self::guestAliasTargets()) and the class the app's alias map
+     * does; for another alias, the class the app's alias map maps it to.
+     *
+     * @return list<string>
+     */
+    private function guestMemberClasses(string $member): array
+    {
+        if (str_contains($member, '\\')) {
+            return [$member];
+        }
+        $mapped = $this->resolveMiddlewareAliases()[$member] ?? null;
+        if ($member !== 'guest') {
+            return $mapped !== null ? [$mapped] : [];
+        }
+
+        return array_values(array_unique(['Illuminate\\Auth\\Middleware\\RedirectIfAuthenticated', ...$this->guestAliasTargets(), ...($mapped !== null ? [ltrim($mapped, '\\')] : [])]));
+    }
+
+    /**
+     * The classes any alias source maps guest to: app/Http/Kernel.php's alias map and each of
+     * bootstrap/app.php's alias() calls, read once.
+     *
+     * @return list<string>
+     */
+    private function guestAliasTargets(): array
+    {
+        if ($this->guestAliasTargets !== null) {
+            return $this->guestAliasTargets;
+        }
+        $targets = [];
+        $kernel = $this->extractKernelAliasMap($this->buildPath('app/Http/Kernel.php'));
+        if (isset($kernel['guest'])) {
+            $targets[] = ltrim($kernel['guest'], '\\');
+        }
+        $file = $this->buildPath('bootstrap/app.php');
+        $ast = is_file($file) ? $this->resolveNamesForMatching($this->parser->parseFile($file)) : [];
+        foreach ($this->parser->findMethodCalls($ast, 'alias') as $call) {
+            $argument = $call instanceof Node\Expr\MethodCall ? $call->args[0] ?? null : null;
+            if ($argument instanceof Node\Arg && $argument->value instanceof Node\Expr\Array_) {
+                $map = $this->extractAliasMapFromArray($argument->value);
+                if (isset($map['guest'])) {
+                    $targets[] = ltrim($map['guest'], '\\');
+                }
+            }
+        }
+
+        return $this->guestAliasTargets = $targets;
+    }
+
+    /**
+     * The class a middleware name resolves to, as written, a leading backslash kept, and its
+     * parameters, as MiddlewareNameResolver resolves a name that is no group: an alias through
+     * the app's alias map (see self::resolveMiddlewareAliases()), or to the class Laravel
+     * registers auth, auth.basic or guest for; a class name, or any other name, as itself.
+     *
+     * @return array{string, string|null}
+     */
+    private function resolvedMiddleware(string $middleware): array
+    {
+        $parts = explode(':', $middleware, 2);
+        $class = str_contains($parts[0], '\\') ? $parts[0] : $this->resolveMiddlewareAliases()[$parts[0]] ?? [
+            'auth' => 'Illuminate\\Auth\\Middleware\\Authenticate',
+            'auth.basic' => 'Illuminate\\Auth\\Middleware\\AuthenticateWithBasicAuth',
+            'guest' => 'Illuminate\\Auth\\Middleware\\RedirectIfAuthenticated',
+        ][$parts[0]] ?? $parts[0];
+
+        return [$class, $parts[1] ?? null];
+    }
+
+    /**
      * Whether a class is $parent or extends it, directly or through App\ classes read from the
      * files Laravel's convention places them in. One read nowhere is not known to.
      *
@@ -5480,13 +6108,13 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
                     continue;
                 }
-                if ($remove !== null && $this->middlewareNames($remove) !== []) {
-                    $removed[$method] = [...$removed[$method] ?? [], ...$this->middlewareNames($remove)];
+                if ($remove !== null && $this->middlewareNames($remove, true) !== []) {
+                    $removed[$method] = [...$removed[$method] ?? [], ...$this->middlewareNames($remove, true)];
                 }
                 foreach (['append', 'prepend'] as $position => $argument) {
                     $value = $this->callArgument($call, $position, $argument);
-                    if ($value !== null && $this->middlewareNames($value) !== []) {
-                        $added[$method] = [...$added[$method] ?? [], ...$this->middlewareNames($value)];
+                    if ($value !== null && $this->middlewareNames($value, true) !== []) {
+                        $added[$method] = [...$added[$method] ?? [], ...$this->middlewareNames($value, true)];
                     }
                 }
 
@@ -5509,7 +6137,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
-            $names = $this->middlewareNames($members);
+            $names = $this->middlewareNames($members, true);
             match ($method) {
                 'group' => $groups[$group->value] = $names,
                 'removefromgroup' => $removed[$group->value] = [...$removed[$group->value] ?? [], ...$names],
@@ -5903,7 +6531,19 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $group = $this->callArgument($call, 0, $method === 'middlewaregroup' ? 'name' : 'group');
         $value = $this->callArgument($call, 1, 'middleware');
         $readable = $value !== null && $this->middlewareNamesReadable($value);
-        $names = $readable ? $this->middlewareNames($value) : [];
+        // A member that cannot be read can only add middleware to a group a call sets or adds
+        // to, so the members read stand where a route runs the group; a group set so is still
+        // not read in full, as an exclusion of it may take out anything. A removal that cannot
+        // be read may take out any member, and so may a member of a keyed list, which may
+        // replace one read under the same key
+        $names = $readable ? $this->middlewareNames($value, true) : [];
+        $partial = false;
+        $keyed = $value instanceof Node\Expr\Array_ && $this->holdsStringKeys($value);
+        if (! $readable && $value !== null && $method !== 'removemiddlewarefromgroup' && ! $keyed) {
+            $names = $this->middlewareNames($value, true);
+            $partial = $method === 'middlewaregroup' && $names !== [];
+            $readable = $names !== [] && ! $partial;
+        }
 
         if (! $group instanceof Node\Scalar\String_ || $method === 'aliasmiddleware') {
             return;
@@ -5917,7 +6557,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 $groups[$name] = $names;
             }
             $certain[$name] = $names;
-            if ($readable) {
+            if ($readable && ! $partial) {
                 unset($unread[$name]);
                 $defined[$name] = true;
             } else {
@@ -5937,6 +6577,21 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $groups[$name] = $this->withAbsentMembers($groups[$name] ?? [], $names);
             $certain[$name] = $this->withAbsentMembers($certain[$name] ?? [], $names);
         }
+    }
+
+    /**
+     * Whether a list gives a member a key, itself or through a literal list it unpacks, at any
+     * depth: from PHP 8.1, unpacking a string key replaces a member of that key before it.
+     */
+    private function holdsStringKeys(Node\Expr\Array_ $list): bool
+    {
+        foreach ($list->items as $item) {
+            if ($item->key !== null || ($item->unpack && $item->value instanceof Node\Expr\Array_ && $this->holdsStringKeys($item->value))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -6037,7 +6692,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
                 foreach ($prop->default->items as $item) {
                     if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_) {
-                        $groups[$item->key->value] = $this->middlewareNames($item->value);
+                        $groups[$item->key->value] = $this->middlewareNames($item->value, true);
                     }
                 }
             }
@@ -6047,8 +6702,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Whether {@see self::middlewareNames()} reads every middleware a value names: a string,
-     * a ::class constant, or a list of those.
+     * Whether {@see self::middlewareNames()} reads every middleware a value names as it reads a
+     * middleware group's members: a string, a ::class constant, a class given its parameters
+     * (see self::parameterizedMiddleware()), or a list of those.
      */
     private function middlewareNamesReadable(Node\Expr $value): bool
     {
@@ -6063,22 +6719,26 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         }
 
         return $value instanceof Node\Scalar\String_
-            || ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name);
+            || ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name
+                && $value->name instanceof Node\Identifier && $value->name->toLowerString() === 'class')
+            || $this->parameterizedMiddleware($value) !== null;
     }
 
     /**
      * The middleware a value names, one or a list: each string as written and each ::class
-     * constant as its resolved name. Any other entry names nothing.
+     * constant as its resolved name, and, given $parameterized, as a middleware group's
+     * members are read, a class given its parameters as the string it makes (see
+     * self::parameterizedMiddleware()). Any other entry names nothing.
      *
      * @return list<string>
      */
-    private function middlewareNames(Node\Expr $value): array
+    private function middlewareNames(Node\Expr $value, bool $parameterized = false): array
     {
         if ($value instanceof Node\Expr\Array_) {
             $names = [];
             foreach ($value->items as $item) {
                 if ($item instanceof Node\Expr\ArrayItem) {
-                    $names = [...$names, ...$this->middlewareNames($item->value)];
+                    $names = [...$names, ...$this->middlewareNames($item->value, $parameterized)];
                 }
             }
 
@@ -6094,7 +6754,85 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             return [$this->resolvedName($value->class)];
         }
 
-        return [];
+        $name = $parameterized ? $this->parameterizedMiddleware($value) : null;
+
+        return $name !== null ? [$name] : [];
+    }
+
+    /**
+     * The middleware string a class given its parameters makes: a ::class constant joined to
+     * literal parameters, such as Authenticate::class.':api', or the class's using() given
+     * literal strings, such as Authenticate::using('api', 'web'), read as the class name, a
+     * colon and the arguments joined by commas only where that is what using() gives (see
+     * self::usingGivesClassAndArguments()). Null for any other value.
+     */
+    private function parameterizedMiddleware(Node\Expr $value): ?string
+    {
+        if ($value instanceof Node\Expr\BinaryOp\Concat && $value->left instanceof Node\Expr\ClassConstFetch
+            && $value->left->class instanceof Node\Name && $value->left->name instanceof Node\Identifier
+            && $value->left->name->toLowerString() === 'class'
+            && $value->right instanceof Node\Scalar\String_ && str_starts_with($value->right->value, ':')) {
+            return $this->resolvedName($value->left->class).$value->right->value;
+        }
+
+        if (! $value instanceof Node\Expr\StaticCall || ! $value->class instanceof Node\Name
+            || ! $value->name instanceof Node\Identifier || $value->name->toLowerString() !== 'using' || $value->args === []) {
+            return null;
+        }
+        $parameters = [];
+        foreach ($value->args as $arg) {
+            if (! $arg instanceof Node\Arg || $arg->unpack || $arg->name !== null || ! $arg->value instanceof Node\Scalar\String_) {
+                return null;
+            }
+            $parameters[] = $arg->value->value;
+        }
+        $class = $this->resolvedName($value->class);
+        $variadic = $this->usingGivesClassAndArguments($class);
+        if ($variadic === null || (! $variadic && count($parameters) !== 1)) {
+            return null;
+        }
+
+        return $class.':'.implode(',', $parameters);
+    }
+
+    /**
+     * Whether a class's using() gives the class name, a colon and its arguments: true for the
+     * framework middleware whose using() joins its arguments by commas, Authenticate,
+     * AuthenticateWithBasicAuth, Authorize, RedirectIfAuthenticated and RequirePassword, false
+     * for those whose using() takes one, ThrottleRequests, SetCacheHeaders and
+     * AddLinkHeadersForPreloadedAssets, read the same for an App class extending one, through
+     * App classes read from the files Laravel's convention places them in, none of which
+     * declares using() or takes it from a trait, as static::class names the class it is
+     * called on. Null for any other class, whose using() may give anything.
+     *
+     * @param  array<string, true>  $seen  The classes already read, lowercase
+     */
+    private function usingGivesClassAndArguments(string $class, array $seen = []): ?bool
+    {
+        $class = ltrim($class, '\\');
+        $known = [
+            'illuminate\\auth\\middleware\\authenticate' => true,
+            'illuminate\\auth\\middleware\\authenticatewithbasicauth' => true,
+            'illuminate\\auth\\middleware\\authorize' => true,
+            'illuminate\\auth\\middleware\\redirectifauthenticated' => true,
+            'illuminate\\auth\\middleware\\requirepassword' => true,
+            'illuminate\\routing\\middleware\\throttlerequests' => false,
+            'illuminate\\http\\middleware\\setcacheheaders' => false,
+            'illuminate\\http\\middleware\\addlinkheadersforpreloadedassets' => false,
+        ];
+        if (isset($known[strtolower($class)])) {
+            return $known[strtolower($class)];
+        }
+        if (isset($seen[strtolower($class)])) {
+            return null;
+        }
+        $declaration = $this->appClass($class);
+        if ($declaration === null || $declaration[0]->getMethod('using') !== null || $declaration[0]->extends === null
+            || $this->traitMethod($declaration[0], $declaration[1], 'using', []) !== false) {
+            return null;
+        }
+
+        return $this->usingGivesClassAndArguments($this->resolvedName($declaration[0]->extends), $seen + [strtolower($class) => true]);
     }
 
     /**
@@ -6295,7 +7033,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     private array $collectedRoutes = [];
 
     /**
-     * @var list<array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, has_guest: bool, is_static_group: bool}>
+     * @var list<array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, is_static_group: bool}>
      */
     private array $collectedGroups = [];
 
@@ -6405,7 +7143,7 @@ class RouteAuthVisitor extends NodeVisitorAbstract
     }
 
     /**
-     * @return list<array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, has_guest: bool, is_static_group: bool}>
+     * @return list<array{middleware: list<string>, effective_middleware: list<string>, unregistered_middleware: list<string>, removed: list<string>, opaque_removals: bool, line: int, end_line: int, is_static_group: bool}>
      */
     public function getCollectedGroups(): array
     {
@@ -6447,7 +7185,6 @@ class RouteAuthVisitor extends NodeVisitorAbstract
                 'opaque_removals' => in_array(true, $this->opaqueStack, true),
                 'line' => $node->getStartLine(),
                 'end_line' => $node->getEndLine(),
-                'has_guest' => self::hasGuestMiddleware($own['add']),
                 'is_static_group' => $node instanceof Node\Expr\StaticCall,
             ];
         }
@@ -8186,25 +8923,6 @@ class RouteAuthVisitor extends NodeVisitorAbstract
         }
 
         return [];
-    }
-
-    /**
-     * Whether a middleware list carries the guest middleware, the 'guest' alias with or
-     * without a guard.
-     *
-     * @param  list<string>  $middleware
-     *
-     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
-     */
-    public static function hasGuestMiddleware(array $middleware): bool
-    {
-        foreach ($middleware as $mw) {
-            if ($mw === 'guest' || str_starts_with($mw, 'guest:')) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**

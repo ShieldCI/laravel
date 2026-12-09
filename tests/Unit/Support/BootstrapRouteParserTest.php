@@ -1635,9 +1635,40 @@ PHP;
             // Both may register the same routes and disagree, so the closure is read as written
             'run by an excluding and a throttled group' => ["Route::withoutMiddleware('throttle:5,1')->group(\$portal);\nRoute::middleware('throttle:5,1')->group(\$portal);", [['start' => 4, 'end' => 6]]],
             'run by an excluding and a throttled group under different prefixes' => ["Route::withoutMiddleware('throttle:5,1')->prefix('a')->group(\$portal);\nRoute::middleware('throttle:5,1')->prefix('b')->group(\$portal);", []],
+            // A prefix this cannot read may be the other's, so the closure is read as written
+            'run by an excluding group and a throttled group under a prefix held in a variable' => ["Route::withoutMiddleware('throttle:5,1')->prefix('a')->group(\$portal);\nRoute::middleware('throttle:5,1')->prefix(\$area)->group(\$portal);", [['start' => 4, 'end' => 6]]],
+            'run by an excluding group on a router variable and a throttled group' => ["\$router->withoutMiddleware('throttle:5,1')->prefix('a')->group(\$portal);\nRoute::middleware('throttle:5,1')->prefix('b')->group(\$portal);", [['start' => 4, 'end' => 6]]],
+            'run by an excluding group and a group given attributes from config' => ["Route::withoutMiddleware('throttle:5,1')->prefix('a')->group(\$portal);\nRoute::group(config('portal.routes'), \$portal);", [['start' => 4, 'end' => 6]]],
             'run only by a group that excludes nothing' => ["Route::prefix('alt')->group(\$portal);", [['start' => 4, 'end' => 6]]],
             // As many groups as that are not read, so the group is judged as written
             'run by more groups than are read' => [str_repeat("Route::prefix('alt')->group(\$portal);\n", 65), [['start' => 4, 'end' => 6]]],
+        ];
+    }
+
+    /**
+     * @dataProvider withoutSpansProvider
+     *
+     * @param  list<array{start: int, end: int}>  $segments
+     * @param  list<array{int, int}>  $spans
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('withoutSpansProvider')]
+    public function test_without_spans_takes_each_span_out_of_the_ranges_it_falls_in(array $segments, array $spans, array $expected): void
+    {
+        $this->assertSame($expected, BootstrapRouteParser::withoutSpans($segments, $spans));
+    }
+
+    /**
+     * @return array<string, array{list<array{start: int, end: int}>, list<array{int, int}>, list<array{start: int, end: int}>}>
+     */
+    public static function withoutSpansProvider(): array
+    {
+        return [
+            'a span inside one range' => [[['start' => 1, 'end' => 9]], [[3, 5]], [['start' => 1, 'end' => 2], ['start' => 6, 'end' => 9]]],
+            'a span between two ranges' => [[['start' => 1, 'end' => 3], ['start' => 10, 'end' => 12]], [[5, 6]], [['start' => 1, 'end' => 3], ['start' => 10, 'end' => 12]]],
+            'a span ending before a later range it is not in' => [[['start' => 1, 'end' => 9], ['start' => 20, 'end' => 29]], [[3, 5], [24, 25]], [['start' => 1, 'end' => 2], ['start' => 6, 'end' => 9], ['start' => 20, 'end' => 23], ['start' => 26, 'end' => 29]]],
+            'touching spans merged' => [[['start' => 1, 'end' => 9]], [[3, 4], [5, 6]], [['start' => 1, 'end' => 2], ['start' => 7, 'end' => 9]]],
+            'an empty span' => [[['start' => 1, 'end' => 9]], [[5, 4]], [['start' => 1, 'end' => 9]]],
         ];
     }
 

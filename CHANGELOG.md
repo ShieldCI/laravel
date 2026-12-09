@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.30.0
+
+### Fixed
+- `authentication-authorization` reports routes without `auth` in a loaded route file under a subdirectory of `routes/`, which fails a default `fail_on: high` build (#883)
+- `authentication-authorization` no longer reports a controller's sensitive method that an `auth` route in such a nested route file reaches (#883)
+- `login-throttling` credits a login route in a closure held in a variable when every group that runs it throttles (#879)
+- `login-throttling` reports a login route in a held closure whose `throttle` the group running it removes, which fails a default `fail_on: high` build (#879)
+
 ## v1.29.0
 
 ### Fixed

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ShieldCI\Support;
 
 use Closure;
+use PhpParser\Error;
 use PhpParser\Node;
 use PhpParser\Node\Expr\BinaryOp\Concat;
 use PhpParser\Node\Expr\FuncCall;
@@ -14,6 +15,8 @@ use PhpParser\Node\Expr\StaticCall;
 use PhpParser\Node\Identifier;
 use PhpParser\Node\Scalar\MagicConst\Dir;
 use PhpParser\Node\Scalar\String_;
+use PhpParser\ParserFactory;
+use PhpParser\PrettyPrinter\Standard;
 use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
 use ShieldCI\Concerns\ResolvesClassNames;
 
@@ -38,7 +41,7 @@ use ShieldCI\Concerns\ResolvesClassNames;
  * A group counts as throttled by the middleware MiddlewareThrottleDetector recognises,
  * with class names resolved against the imports of the file that declares the group.
  *
- * @phpstan-type RouteFileWalk array{loads: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, routesFrom: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, closures: list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>, groups: array<int, list<Node\Expr>>, bindings: array<int, string>}
+ * @phpstan-type RouteFileWalk array{loads: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, routesFrom: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, closures: list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>, groups: array<int, list<Node\Expr>>, stacks: array<int, non-empty-list<MethodCall|StaticCall>>, held: list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: list<non-empty-list<MethodCall|StaticCall>>, lines: list<array{start: int, end: int}>}>, unfollowed: list<Node\FunctionLike>, excluding: list<int>, bindings: array<int, string>}
  * @phpstan-type RouterHold 'router'|'registrar'|'name'|null
  */
 class BootstrapRouteParser
@@ -118,6 +121,21 @@ class BootstrapRouteParser
      * when it is destroyed, with the calls made on it until then.
      */
     private const ROUTE_REGISTRATIONS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'any', 'match', 'resource', 'apiresource', 'singleton', 'apisingleton'];
+
+    /**
+     * The most groups groupHeldClosures() reads as running one closure through a variable;
+     * past them, it reads none of them.
+     */
+    private const MAX_HELD_RUNS = 64;
+
+    /**
+     * The files a require or include in the route files, bootstrap/app.php or a file under app/
+     * resolves to, normalized, and whether one there is not read (see
+     * {@see self::includedIntoAnotherScope()}).
+     *
+     * @var array{0: array<string, true>, 1: bool}|null
+     */
+    private ?array $includes = null;
 
     /** @var array<string, RouteFileWalk> */
     private array $walks = [];
@@ -401,7 +419,15 @@ class BootstrapRouteParser
      * ->withoutMiddleware(...) or 'excluded_middleware' at any level, as
      * {@see MiddlewareThrottleDetector::throttlesAfterExclusion()} matches exclusions. A throttled
      * group's range leaves out the lines strictly inside the nested groups that are not:
-     * the lines such a group opens and closes on can hold routes outside it. Overlapping ranges
+     * the lines such a group opens and closes on can hold routes outside it, nor those strictly
+     * inside a closure held in a variable within it that a group runs unthrottled. A closure
+     * held in a variable that only groups run (see {@see self::groupHeldClosures()}) has a
+     * range of its own, its lines whose routes are its own (see heldClosureLines()), when each
+     * of them throttles it and it holds no group call, nor sits in another such closure, as the
+     * calls inside it are not read under the groups that run it.
+     * A group inside such a closure is throttled only when it is under each group that runs
+     * the innermost one around it, with the groups inside that closure around it.
+     * Overlapping ranges
      * are returned as-is, so a route line inside any range is covered. Path-argument
      * groups (->group(base_path(...))) open no closure and are intentionally ignored here.
      *
@@ -413,12 +439,52 @@ class BootstrapRouteParser
             return [];
         }
 
-        $scopes = $this->walkFile($filePath)['closures'];
+        $walk = $this->walkFile($filePath);
+        $scopes = $walk['closures'];
 
-        $throttled = [];
-        foreach ($scopes as $index => $scope) {
-            $throttled[$index] = $this->groupsThrottle($scope['calls']);
+        // The closures groups run through a variable (see groupHeldClosures()) in file order,
+        // each with whether every group that runs it throttles it, and those one does not, by
+        // where they start
+        $held = [];
+        foreach ($walk['held'] as $entry) {
+            $held[] = [
+                ...$entry,
+                'throttled' => array_filter($entry['calls'], fn (array $calls): bool => ! $this->groupsThrottle($calls)) === [],
+                'excludes' => array_filter($entry['calls'], fn (array $calls): bool => array_filter($calls, fn (MethodCall|StaticCall $call): bool => $this->groupEntries($call, 'withoutmiddleware', 'excluded_middleware') !== []) !== []) !== [],
+            ];
         }
+        usort($held, fn (array $a, array $b): int => $a['closure']->getStartFilePos() <=> $b['closure']->getStartFilePos());
+        [$holds, $nestedHeld, $excludesAround, $containers] = $this->heldContainment($held, $walk['unfollowed'], $walk['stacks'], $scopes);
+
+        // A group closure inside a held closure runs once per group that runs that closure, so
+        // it is throttled only when it is under each of them, with the group calls inside the
+        // held closure around it. Inside a held closure that sits in another, it is judged as
+        // written, unless a group that runs one of them excludes middleware, when it is not.
+        // One whose innermost such function is one this does not follow, or none, is judged as
+        // written. One throttled only by the groups that run the held closure gets no line an
+        // excluding group's callback opens or closes on, as those groups do not reach it there
+        // (see groupHeldClosures()).
+        $throttled = [];
+        $viaHeld = [];
+        foreach ($scopes as $index => $scope) {
+            $container = $containers[$index];
+            if ($container === null) {
+                $throttled[$index] = $this->groupsThrottle($scope['calls']);
+
+                continue;
+            }
+            $holder = $held[$container]['closure'];
+            $inner = array_values(array_filter($scope['calls'], fn (Node $call): bool => $call->getStartFilePos() >= $holder->getStartFilePos() && $call->getEndFilePos() <= $holder->getEndFilePos()));
+            if ($nestedHeld[$container]) {
+                $throttled[$index] = ! $excludesAround[$container] && $this->groupsThrottle($scope['calls']);
+
+                continue;
+            }
+            $throttled[$index] = array_filter($held[$container]['calls'], fn (array $calls): bool => ! $this->groupsThrottle([...$calls, ...$inner])) === [];
+            $viaHeld[$index] = $throttled[$index] && ! $this->groupsThrottle($scope['calls']);
+        }
+        $unthrottled = array_values(array_filter($held, fn (array $entry): bool => ! $entry['throttled']));
+        $unthrottledStarts = array_map(fn (array $entry): int => $entry['closure']->getStartFilePos(), $unthrottled);
 
         $ranges = [];
         foreach ($scopes as $index => $scope) {
@@ -426,17 +492,202 @@ class BootstrapRouteParser
                 continue;
             }
 
-            $segments = [['start' => $scope['closure']->getStartLine(), 'end' => $scope['closure']->getEndLine()]];
+            $closure = $scope['closure'];
+            $segments = [['start' => $closure->getStartLine(), 'end' => $closure->getEndLine()]];
             $group = $scope['calls'][count($scope['calls']) - 1];
             foreach ($scopes as $other => $nested) {
                 if ($other !== $index && ! $throttled[$other] && in_array($group, $nested['calls'], true)) {
                     $segments = $this->withoutLines($segments, $nested['closure']->getStartLine() + 1, $nested['closure']->getEndLine() - 1);
                 }
             }
-            array_push($ranges, ...$segments);
+            // So are the lines strictly inside a closure held in a variable within it that a
+            // group runs unthrottled
+            $spans = [];
+            for ($at = self::firstAtOrAfter($unthrottledStarts, $closure->getStartFilePos()); $at < count($unthrottled) && $unthrottledStarts[$at] <= $closure->getEndFilePos(); $at++) {
+                $spans[] = [$unthrottled[$at]['closure']->getStartLine() + 1, $unthrottled[$at]['closure']->getEndLine() - 1];
+            }
+            if (isset($viaHeld[$index]) && $viaHeld[$index]) {
+                for ($at = self::firstAtOrAfter($walk['excluding'], $closure->getStartLine()); $at < count($walk['excluding']) && $walk['excluding'][$at] <= $closure->getEndLine(); $at++) {
+                    $spans[] = [$walk['excluding'][$at], $walk['excluding'][$at]];
+                }
+                sort($spans);
+            }
+            array_push($ranges, ...self::withoutSpans($segments, $spans));
+        }
+
+        // A closure held in a variable, when each group that runs it throttles it. The group
+        // calls inside it are not read under the groups that run it, so a closure holding one is
+        // left out, as is one inside another such closure, which holds the groups running it.
+        foreach ($held as $index => $entry) {
+            if ($entry['throttled'] && ! $holds[$index]) {
+                array_push($ranges, ...$entry['lines']);
+            }
         }
 
         return $ranges;
+    }
+
+    /**
+     * Line ranges with each span of lines taken out, in one pass: the ranges ascending and
+     * apart, as withoutLines() leaves them, and the spans by where they start. An empty span,
+     * such as the inside of a closure written on one or two lines, takes out nothing.
+     *
+     * @param  list<array{start: int, end: int}>  $segments
+     * @param  list<array{int, int}>  $spans
+     * @return list<array{start: int, end: int}>
+     *
+     * @internal An implementation detail of login-throttling and of this class itself, outside this package's backward-compatibility promise.
+     */
+    public static function withoutSpans(array $segments, array $spans): array
+    {
+        // The spans merged where they touch or overlap, as parallel lists of starts and ends
+        $starts = [];
+        $ends = [];
+        foreach ($spans as [$start, $end]) {
+            $last = count($ends) - 1;
+            if ($start > $end) {
+                continue;
+            } elseif ($last >= 0 && $start <= $ends[$last] + 1) {
+                $ends[$last] = max($ends[$last], $end);
+            } else {
+                $starts[] = $start;
+                $ends[] = $end;
+            }
+        }
+
+        $kept = [];
+        $at = 0;
+        foreach ($segments as $segment) {
+            $from = $segment['start'];
+            while ($at < count($ends) && $ends[$at] < $from) {
+                $at++;
+            }
+            for ($span = $at; $span < count($starts) && $starts[$span] <= $segment['end']; $span++) {
+                if ($starts[$span] > $from) {
+                    $kept[] = ['start' => $from, 'end' => $starts[$span] - 1];
+                }
+                $from = max($from, $ends[$span] + 1);
+            }
+            if ($from <= $segment['end']) {
+                $kept[] = ['start' => $from, 'end' => $segment['end']];
+            }
+        }
+
+        return $kept;
+    }
+
+    /**
+     * Where held closures sit among a file's functions and group calls, found in one sweep in
+     * file order: per held closure, whether it holds a group call or another held closure, or
+     * sits in another held closure, and whether it sits in
+     * another held closure, which holds the groups running it, and whether a group that runs it
+     * or a held closure around it excludes middleware; and per group closure scope, the
+     * innermost held closure it sits in, or null when that is none or a function this does not
+     * follow.
+     *
+     * @param  list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: list<non-empty-list<MethodCall|StaticCall>>, lines: list<array{start: int, end: int}>, throttled: bool, excludes: bool}>  $held  In file order
+     * @param  list<Node\FunctionLike>  $unfollowed  The functions this does not follow that register routes (see {@see self::groupHeldClosures()})
+     * @param  array<int, non-empty-list<MethodCall|StaticCall>>  $stacks  See {@see self::heldClosureRuns()}
+     * @param  list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>  $scopes
+     * @return array{0: array<int, bool>, 1: array<int, bool>, 2: array<int, bool>, 3: array<int, ?int>} Keyed by index into $held and $scopes
+     */
+    private function heldContainment(array $held, array $unfollowed, array $stacks, array $scopes): array
+    {
+        // Each event's position, then what it is: 0 a held closure, 1 a function this does not
+        // follow, 2 a group call, 3 a group closure scope, then its index
+        $events = [];
+        foreach ($held as $index => $entry) {
+            $events[] = [$entry['closure']->getStartFilePos(), 0, $index];
+        }
+        foreach ($unfollowed as $index => $function) {
+            $events[] = [$function->getStartFilePos(), 1, $index];
+        }
+        foreach ($stacks as $calls) {
+            $events[] = [$calls[count($calls) - 1]->getStartFilePos(), 2, 0];
+        }
+        foreach ($scopes as $index => $scope) {
+            $events[] = [$scope['closure']->getStartFilePos(), 3, $index];
+        }
+        sort($events);
+
+        $holds = array_fill(0, count($held), false);
+        $nested = array_fill(0, count($held), false);
+        $excludesAround = array_fill(0, count($held), false);
+        $containers = array_fill(0, count($scopes), null);
+        // The functions open at the event, innermost last: each its end, its kind and its index
+        $open = [];
+        foreach ($events as [$position, $kind, $index]) {
+            while ($open !== [] && $open[count($open) - 1][0] < $position) {
+                array_pop($open);
+            }
+            [, $innerKind, $inner] = $open !== [] ? $open[count($open) - 1] : [0, null, 0];
+            if ($kind === 3) {
+                $containers[$index] = $innerKind === 0 ? $inner : null;
+
+                continue;
+            }
+            // A held closure holding a function this does not follow keeps a range: the lines of
+            // that function are left out of it (see heldClosureLines())
+            if ($innerKind === 0 && $kind !== 1) {
+                $holds[$inner] = true;
+            }
+            if ($kind === 0) {
+                $nested[$index] = $innerKind === 0;
+                $excludesAround[$index] = $held[$index]['excludes'] || ($innerKind === 0 && $excludesAround[$inner]);
+                $holds[$index] = $holds[$index] || $innerKind !== null;
+                $open[] = [$held[$index]['closure']->getEndFilePos(), 0, $index];
+            } elseif ($kind === 1) {
+                $open[] = [$unfollowed[$index]->getEndFilePos(), 1, $index];
+            }
+        }
+
+        return [$holds, $nested, $excludesAround, $containers];
+    }
+
+    /**
+     * The index of the first of these ascending positions at or after $position, or their count
+     * when there is none.
+     *
+     * @param  list<int>  $positions
+     */
+    private static function firstAtOrAfter(array $positions, int $position): int
+    {
+        [$low, $high] = [0, count($positions)];
+        while ($low < $high) {
+            $middle = intdiv($low + $high, 2);
+            if ($positions[$middle] < $position) {
+                $low = $middle + 1;
+            } else {
+                $high = $middle;
+            }
+        }
+
+        return $low;
+    }
+
+    /**
+     * Each closure groups run through a variable in a walked tree (see groupHeldClosures()),
+     * with the group calls around each group that runs it, ending with that group, outermost
+     * first, as the walk recorded them, the functions the tree holds that are not followed, and
+     * the lines excluding groups' callbacks open and close on (see groupHeldClosures()).
+     *
+     * @param  array<Node>  $ast
+     * @param  array<int, non-empty-list<MethodCall|StaticCall>>  $stacks  The group calls around each router group call, ending with it, keyed by spl_object_id() of the call
+     * @param  Closure(): bool  $fileScope  See {@see self::groupHeldClosures()}
+     * @return array{0: list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: list<non-empty-list<MethodCall|StaticCall>>, lines: list<array{start: int, end: int}>}>, 1: list<Node\FunctionLike>, 2: list<int>}
+     */
+    private function heldClosureRuns(array $ast, array $stacks, Closure $fileScope): array
+    {
+        $held = [];
+        $found = $this->groupHeldClosures($ast, array_fill_keys(array_keys($stacks), true), $fileScope);
+        foreach ($found['runs'] as $run) {
+            $group = $run['calls'][count($run['calls']) - 1];
+            $held[spl_object_id($run['closure'])]['closure'] = $run['closure'];
+            $held[spl_object_id($run['closure'])]['lines'] = $run['lines'];
+            $held[spl_object_id($run['closure'])]['calls'][] = $stacks[spl_object_id($group)];
+        }
+
+        return [array_values($held), $found['unfollowed'], $found['excluding']];
     }
 
     /**
@@ -458,13 +709,18 @@ class BootstrapRouteParser
     }
 
     /**
-     * Line ranges with the lines $start to $end taken out.
+     * Line ranges with the lines $start to $end taken out, the ranges as they are when that
+     * span is empty, such as the inside of a closure written on one or two lines.
      *
      * @param  list<array{start: int, end: int}>  $segments
      * @return list<array{start: int, end: int}>
      */
     private function withoutLines(array $segments, int $start, int $end): array
     {
+        if ($start > $end) {
+            return $segments;
+        }
+
         $kept = [];
         foreach ($segments as $segment) {
             if ($segment['start'] < $start) {
@@ -1092,7 +1348,7 @@ class BootstrapRouteParser
      */
     public function routerGroupRoutes(array $ast): array
     {
-        $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'bindings' => []];
+        $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => []];
         $routers = [];
         $paths = [];
         $values = [];
@@ -1104,6 +1360,488 @@ class BootstrapRouteParser
         }
 
         return $walk['groups'];
+    }
+
+    /**
+     * The closures and arrow functions router group(...) calls run through a variable, one
+     * entry per group that runs one, with that group call last in its calls, after the group
+     * calls whose arrow function callbacks hold it in the same function scope, outermost first,
+     * as those run it in turn, and with the lines of the closure whose routes are known to be
+     * its own, which the groups that run it reach with their exclusions (see
+     * {@see self::heldClosureLines()}). Only a variable
+     * that only router groups run is read: its function scope assigns it once, a closure or an
+     * arrow function, and every other read of it there is a group's routes argument (see
+     * {@see self::routesArgument()}), or an item of a list given as one, made in that scope,
+     * outside any arrow function but a group's callback, given the value the walk holds for it
+     * (see {@see self::HELD_VALUE}). Any other read, such as a direct call, call_user_func(),
+     * another call's argument, a copy, a use() capture or a read inside any other arrow
+     * function, may run it elsewhere, and a scope that names a variable by an expression, such
+     * as \${'name'} or \$\$name, or calls compact() or get_defined_vars(), may read any of its
+     * variables, so none of those is returned. Nor is one more than MAX_HELD_RUNS groups run.
+     *
+     * Only a scope this follows is read: the file's, a closure a router group is given in a
+     * scope this follows, and a closure returned here. Any other function, such as a declared
+     * function, a method or a closure only called or passed on, may run anywhere, under any
+     * group, so the closures held in its scope are not returned, and it is returned as
+     * unfollowed, with each arrow function outside a group's callbacks, and each closure past
+     * MAX_HELD_RUNS, when it holds a call that registers a route (see registeringCalls()): one
+     * that registers none, such as a route's action, hides no route. Each node is read once.
+     *
+     * Without $fileScope, the file's own scope is not followed either, as another scope may
+     * include the file and read its variables (see {@see self::includedIntoAnotherScope()}).
+     * Given as a callable, it is asked only when the file's own scope holds a closure this
+     * would otherwise return, so no other file is read for a file that holds none.
+     * The last list is the lines the callbacks of groups that exclude middleware open and close
+     * on, ascending, which no group running a held closure reaches (see heldClosureLines()).
+     *
+     * Reads the {@see self::HELD_VALUE} attributes, so a walk of this parser must have read the
+     * same tree, such as {@see self::routerGroupRoutes()}.
+     *
+     * @param  array<Node>  $ast
+     * @param  array<int, true>  $routerGroups  See {@see self::routerGroupCalls()}
+     * @param  bool|(Closure(): bool)  $fileScope  Whether the file's own scope is followed
+     * @return array{runs: list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: non-empty-list<MethodCall|StaticCall>, lines: list<array{start: int, end: int}>}>, unfollowed: list<Node\FunctionLike>, excluding: list<int>}
+     *
+     * @internal An implementation detail of login-throttling and of this class itself, outside this package's backward-compatibility promise.
+     */
+    public function groupHeldClosures(array $ast, array $routerGroups, bool|Closure $fileScope = true): array
+    {
+        $runs = [];
+        $unfollowed = [];
+        // The closures this reads as run: the groups' closure callbacks and the held closures
+        $followed = [];
+        // The callbacks of the groups that exclude middleware, which reaches only the lines
+        // strictly inside them as login-throttling reads lines
+        $excluding = [];
+        // Each scope's statements, with the function whose body they are, null for the file's
+        $scopes = [$this->scopeStatements($ast)];
+        $owners = [null];
+        while ($scopes !== []) {
+            $statements = array_pop($scopes);
+            $function = array_pop($owners);
+            if ($function !== null && ! isset($followed[spl_object_id($function)])) {
+                $unfollowed[] = $function;
+
+                continue;
+            }
+
+            $assigned = [];
+            $read = [];
+            $grouped = [];
+            $groupArguments = [];
+            // The group calls each arrow function callback in this scope runs under
+            $callbacks = [];
+            $arrows = [];
+            $opaque = false;
+            // Each node with the group calls whose arrow function callbacks hold it, null inside
+            // any other arrow function in this scope
+            $pending = array_map(fn (Node $node): array => [$node, []], $statements);
+            while ($pending !== []) {
+                [$node, $calls] = array_pop($pending);
+                if ($node instanceof Node\FunctionLike && ! $node instanceof Node\Expr\ArrowFunction) {
+                    // A closure's use() captures are this scope's reads; its body is a scope of its own
+                    foreach ($node instanceof Node\Expr\Closure ? $node->uses : [] as $use) {
+                        $pending[] = [$use->var, $calls];
+                    }
+                    $scopes[] = $node->getStmts() ?? [];
+                    $owners[] = $node;
+
+                    continue;
+                }
+                if (($node instanceof FuncCall && $this->isFunction($node, ['compact', 'get_defined_vars']))
+                    || ($node instanceof Node\Expr\Variable && ! is_string($node->name))) {
+                    $opaque = true;
+                }
+
+                $children = $this->childNodes($node);
+                $inner = $calls;
+                if ($node instanceof Node\Expr\ArrowFunction) {
+                    $inner = $callbacks[spl_object_id($node)] ?? null;
+                    if ($inner === null) {
+                        $arrows[] = $node;
+                    }
+                } elseif ($node instanceof Node\Expr\Assign && $node->var instanceof Node\Expr\Variable && is_string($node->var->name)) {
+                    $assigned[$node->var->name][] = $node->expr;
+                    $children = [$node->expr];
+                } elseif ($node instanceof Node\Expr\Variable && is_string($node->name) && ! isset($groupArguments[spl_object_id($node)])) {
+                    $read[$node->name] = true;
+                } elseif (($node instanceof MethodCall || $node instanceof StaticCall) && isset($routerGroups[spl_object_id($node)])
+                    && $this->groupEntries($node, 'withoutmiddleware', 'excluded_middleware') !== []) {
+                    foreach ($this->routesEntries($node->args) as $entry) {
+                        if ($entry instanceof Node\Expr\Closure || $entry instanceof Node\Expr\ArrowFunction) {
+                            $excluding[] = $entry;
+                        }
+                    }
+                }
+                if (($node instanceof MethodCall || $node instanceof StaticCall) && $calls !== null && isset($routerGroups[spl_object_id($node)])) {
+                    foreach ($this->routesEntries($node->args) as $entry) {
+                        if ($entry instanceof Node\Expr\Variable && is_string($entry->name)) {
+                            $grouped[$entry->name][] = [[...$calls, $node], $entry];
+                            $groupArguments[spl_object_id($entry)] = true;
+                        } elseif ($entry instanceof Node\Expr\ArrowFunction) {
+                            $callbacks[spl_object_id($entry)] = [...$calls, $node];
+                        } elseif ($entry instanceof Node\Expr\Closure) {
+                            $followed[spl_object_id($entry)] = true;
+                        }
+                    }
+                }
+
+                foreach ($children as $child) {
+                    $pending[] = [$child, $inner];
+                }
+            }
+
+            foreach ($opaque ? [] : $grouped as $name => $reads) {
+                $value = count($assigned[$name] ?? []) === 1 ? $assigned[$name][0] : null;
+                if (isset($read[$name]) || ! ($value instanceof Node\Expr\Closure || $value instanceof Node\Expr\ArrowFunction)) {
+                    continue;
+                }
+                foreach ($reads as [, $variable]) {
+                    if ($variable->getAttribute(self::HELD_VALUE) !== $value) {
+                        continue 2;
+                    }
+                }
+                // Past MAX_HELD_RUNS groups, or with runs that may register the same routes and
+                // disagree, the closure is left as written, as is one in a file's own scope that
+                // another scope may include
+                if (count($reads) > self::MAX_HELD_RUNS || $this->runsDisagree(array_column($reads, 0))) {
+                    continue;
+                }
+                if ($function === null && $fileScope instanceof Closure) {
+                    $fileScope = $fileScope();
+                }
+                if ($function === null && $fileScope === false) {
+                    continue;
+                }
+                $followed[spl_object_id($value)] = true;
+                foreach ($reads as [$calls]) {
+                    $runs[] = ['closure' => $value, 'calls' => $calls];
+                }
+            }
+            foreach ($arrows as $arrow) {
+                if (! isset($followed[spl_object_id($arrow)])) {
+                    $unfollowed[] = $arrow;
+                }
+            }
+        }
+
+        usort($unfollowed, fn (Node $a, Node $b): int => $a->getStartFilePos() <=> $b->getStartFilePos());
+        $excludingLines = self::excludingLines($excluding);
+        $registering = $this->registeringCalls($ast);
+        // Only a function that registers routes itself can hide routes from the groups
+        $registeringStarts = array_map(fn (Node $call): int => $call->getStartFilePos(), $registering);
+        $unfollowed = array_values(array_filter($unfollowed, function (Node $function) use ($registering, $registeringStarts): bool {
+            $at = self::firstAtOrAfter($registeringStarts, $function->getStartFilePos());
+
+            return $at < count($registering) && $registering[$at]->getEndFilePos() <= $function->getEndFilePos();
+        }));
+
+        return ['runs' => $this->withHeldLines($runs, $unfollowed, $excludingLines, $registering), 'unfollowed' => $unfollowed, 'excluding' => $excludingLines];
+    }
+
+    /**
+     * Each run with the lines of its closure whose routes are known to be its own (see
+     * heldClosureLines()), worked out once per closure.
+     *
+     * @param  list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: non-empty-list<MethodCall|StaticCall>}>  $runs
+     * @param  list<Node\FunctionLike>  $unfollowed  The unfollowed functions that register routes, in file order
+     * @param  list<int>  $excluding  The lines the callbacks of groups that exclude middleware open and close on, ascending (see excludingLines())
+     * @param  list<MethodCall|StaticCall>  $registering  In file order (see registeringCalls())
+     * @return list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: non-empty-list<MethodCall|StaticCall>, lines: list<array{start: int, end: int}>}>
+     */
+    private function withHeldLines(array $runs, array $unfollowed, array $excluding, array $registering): array
+    {
+        // Each call on every line it spans, which its route may be read on
+        $byLine = [];
+        foreach ($registering as $call) {
+            for ($line = $call->getStartLine(); $line <= $call->getEndLine(); $line++) {
+                $byLine[$line][] = $call;
+            }
+        }
+        $unfollowedStarts = array_map(fn (Node $function): int => $function->getStartFilePos(), $unfollowed);
+
+        $lines = [];
+        $withLines = [];
+        foreach ($runs as $run) {
+            $closure = $run['closure'];
+            $lines[spl_object_id($closure)] ??= $this->heldClosureLines(
+                $closure,
+                self::nodesWithin($unfollowed, $unfollowedStarts, $closure),
+                $excluding,
+                $byLine,
+            );
+            $withLines[] = [...$run, 'lines' => $lines[spl_object_id($closure)]];
+        }
+
+        return $withLines;
+    }
+
+    /**
+     * The lines of a closure a group runs through a variable whose routes are known to be its
+     * own, so the groups that run it reach them, their exclusions included, as login-throttling
+     * reads routes by line: all of them but those strictly inside a function in it this does not
+     * follow that registers routes, which may run anywhere; those that open or close the closure
+     * or such a function where a call that registers a route, spanning the line, is outside the
+     * closure or inside such a function; and those that open or close a group's callback whose
+     * group excludes middleware, in the closure or around it, which reaches only the lines
+     * strictly inside that callback.
+     *
+     * @param  list<Node\FunctionLike>  $unfollowed  The unfollowed functions in the closure that register routes
+     * @param  list<int>  $excluding  The lines the callbacks of groups that exclude middleware open and close on, ascending
+     * @param  array<int, list<MethodCall|StaticCall>>  $registering  The calls that register routes, on each line they span
+     * @return list<array{start: int, end: int}>
+     */
+    private function heldClosureLines(Node\Expr\Closure|Node\Expr\ArrowFunction $closure, array $unfollowed, array $excluding, array $registering): array
+    {
+        $spans = [];
+        $boundaries = [$closure->getStartLine() => [], $closure->getEndLine() => []];
+        foreach ($unfollowed as $function) {
+            $spans[] = [$function->getStartLine() + 1, $function->getEndLine() - 1];
+            $boundaries[$function->getStartLine()][] = $function;
+            $boundaries[$function->getEndLine()][] = $function;
+        }
+        for ($at = self::firstAtOrAfter($excluding, $closure->getStartLine()); $at < count($excluding) && $excluding[$at] <= $closure->getEndLine(); $at++) {
+            $spans[] = [$excluding[$at], $excluding[$at]];
+        }
+
+        $within = fn (Node $node, Node $outer): bool => $node->getStartFilePos() >= $outer->getStartFilePos() && $node->getEndFilePos() <= $outer->getEndFilePos();
+        foreach ($boundaries as $line => $functions) {
+            foreach ($registering[$line] ?? [] as $call) {
+                if (! $within($call, $closure) || array_filter($functions, fn (Node $function): bool => $within($call, $function)) !== []) {
+                    $spans[] = [$line, $line];
+
+                    break;
+                }
+            }
+        }
+        sort($spans);
+
+        return self::withoutSpans([['start' => $closure->getStartLine(), 'end' => $closure->getEndLine()]], $spans);
+    }
+
+    /**
+     * The nodes among these, in file order, that sit inside $outer, found by where they start.
+     *
+     * @template T of Node
+     *
+     * @param  list<T>  $nodes  In file order
+     * @param  list<int>  $starts  Where each of them starts
+     * @return list<T>
+     */
+    private static function nodesWithin(array $nodes, array $starts, Node $outer): array
+    {
+        $within = [];
+        for ($at = self::firstAtOrAfter($starts, $outer->getStartFilePos()); $at < count($nodes) && $starts[$at] <= $outer->getEndFilePos(); $at++) {
+            if ($nodes[$at] !== $outer) {
+                $within[] = $nodes[$at];
+            }
+        }
+
+        return $within;
+    }
+
+    /**
+     * The calls in a tree that may register a route, in file order: a route registration (see
+     * ROUTE_REGISTRATIONS), controller(), redirect(), permanentRedirect(), view() or fallback()
+     * on anything, and Auth::routes(), read once each.
+     *
+     * @param  array<Node>  $ast
+     * @return list<MethodCall|StaticCall>
+     */
+    private function registeringCalls(array $ast): array
+    {
+        $names = [...self::ROUTE_REGISTRATIONS, 'controller', 'redirect', 'permanentredirect', 'view', 'fallback'];
+        $calls = [];
+        $pending = $ast;
+        while ($pending !== []) {
+            $node = array_pop($pending);
+            if (($node instanceof MethodCall || $node instanceof StaticCall) && $node->name instanceof Identifier
+                && (in_array($node->name->toLowerString(), $names, true)
+                    || ($node instanceof StaticCall && $node->name->toLowerString() === 'routes' && $node->class instanceof Node\Name && strcasecmp($node->class->getLast(), 'Auth') === 0))) {
+                $calls[] = $node;
+            }
+            array_push($pending, ...$this->childNodes($node));
+        }
+        usort($calls, fn (Node $a, Node $b): int => $a->getStartFilePos() <=> $b->getStartFilePos());
+
+        return $calls;
+    }
+
+    /**
+     * The lines these callbacks open and close on, ascending, each once.
+     *
+     * @param  list<Node\Expr\Closure|Node\Expr\ArrowFunction>  $callbacks
+     * @return list<int>
+     */
+    private static function excludingLines(array $callbacks): array
+    {
+        $lines = [];
+        foreach ($callbacks as $callback) {
+            $lines[$callback->getStartLine()] = true;
+            $lines[$callback->getEndLine()] = true;
+        }
+        $lines = array_keys($lines);
+        sort($lines);
+
+        return $lines;
+    }
+
+    /**
+     * Whether two of these runs of one closure may register the same routes, under the same
+     * prefix and domain as far as their group calls show, or one this cannot read, and apply
+     * them differently: one throttles and the other does not, or they exclude different
+     * middleware. Laravel keeps the last route registered for a method and URI, so which run
+     * a route keeps is not read, and the closure is left as written.
+     *
+     * @param  list<non-empty-list<MethodCall|StaticCall>>  $runs  The group calls of each run, ending with the one that runs the closure
+     */
+    private function runsDisagree(array $runs): bool
+    {
+        $printer = new Standard;
+        $signatures = [];
+        $unread = [];
+        foreach ($runs as $calls) {
+            $excluded = [];
+            foreach ($calls as $call) {
+                foreach ($this->groupEntries($call, 'withoutmiddleware', 'excluded_middleware') as $entry) {
+                    $excluded[] = $printer->prettyPrintExpr($entry);
+                }
+            }
+            sort($excluded);
+            $signature = serialize([$this->groupsThrottle($calls), $excluded]);
+            $scope = $this->runScope($calls);
+            if ($scope === null) {
+                $unread[$signature] = true;
+            } else {
+                $signatures[$scope][$signature] = true;
+            }
+        }
+
+        // A run whose scope is not read may share it with any other
+        foreach ($signatures as $scoped) {
+            if (count($scoped + $unread) > 1) {
+                return true;
+            }
+        }
+
+        return count($unread) > 1;
+    }
+
+    /**
+     * The prefix and domain one run's group calls give the routes, as written, or null when one
+     * of them cannot be read: a value other than a string literal, an attribute array this
+     * cannot read, or a chain that starts at a variable whose value is not known.
+     *
+     * @param  non-empty-list<MethodCall|StaticCall>  $calls
+     */
+    private function runScope(array $calls): ?string
+    {
+        $parts = [];
+        foreach ($calls as $call) {
+            foreach ($call->args as $index => $arg) {
+                if ($arg instanceof Node\Arg && ($arg->name !== null ? $arg->name->toString() === 'attributes' : $index === 0 && count($call->args) > 1)
+                    && ! self::heldValue($arg->value) instanceof Node\Expr\Array_) {
+                    return null;
+                }
+            }
+            $root = $call instanceof MethodCall ? self::heldValue($call->var) : null;
+            while ($root instanceof MethodCall) {
+                $root = self::heldValue($root->var);
+            }
+            if ($root instanceof Node\Expr\Variable) {
+                return null;
+            }
+            foreach (['prefix', 'domain'] as $attribute) {
+                $entries = [
+                    ...($call instanceof MethodCall ? $this->chainEntries($call->var, $attribute) : []),
+                    ...$this->groupAttributeEntries($call->args, $attribute),
+                ];
+                foreach ($entries as $entry) {
+                    if (! $entry instanceof String_) {
+                        return null;
+                    }
+                    $parts[] = $attribute.':'.$entry->value;
+                }
+            }
+        }
+
+        return implode('|', $parts);
+    }
+
+    /**
+     * The entries of a group's routes argument (see {@see self::routesArgument()}), as
+     * Router::group() reads it through Arr::wrap(): each item of a list, other than one spread
+     * or taken by reference, or the value itself.
+     *
+     * @param  array<Node>  $args  Raw argument list; only plain Args carry a value.
+     * @return list<Node\Expr>
+     */
+    private function routesEntries(array $args): array
+    {
+        $routes = $this->routesArgument($args)?->value;
+        if (! $routes instanceof Node\Expr\Array_) {
+            return $routes !== null ? [$routes] : [];
+        }
+
+        $entries = [];
+        foreach ($routes->items as $item) {
+            if ($item instanceof Node\Expr\ArrayItem && ! $item->unpack && ! $item->byRef) {
+                $entries[] = $item->value;
+            }
+        }
+
+        return $entries;
+    }
+
+    /**
+     * Whether a file may run inside another file's scope, sharing its variables: a require or
+     * include in a route file, bootstrap/app.php or any file under app/ resolves to it, or one
+     * there names a file this cannot read, or a file there that names require or include does
+     * not parse. A route file Laravel loads itself, through a group given its path, withRouting()
+     * or loadRoutesFrom(), runs in a method of its own. The files are read once, only those whose
+     * text names require or include, and with a parser of their own, so a file the analysis does
+     * not read leaves no parse failure in the shared log.
+     *
+     * @internal An implementation detail of login-throttling and of this class itself, outside this package's backward-compatibility promise.
+     */
+    public function includedIntoAnotherScope(string $path): bool
+    {
+        if ($this->includes === null) {
+            $targets = [];
+            $unread = false;
+            $parser = (new ParserFactory)->createForNewestSupportedVersion();
+            $files = [...$this->phpFilesUnder('routes'), $this->basePath.'/bootstrap/app.php', ...$this->phpFilesUnder('app')];
+            foreach ($files as $file) {
+                $code = is_file($file) ? file_get_contents($file) : false;
+                if ($code === false || preg_match('/\b(?:require|include)(?:_once)?\b/i', $code) !== 1) {
+                    continue;
+                }
+                try {
+                    $pending = $parser->parse($code) ?? [];
+                } catch (Error) {
+                    $unread = true;
+
+                    continue;
+                }
+                while ($pending !== []) {
+                    $node = array_pop($pending);
+                    if ($node instanceof Include_) {
+                        $target = $this->includedFile($node, dirname($file));
+                        if ($target !== null) {
+                            $targets[$target] = true;
+                        } else {
+                            $unread = true;
+                        }
+                    }
+                    array_push($pending, ...$this->childNodes($node));
+                }
+            }
+            $this->includes = [$targets, $unread];
+        }
+
+        $normalized = $this->normalizePath($path);
+
+        return $this->includes[1] || ($normalized !== null && isset($this->includes[0][$normalized]));
     }
 
     /**
@@ -1128,7 +1866,7 @@ class BootstrapRouteParser
     private function walkFile(string $path): array
     {
         if (! isset($this->walks[$path])) {
-            $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'bindings' => []];
+            $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => []];
             $routers = [];
             $paths = [];
             $values = [];
@@ -1140,6 +1878,7 @@ class BootstrapRouteParser
                 foreach ($ast as $node) {
                     $this->walkRouteNode($node, [], $routers, $paths, $values, dirname($path), $walk);
                 }
+                [$walk['held'], $walk['unfollowed'], $walk['excluding']] = $this->heldClosureRuns($ast, $walk['stacks'], fn (): bool => ! $this->includedIntoAnotherScope($path));
             }
             $this->walks[$path] = $walk;
         }
@@ -1253,6 +1992,7 @@ class BootstrapRouteParser
             $routes = $this->resolvedRoutes($node->args, $paths);
             $walk['groups'][spl_object_id($node)] = $routes;
             $inner = [...$groups, $node];
+            $walk['stacks'][spl_object_id($node)] = $inner;
             foreach ($this->closureArguments($node->args) as $closure) {
                 $walk['closures'][] = ['closure' => $closure, 'calls' => $inner];
             }

@@ -1496,6 +1496,369 @@ PHP;
         }
     }
 
+    /**
+     * @dataProvider heldClosureThrottledRangeProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('heldClosureThrottledRangeProvider')]
+    public function test_throttled_group_ranges_read_a_closure_held_in_a_variable(string $runs, array $expected, string $body = "    Route::post('/portal/login', [PortalSessionController::class, 'store']);"): void
+    {
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\n\$portal = function () {\n{$body}\n};\n{$runs}\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: list<array{start: int, end: int}>, 2?: string}>
+     */
+    public static function heldClosureThrottledRangeProvider(): array
+    {
+        $throttled = "Route::middleware('throttle:5,1')->group(\$portal);";
+
+        return [
+            'run by a throttled group' => [$throttled, [['start' => 3, 'end' => 5]]],
+            'run by a throttled list' => ["Route::middleware('throttle:5,1')->group([\$portal]);", [['start' => 3, 'end' => 5]]],
+            // Line 6 is the throttled group's own arrow function callback
+            'run in an arrow function a throttled group runs' => ["Route::middleware('throttle:5,1')->group(fn () => Route::prefix('alt')->group(\$portal));", [['start' => 6, 'end' => 6], ['start' => 3, 'end' => 5]]],
+            'also called directly' => ["{$throttled}\n\$portal();", []],
+            'also run by a guest group' => ["{$throttled}\nRoute::middleware('guest')->group(\$portal);", []],
+            'run in an arrow function a group excluding the throttle runs' => ["Route::withoutMiddleware('throttle:5,1')->group(fn () => Route::middleware('throttle:5,1')->group(\$portal));", []],
+            'a closure inside it is run by a throttled group' => ["Route::withoutMiddleware('throttle:5,1')->group(\$portal);", [], "    \$inner = function () {\n        Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    };\n    Route::middleware('throttle:5,1')->group(\$inner);"],
+            'a nested group excludes the throttle' => [$throttled, [], "    Route::withoutMiddleware('throttle:5,1')->group(function () {\n        Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    });"],
+        ];
+    }
+
+    /**
+     * @dataProvider heldClosureInThrottledGroupRangeProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('heldClosureInThrottledGroupRangeProvider')]
+    public function test_throttled_group_ranges_leave_out_a_held_closure_a_group_runs_unthrottled(string $run, array $expected): void
+    {
+        $routes = "<?php\n\nRoute::middleware('throttle:5,1')->group(function () {\n    \$portal = function () {\n        Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    };\n    {$run}\n});\n";
+        $tempDir = $this->createTempDir(['routes/web.php' => $routes]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<array{start: int, end: int}>}>
+     */
+    public static function heldClosureInThrottledGroupRangeProvider(): array
+    {
+        return [
+            'run by a group excluding the throttle' => ["Route::withoutMiddleware('throttle:5,1')->group(\$portal);", [['start' => 3, 'end' => 4], ['start' => 6, 'end' => 8]]],
+            'run only by a group the throttle reaches' => ["Route::prefix('alt')->group(\$portal);", [['start' => 3, 'end' => 8], ['start' => 4, 'end' => 6]]],
+        ];
+    }
+
+    /**
+     * @dataProvider oneLineUnthrottledClosuresProvider
+     */
+    #[DataProvider('oneLineUnthrottledClosuresProvider')]
+    public function test_one_line_unthrottled_closures_on_one_line_do_not_multiply_ranges(bool $held): void
+    {
+        $definitions = '';
+        $runs = '';
+        for ($index = 0; $index < 12; $index++) {
+            if ($held) {
+                $definitions .= "\$h{$index} = fn () => null; ";
+                $runs .= "    Route::withoutMiddleware('throttle:5,1')->group(\$h{$index});\n";
+            } else {
+                $definitions .= "Route::withoutMiddleware('throttle:5,1')->group(fn () => null); ";
+            }
+        }
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\nRoute::middleware('throttle:5,1')->group(function () {\n    {$definitions}\n{$runs}});\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            // An empty span leaves the range whole
+            $this->assertSame([['start' => 3, 'end' => $held ? 17 : 5]], $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function oneLineUnthrottledClosuresProvider(): array
+    {
+        return [
+            'held closures' => [true],
+            'literal closures' => [false],
+        ];
+    }
+
+    /**
+     * @dataProvider throttledGroupInHeldClosureRangeProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('throttledGroupInHeldClosureRangeProvider')]
+    public function test_throttled_group_ranges_judge_a_group_inside_a_held_closure_under_each_run(string $runs, array $expected): void
+    {
+        $routes = "<?php\n\n\$portal = function () {\n    Route::middleware('throttle:5,1')->group(function () {\n        Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    });\n};\n{$runs}\n";
+        $tempDir = $this->createTempDir(['routes/web.php' => $routes]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<array{start: int, end: int}>}>
+     */
+    public static function throttledGroupInHeldClosureRangeProvider(): array
+    {
+        return [
+            'run by a group excluding the throttle' => ["Route::withoutMiddleware('throttle:5,1')->group(\$portal);", []],
+            // Both may register the same routes and disagree, so the closure is read as written
+            'run by an excluding and a throttled group' => ["Route::withoutMiddleware('throttle:5,1')->group(\$portal);\nRoute::middleware('throttle:5,1')->group(\$portal);", [['start' => 4, 'end' => 6]]],
+            'run by an excluding and a throttled group under different prefixes' => ["Route::withoutMiddleware('throttle:5,1')->prefix('a')->group(\$portal);\nRoute::middleware('throttle:5,1')->prefix('b')->group(\$portal);", []],
+            'run only by a group that excludes nothing' => ["Route::prefix('alt')->group(\$portal);", [['start' => 4, 'end' => 6]]],
+            // As many groups as that are not read, so the group is judged as written
+            'run by more groups than are read' => [str_repeat("Route::prefix('alt')->group(\$portal);\n", 65), [['start' => 4, 'end' => 6]]],
+        ];
+    }
+
+    /**
+     * @dataProvider unreadHeldClosureRangeProvider
+     */
+    #[DataProvider('unreadHeldClosureRangeProvider')]
+    public function test_throttled_group_ranges_do_not_read_a_held_closure_this_cannot_follow(string $routes): void
+    {
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\n{$routes}\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame([], $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unreadHeldClosureRangeProvider(): array
+    {
+        $route = "Route::post('/portal/login', [PortalSessionController::class, 'store']);";
+
+        return [
+            'held in a reassigned closure a group excluding the throttle runs' => ["\$outer = function () {\n    \$inner = function () {\n        {$route}\n    };\n    Route::middleware('throttle:5,1')->group(\$inner);\n};\nRoute::withoutMiddleware('throttle:5,1')->group(\$outer);\n\$outer = null;"],
+            'held in a function' => ["function register_portal() {\n    \$inner = function () {\n        {$route}\n    };\n    Route::middleware('throttle:5,1')->group(\$inner);\n}\nRoute::withoutMiddleware('throttle:5,1')->group(fn () => register_portal());"],
+            'group in a closure not held in a held closure' => ["\$outer = function () {\n    \$inner = function () {\n        Route::middleware('guest')->group(function () {\n            {$route}\n        });\n    };\n    \$inner();\n    Route::withoutMiddleware('throttle:5,1')->group(\$inner);\n};\nRoute::middleware('throttle:5,1')->group(\$outer);"],
+            'group two held closures deep' => ["\$outer = function () {\n    \$inner = function () {\n        Route::prefix('x')->group(function () {\n            {$route}\n        });\n    };\n    Route::middleware('throttle:5,1')->group(\$inner);\n};\nRoute::withoutMiddleware('throttle:5,1')->group(\$outer);"],
+            'held closure run by more groups than are read' => ["\$portal = function () {\n    {$route}\n};\n".str_repeat("Route::middleware('throttle:5,1')->group(\$portal);\n", 65)],
+        ];
+    }
+
+    /**
+     * @dataProvider heldClosureSharedLineRangeProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('heldClosureSharedLineRangeProvider')]
+    public function test_throttled_group_ranges_leave_out_a_held_closure_line_a_route_outside_it_shares(string $routes, array $expected): void
+    {
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\n{$routes}\nRoute::middleware('throttle:5,1')->group(\$portal);\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<array{start: int, end: int}>}>
+     */
+    public static function heldClosureSharedLineRangeProvider(): array
+    {
+        $login = "Route::post('/portal/login', [PortalSessionController::class, 'store']);";
+        $home = "Route::get('/portal/home', [PortalHomeController::class, 'show']);";
+
+        return [
+            'opening line' => ["{$login} \$portal = function () {\n    {$home}\n};", [['start' => 4, 'end' => 5]]],
+            'closing line' => ["\$portal = function () {\n    {$home}\n}; {$login}", [['start' => 3, 'end' => 4]]],
+            'one-line closure' => ["\$portal = function () { {$home} }; {$login}", []],
+            'route on a router variable' => ["\$rt = app('router');\n\$rt->post('/portal/login', [PortalSessionController::class, 'store']); \$portal = function () {\n    {$home}\n};", [['start' => 5, 'end' => 6]]],
+            'last line of an arrow function' => ["\$portal = fn () => Route::get('/portal/home', [PortalHomeController::class, 'show'])\n    ->name('portal.home'); {$login}", [['start' => 3, 'end' => 3]]],
+        ];
+    }
+
+    /**
+     * @dataProvider groupTwoHeldClosuresDeepProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('groupTwoHeldClosuresDeepProvider')]
+    public function test_throttled_group_ranges_judge_a_group_two_held_closures_deep_as_written(string $outerRun, array $expected): void
+    {
+        $routes = "<?php\n\n\$outer = function () {\n    \$inner = function () {\n        Route::middleware('throttle:5,1')->group(function () {\n            Route::post('/portal/login', [PortalSessionController::class, 'store']);\n        });\n    };\n    Route::prefix('a')->group(\$inner);\n};\n{$outerRun}\n";
+        $tempDir = $this->createTempDir(['routes/web.php' => $routes]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<array{start: int, end: int}>}>
+     */
+    public static function groupTwoHeldClosuresDeepProvider(): array
+    {
+        return [
+            'no group around excludes middleware' => ["Route::prefix('b')->group(\$outer);", [['start' => 5, 'end' => 7]]],
+            'the outer closure runs under a group excluding the throttle' => ["Route::withoutMiddleware('throttle:5,1')->group(\$outer);", []],
+        ];
+    }
+
+    public function test_throttled_group_ranges_do_not_read_a_held_closure_in_a_route_file_another_includes(): void
+    {
+        $tempDir = $this->createTempDir([
+            'routes/web.php' => "<?php\n\nrequire __DIR__.'/portal.php';\nRoute::prefix('admin')->group(\$portal);\n",
+            'routes/portal.php' => "<?php\n\n\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};\nRoute::middleware('throttle:5,1')->group(\$portal);\n",
+        ]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame([], $parser->getThrottledGroupLineRanges($tempDir.'/routes/portal.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @dataProvider heldClosureExcludingLineRangeProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('heldClosureExcludingLineRangeProvider')]
+    public function test_throttled_group_ranges_leave_out_the_lines_an_excluding_group_opens_and_closes_on(string $routes, array $expected): void
+    {
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\n{$routes}\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<array{start: int, end: int}>}>
+     */
+    public static function heldClosureExcludingLineRangeProvider(): array
+    {
+        $route = "Route::post('/portal/login', [PortalSessionController::class, 'store']);";
+
+        return [
+            // The held closure holds the guest group, so only the guest group is read under its run
+            'one-line excluding group in a group a held closure holds' => ["\$portal = function () {\n    Route::middleware('guest')->group(function () {\n        Route::withoutMiddleware('throttle:5,1')->group(fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']));\n    });\n};\nRoute::middleware('throttle:5,1')->group(\$portal);", [['start' => 4, 'end' => 4], ['start' => 6, 'end' => 6]]],
+            'a registering call outside starts on the closing line' => ["\$portal = function () {\n    Route::get('/portal/home', [PortalHomeController::class, 'show']);\n}; Route::middleware('guest')\n    ->post('/portal/login', [PortalSessionController::class, 'store']);\nRoute::middleware('throttle:5,1')->group(\$portal);", [['start' => 3, 'end' => 4]]],
+            'a registering call outside spans the opening line' => ["Route::match(\n['POST'], '/portal/login', [PortalSessionController::class, 'store']); \$portal = function () {\n    Route::get('/portal/home', [PortalHomeController::class, 'show']);\n};\nRoute::middleware('throttle:5,1')->group(\$portal);", [['start' => 5, 'end' => 6]]],
+        ];
+    }
+
+    public function test_an_unparseable_application_file_naming_require_leaves_route_files_includable_and_logs_nothing(): void
+    {
+        $tempDir = $this->createTempDir([
+            'routes/web.php' => "<?php\n\nRoute::get('/', fn () => 1);\n",
+            'app/Support/Loader.php' => "<?php\n\nrequire \$file\n\$broken = ;\n",
+        ]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertTrue($parser->includedIntoAnotherScope($tempDir.'/routes/web.php'));
+            $this->assertSame([], $this->parser->failures());
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    public function test_a_route_file_nothing_includes_is_not_includable(): void
+    {
+        $tempDir = $this->createTempDir([
+            'routes/web.php' => "<?php\n\nRoute::get('/', fn () => 1);\n",
+            'app/Support/Loader.php' => "<?php\n\nrequire __DIR__.'/helpers.php';\n",
+            'app/Support/helpers.php' => "<?php\n",
+        ]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertFalse($parser->includedIntoAnotherScope($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @dataProvider heldClosureInnerFunctionRangeProvider
+     *
+     * @param  list<array{start: int, end: int}>  $expected
+     */
+    #[DataProvider('heldClosureInnerFunctionRangeProvider')]
+    public function test_throttled_group_ranges_read_a_held_closure_around_a_function(string $body, array $expected): void
+    {
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\n\$portal = function () {\n{$body}\n};\n\nRoute::middleware('throttle:5,1')->group(\$portal);\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+
+            $this->assertSame($expected, $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<array{start: int, end: int}>}>
+     */
+    public static function heldClosureInnerFunctionRangeProvider(): array
+    {
+        return [
+            'an arrow function action' => ["    Route::post('/portal/login', fn () => 1);", [['start' => 3, 'end' => 5]]],
+            'a one-line closure action' => ["    Route::post('/portal/login', function () { return 1; });", [['start' => 3, 'end' => 5]]],
+            'a multi-line closure action' => ["    Route::post('/portal/login', function () {\n        return 1;\n    });", [['start' => 3, 'end' => 7]]],
+            'a closure that registers nothing' => ["    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    \$unused = function () {\n        return 1;\n    };", [['start' => 3, 'end' => 8]]],
+            // Its routes may run anywhere, so only its own lines are left out
+            'a closure that registers routes' => ["    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    \$other = function () {\n        Route::get('/portal/other', [PortalOtherController::class, 'show']);\n    };", [['start' => 3, 'end' => 5], ['start' => 7, 'end' => 8]]],
+        ];
+    }
+
     public function test_throttled_group_ranges_leave_out_a_nested_group_excluding_the_throttle(): void
     {
         $routes = <<<'PHP'
@@ -3100,7 +3463,7 @@ PHP);
         ], $held);
     }
 
-    public function test_throttled_group_ranges_do_not_read_a_closure_held_in_a_variable(): void
+    public function test_throttled_group_ranges_read_a_closure_held_in_a_variable_assigned_once(): void
     {
         $routes = <<<'PHP'
 <?php
@@ -3119,8 +3482,8 @@ PHP;
         try {
             $parser = new BootstrapRouteParser($tempDir, $this->parser);
 
-            // A callback held in a variable is read only by csrf-protection's own walk
-            $this->assertSame([], $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+            // $other is assigned twice, so the group is not known to run its arrow function
+            $this->assertSame([['start' => 3, 'end' => 5]], $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
         } finally {
             $this->removeDir($tempDir);
         }

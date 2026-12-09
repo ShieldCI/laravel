@@ -2523,22 +2523,247 @@ PHP;
         ], $this->sortedIssueMessages($result));
     }
 
-    public function test_throttle_group_given_a_closure_held_in_a_variable_does_not_cover_login(): void
+    /**
+     * @dataProvider throttledHeldClosureGroupProvider
+     */
+    #[DataProvider('throttledHeldClosureGroupProvider')]
+    public function test_throttle_group_given_a_closure_held_in_a_variable_covers_login(string $routes): void
     {
-        // Only route paths held in a variable are read, so this is judged as before
-        $routes = <<<'PHP'
-<?php
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\n{$routes}\n"]);
 
-$auth = function () {
-    Route::post('/login', [LoginController::class, 'store']);
-};
-Route::middleware('throttle:5,1')->group($auth);
-PHP;
+        $this->assertPassed($result);
+    }
 
-        $result = $this->analyzeApp(['routes/web.php' => $routes]);
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function throttledHeldClosureGroupProvider(): array
+    {
+        $closure = "\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};";
+
+        return [
+            'closure' => ["{$closure}\nRoute::middleware('throttle:5,1')->group(\$portal);"],
+            'closure registering on a router variable' => ["\$rt = app('router');\n\$portal = function () use (\$rt) {\n    \$rt->post('/portal/login', [PortalSessionController::class, 'store']);\n};\nRoute::middleware('throttle:5,1')->group(\$portal);"],
+            'arrow function' => ["\$portal = fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']);\nRoute::middleware('throttle:5,1')->group(\$portal);"],
+            'attribute array group' => ["{$closure}\nRoute::group(['middleware' => 'throttle:5,1'], \$portal);"],
+            'registrar variable group' => ["{$closure}\n\$limited = Route::middleware('throttle:5,1');\n\$limited->group(\$portal);"],
+            'two throttled groups' => ["{$closure}\nRoute::middleware('throttle:5,1')->group(\$portal);\nRoute::middleware('throttle:10,1')->prefix('alt')->group(\$portal);"],
+            'throttled group in a branch' => ["{$closure}\nif (config('portal.enabled')) {\n    Route::middleware('throttle:5,1')->group(\$portal);\n}"],
+            'routes argument by name' => ["{$closure}\nRoute::middleware('throttle:5,1')->group(callback: \$portal);"],
+            'list routes argument' => ["{$closure}\nRoute::middleware('throttle:5,1')->group([\$portal]);"],
+            'held in a guest group callback and run by a throttled group' => ["Route::middleware('guest')->group(function () {\n    {$closure}\n    Route::middleware('throttle:5,1')->group(\$portal);\n});"],
+            'group in an arrow function a throttled group runs' => ["{$closure}\nRoute::middleware('throttle:5,1')->group(fn () => Route::prefix('alt')->group(\$portal));"],
+        ];
+    }
+
+    /**
+     * @dataProvider unthrottledHeldClosureGroupProvider
+     */
+    #[DataProvider('unthrottledHeldClosureGroupProvider')]
+    public function test_closure_held_in_a_variable_not_only_run_by_throttled_groups_is_reported(string $routes): void
+    {
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\n{$routes}\n"]);
 
         $this->assertFailed($result);
-        $this->assertSame(['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+        $this->assertSame(['Login route "/portal/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unthrottledHeldClosureGroupProvider(): array
+    {
+        $closure = "\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};";
+        $throttled = "Route::middleware('throttle:5,1')->group(\$portal);";
+
+        return [
+            'unthrottled group only' => ["{$closure}\nRoute::middleware('guest')->group(\$portal);"],
+            'also called directly' => ["{$closure}\n{$throttled}\n\$portal();"],
+            'also called inside a guest group closure' => ["{$closure}\n{$throttled}\nRoute::middleware('guest')->group(function () use (\$portal) {\n    \$portal();\n});"],
+            'also run by a guest group' => ["{$closure}\n{$throttled}\nRoute::middleware('guest')->group(\$portal);"],
+            'also run by a group with no middleware' => ["{$closure}\n{$throttled}\nRoute::prefix('alt')->group(\$portal);"],
+            'throttled group only inside a closure that never runs' => ["{$closure}\n\$unused = function () use (\$portal) {\n    Route::middleware('throttle:5,1')->group(\$portal);\n};"],
+            'throttled group inside a guest group closure' => ["{$closure}\nRoute::middleware('guest')->group(function () use (\$portal) {\n    Route::middleware('throttle:5,1')->group(\$portal);\n});"],
+            'also called through call_user_func' => ["{$closure}\n{$throttled}\ncall_user_func(\$portal);"],
+            'also passed to another function' => ["{$closure}\n{$throttled}\nregister_portal(\$portal);"],
+            'also called in an arrow function' => ["{$closure}\n{$throttled}\nRoute::middleware('guest')->group(fn () => \$portal());"],
+            'copied to another variable' => ["{$closure}\n{$throttled}\n\$copy = \$portal;\n\$copy();"],
+            'reassigned after the group' => ["{$closure}\n{$throttled}\n\$portal = fn () => null;"],
+            'assigned another value before' => ["\$portal = fn () => null;\n{$closure}\n{$throttled}"],
+            'throttled group only inside an arrow function that never runs' => ["{$closure}\n\$unused = fn () => Route::middleware('throttle:5,1')->group(\$portal);"],
+            'throttled group inside an arrow function group excluding it' => ["{$closure}\nRoute::withoutMiddleware('throttle:5,1')->group(fn () => Route::middleware('throttle:5,1')->group(\$portal));"],
+            'assigned in a branch' => ["if (config('portal.enabled')) {\n    {$closure}\n}\n{$throttled}"],
+            'written by reference' => ["{$closure}\n\$alias = &\$portal;\n{$throttled}"],
+            'listed for compact()' => ["{$closure}\n{$throttled}\n\$bag = compact('portal');"],
+            'also called through a variable variable' => ["{$closure}\n{$throttled}\n\${'portal'}();"],
+            'also called through a variable variable in a loop' => ["{$closure}\n{$throttled}\nforeach (['portal'] as \$name) {\n    \$\$name();\n}"],
+            'called through a variable variable before the group' => ["{$closure}\n\${'portal'}();\n{$throttled}"],
+            'also listed for a guest group' => ["{$closure}\n{$throttled}\nRoute::middleware('guest')->group([\$portal]);"],
+            'held in a closure reassigned after a group excluding the throttle runs it' => ["\$outer = function () {\n    {$closure}\n    {$throttled}\n};\nRoute::withoutMiddleware('throttle:5,1')->group(\$outer);\n\$outer = null;"],
+            'held in a function a group excluding the throttle runs' => ["function register_portal() {\n    {$closure}\n    {$throttled}\n}\nRoute::withoutMiddleware('throttle:5,1')->group(fn () => register_portal());"],
+            'held in a closure also called before a group excluding the throttle runs it' => ["\$outer = function () {\n    {$closure}\n    {$throttled}\n};\n\$outer();\nRoute::withoutMiddleware('throttle:5,1')->group(\$outer);"],
+            'not held in a held closure a throttled group runs' => ["\$outer = function () {\n    {$closure}\n    \$portal();\n    Route::withoutMiddleware('throttle:5,1')->group(\$portal);\n};\nRoute::middleware('throttle:5,1')->group(\$outer);"],
+            'arrow function not held in a held closure a throttled group runs' => ["\$outer = function () {\n    \$portal = fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    \$portal();\n    Route::withoutMiddleware('throttle:5,1')->group(\$portal);\n};\nRoute::middleware('throttle:5,1')->group(\$outer);"],
+            'route in a one-line group excluding the throttle in a held closure' => ["\$portal = function () {\n    Route::withoutMiddleware('throttle:5,1')->group(fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']));\n};\n{$throttled}"],
+            'route on the opening line of a group excluding the throttle in a held closure' => ["\$portal = function () {\n    Route::withoutMiddleware('throttle:5,1')->group(function () { Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    });\n};\n{$throttled}"],
+            'route on the closing line of a group excluding the throttle in a held closure' => ["\$portal = function () {\n    Route::withoutMiddleware('throttle:5,1')->group(function () {\n        Route::get('/portal/home', [PortalHomeController::class, 'show']);\n        Route::post('/portal/login', [PortalSessionController::class, 'store']); });\n};\n{$throttled}"],
+            'one-line closure a callback group excluding the throttle runs' => ["\$portal = fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']);\nRoute::middleware('throttle:5,1')->group(fn () => Route::withoutMiddleware('throttle:5,1')->group(\$portal));"],
+            'one-line closure a group applying and excluding the throttle runs' => ["\$portal = fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']);\nRoute::middleware('throttle:5,1')->withoutMiddleware('throttle:5,1')->group(\$portal);"],
+            'one-line closure an excluded_middleware group runs' => ["\$portal = fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']);\nRoute::group(['middleware' => 'throttle:5,1', 'excluded_middleware' => 'throttle:5,1'], \$portal);"],
+            'two-line closure a group applying and excluding the throttle runs' => ["\$portal = function () { Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};\nRoute::middleware('throttle:5,1')->withoutMiddleware('throttle:5,1')->group(\$portal);"],
+            'route on the opening line of a closure a throttled group runs' => ["Route::post('/portal/login', [PortalSessionController::class, 'store']); \$other = function () {\n    Route::get('/portal/home', fn () => 1);\n};\nRoute::middleware('throttle:5,1')->group(\$other);"],
+            'route in one of two held closures on one line' => ["\$portal = fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']); \$other = fn () => Route::get('/portal/home', fn () => 1);\nRoute::middleware('guest')->group(\$portal);\nRoute::middleware('throttle:5,1')->group(\$other);"],
+            'group in an arrow function a guest group runs' => ["{$closure}\nRoute::middleware('guest')->group(fn () => Route::prefix('alt')->group(\$portal));"],
+            'each group throttles with a limiter the route excludes from one' => ["\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store'])->withoutMiddleware('throttle:5,1');\n};\n{$throttled}\nRoute::middleware('throttle:10,1')->group(\$portal);"],
+            'captured value is read where the closure is made' => ["\$mw = 'guest';\n\$portal = function () use (\$mw) {\n    Route::middleware(\$mw)->group(fn () => Route::post('/portal/login', [PortalSessionController::class, 'store']));\n};\n\$mw = 'throttle:5,1';\nRoute::prefix('alt')->group(\$portal);"],
+        ];
+    }
+
+    /**
+     * @dataProvider nestedHeldClosureGroupProvider
+     */
+    #[DataProvider('nestedHeldClosureGroupProvider')]
+    public function test_closure_held_in_a_variable_inside_another_is_judged_under_each_way_it_runs(int $outer, int $inner, string $innerMiddleware, bool $reported): void
+    {
+        $innerGroups = str_repeat("    Route::middleware('{$innerMiddleware}')->group(\$inner);\n", $inner);
+        $outerGroups = '';
+        for ($index = 0; $index < $outer; $index++) {
+            $outerGroups .= "Route::middleware('throttle:5,1')->prefix('p{$index}')->group(\$portal);\n";
+        }
+
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\n\$portal = function () {\n    \$inner = function () {\n        Route::post('/portal/login', [PortalSessionController::class, 'store']);\n    };\n{$innerGroups}};\n{$outerGroups}"]);
+
+        if ($reported) {
+            $this->assertSame(['Login route "/portal/login" lacks rate limiting protection'], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * @return array<string, array{int, int, string, bool}>
+     */
+    public static function nestedHeldClosureGroupProvider(): array
+    {
+        return [
+            'every way throttles' => [2, 2, 'throttle:10,1', false],
+            'only the outer groups throttle' => [2, 2, 'verified', false],
+            'past the cap of ways read' => [8, 9, 'verified', true],
+        ];
+    }
+
+    /**
+     * @dataProvider sameScopeHeldRunsProvider
+     */
+    #[DataProvider('sameScopeHeldRunsProvider')]
+    public function test_runs_that_may_register_the_same_routes_and_disagree_leave_the_closure_as_written(string $secondPrefix, bool $reported): void
+    {
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'web' => ['throttle:5,1'],\n    ];\n}\n";
+        $routes = "<?php\n\n\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};\nRoute::withoutMiddleware('throttle:5,1')->prefix('k1')->group(\$portal);\nRoute::middleware('throttle:5,1')->prefix('{$secondPrefix}')->group(\$portal);\n";
+
+        $result = $this->analyzeRoutesOnly(['app/Http/Kernel.php' => $kernel, 'routes/web.php' => $routes]);
+
+        if ($reported) {
+            $this->assertSame(['Login route "/portal/login" lacks rate limiting protection'], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function sameScopeHeldRunsProvider(): array
+    {
+        return [
+            // Laravel keeps the throttled copy, the last registered; read as written, the web group's throttle covers it
+            'same prefix' => ['k1', false],
+            'different prefixes' => ['k2', true],
+        ];
+    }
+
+    /**
+     * @dataProvider includedHeldClosureFileProvider
+     */
+    #[DataProvider('includedHeldClosureFileProvider')]
+    public function test_closure_held_in_a_route_file_another_file_includes_is_read_as_written(string $web): void
+    {
+        $result = $this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\n\n{$web}\n",
+            'routes/portal.php' => "<?php\n\n\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};\nRoute::middleware('throttle:5,1')->group(\$portal);\n",
+        ]);
+
+        $this->assertSame(['Login route "/portal/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function includedHeldClosureFileProvider(): array
+    {
+        return [
+            'required, then run by another group' => ["require __DIR__.'/portal.php';\nRoute::prefix('admin')->group(\$portal);"],
+            'required, then called' => ["require __DIR__.'/portal.php';\n\$portal();"],
+            'required once' => ["require_once __DIR__.'/portal.php';\nRoute::prefix('admin')->group(\$portal);"],
+            'required in a group closure' => ["Route::prefix('admin')->group(function () {\n    require __DIR__.'/portal.php';\n    \$portal();\n});"],
+            'an include whose path is not read' => ['include $extra;'],
+        ];
+    }
+
+    /**
+     * @dataProvider appIncludingHeldClosureFileProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('appIncludingHeldClosureFileProvider')]
+    public function test_closure_held_in_a_route_file_application_code_may_include_is_read_as_written(array $files): void
+    {
+        $result = $this->analyzeRoutesOnly([
+            ...$files,
+            'routes/web.php' => '<?php',
+            'routes/portal.php' => "<?php\n\n\$portal = function () {\n    Route::post('/portal/login', [PortalSessionController::class, 'store']);\n};\nRoute::middleware('throttle:5,1')->group(\$portal);\n",
+        ]);
+
+        $this->assertContains('Login route "/portal/login" lacks rate limiting protection', $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function appIncludingHeldClosureFileProvider(): array
+    {
+        $provider = fn (string $namespace, string $boot): string => "<?php\n\nnamespace {$namespace};\n\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass PortalServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        {$boot}\n    }\n}\n";
+
+        return [
+            'a provider requiring it in a group' => [['app/Providers/PortalServiceProvider.php' => $provider('App\\Providers', "Route::middleware('web')->group(function () { require dirname(__DIR__, 2).'/routes/portal.php'; Route::group([], \$portal); });")]],
+            'a provider requiring every route file' => [['app/Providers/PortalServiceProvider.php' => $provider('App\\Providers', "foreach (glob(base_path('routes/*.php')) as \$file) { require \$file; }")]],
+            'a module provider outside app/Providers' => [['app/Modules/Portal/PortalServiceProvider.php' => $provider('App\\Modules\\Portal', "require base_path('routes/portal.php');")]],
+        ];
+    }
+
+    /**
+     * @dataProvider heldClosureOnExcludingGroupLineProvider
+     */
+    #[DataProvider('heldClosureOnExcludingGroupLineProvider')]
+    public function test_closure_held_on_the_line_of_a_group_excluding_the_throttle_is_reported(string $routes): void
+    {
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\n{$routes}\n"]);
+
+        $this->assertSame(['Login route "/portal/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function heldClosureOnExcludingGroupLineProvider(): array
+    {
+        $route = "Route::post('/portal/login', [PortalSessionController::class, 'store']);";
+
+        return [
+            'opening line' => ["Route::withoutMiddleware('throttle:5,1')->group(function () { \$portal = function () { {$route} };\n    Route::middleware('throttle:5,1')->group(\$portal);\n});"],
+            'closing line' => ["Route::withoutMiddleware('throttle:5,1')->group(function () {\n    \$portal = function () {\n        {$route} }; Route::middleware('throttle:5,1')->group(\$portal); });"],
+            'opening line of an excluded_middleware group' => ["Route::group(['excluded_middleware' => 'throttle:5,1'], function () { \$portal = function () { {$route} };\n    Route::middleware('throttle:5,1')->group(\$portal);\n});"],
+        ];
     }
 
     public function test_route_file_a_branch_may_reassign_is_not_covered_by_the_throttle_group_given_its_variable(): void

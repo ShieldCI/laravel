@@ -20,12 +20,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_skips_in_local_environment(): void
     {
-        $envContent = 'APP_ENV=local';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'vendor/autoload.php' => '<?php // Autoloader',
         ]);
+
+        config(['app.env' => 'local']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -40,12 +39,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_runs_in_production_environment(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -58,12 +56,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_runs_in_staging_environment(): void
     {
-        $envContent = 'APP_ENV=staging';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'staging']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -76,11 +73,9 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_skips_when_vendor_not_found_in_production(): void
     {
-        $envContent = 'APP_ENV=production';
+        $tempDir = $this->createTempDirectory([]);
 
-        $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
-        ]);
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -96,10 +91,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         // What plain `composer dump-autoload` writes: autoload_static.php exists with its
         // ComposerStaticInit class, but no App\ class is in the classmap.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -125,10 +121,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         }
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('plain', classmapClasses: $vendorClasses),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -144,10 +141,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         // Neither the root package nor any dependency declares a PSR-4/PSR-0 prefix, so the
         // classmap cannot show whether -o ran: no High issue rather than a guess.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(psr4: []),
             ...$this->composerOutput('plain', psr4: [], projectClasses: []),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -167,10 +165,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         // No `autoload` section in composer.json: the generated autoload_psr4.php supplies
         // the prefixes to look for.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(psr4: []),
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -184,10 +183,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     public function test_treats_optimized_dump_as_optimized_when_prefixes_come_from_autoload_psr4(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(psr4: []),
             ...$this->composerOutput('optimized'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -203,10 +203,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         // A PSR-0 "" prefix matches every class name; it must not count as an application
         // prefix, so the autoload_psr4.php prefixes are used instead.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(['autoload' => ['psr-0' => ['' => 'src/']]], psr4: []),
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -222,15 +223,15 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         $composerJson = $this->composerJson(['autoload' => ['psr-0' => ['Legacy_' => 'lib/']]], psr4: []);
 
         $plainDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain', psr4: [], projectClasses: ['Legacy_Invoice']),
         ]);
         $optimizedDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $composerJson,
             ...$this->composerOutput('optimized', psr4: [], projectClasses: ['Legacy_Invoice']),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($plainDir);
@@ -250,10 +251,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     {
         // Only the `autoload` section describes the production classes -o adds.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(['autoload-dev' => ['psr-4' => ['Tests\\' => 'tests/']]]),
             ...$this->composerOutput('plain', classmapClasses: ['Tests\\TestCase']),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -266,8 +268,6 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_reports_when_config_enables_optimize_without_optimized_files(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'config' => [
                 'optimize-autoloader' => true,
@@ -275,10 +275,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -291,8 +292,6 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_detects_composer_scripts_with_optimization_flags(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-install-cmd' => [
@@ -305,10 +304,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -328,10 +328,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     {
         // Composer accepts "\App\" and writes the classmap keys without the leading backslash.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(psr4: ['\\App\\' => 'app/']),
             ...$this->composerOutput('optimized'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -345,11 +346,12 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     public function test_truncated_classmap_reads_as_not_optimized_instead_of_erroring(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('plain'),
             'vendor/composer/autoload_classmap.php' => "<?php\nreturn array(\n    'Acme\\\\Widget' => \n",
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -363,11 +365,12 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     public function test_truncated_autoload_psr4_leaves_the_dump_mode_undetermined_instead_of_erroring(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(psr4: []),
             ...$this->composerOutput('plain'),
             'vendor/composer/autoload_psr4.php' => "<?php\nreturn array(\n    'Acme\\\\' => array(\n",
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -390,13 +393,14 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         // -o leaves excluded directories out of the classmap, so no App\ class can show up
         // and the autoload_psr4.php fallback must not bring the prefix back either.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(['autoload' => [
                 'psr-4' => $psr4,
                 'exclude-from-classmap' => $excluded,
             ]]),
             ...$this->composerOutput('optimized', projectClasses: []),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -435,13 +439,14 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     public function test_still_reports_unoptimized_when_the_exclusion_does_not_cover_the_prefix(array $psr4, array $excluded): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(['autoload' => [
                 'psr-4' => $psr4,
                 'exclude-from-classmap' => $excluded,
             ]]),
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -471,10 +476,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         // prefix and a `classmap`, so even a plain dump lists Nette\ classes. Only the
         // root package's own rules, under the project and outside vendor/, may stand in.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{ not json',
             ...$this->composerOutput('plain', classmapClasses: ['Nette\\Schema\\Expect', 'Nette\\Utils\\Arrays'], vendorPsr4: self::LARAVEL_VENDOR_PSR4),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -488,10 +494,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     public function test_fallback_reads_an_optimized_dump_from_the_root_prefix_alongside_dependency_prefixes(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{ not json',
             ...$this->composerOutput('optimized', classmapClasses: ['Nette\\Schema\\Expect', 'Nette\\Utils\\Arrays'], vendorPsr4: self::LARAVEL_VENDOR_PSR4),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -506,10 +513,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     {
         // `composer dump-autoload -o`: the App\ classes join the classmap.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('optimized'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -529,10 +537,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
     {
         // `composer dump-autoload --classmap-authoritative`
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('authoritative'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -544,12 +553,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_skip_reason_mentions_environment_when_not_relevant(): void
     {
-        $envContent = 'APP_ENV=local';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'vendor/autoload.php' => '<?php // Autoloader',
         ]);
+
+        config(['app.env' => 'local']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -567,12 +575,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_skips_in_development_environment(): void
     {
-        $envContent = 'APP_ENV=development';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'vendor/autoload.php' => '<?php // Autoloader',
         ]);
+
+        config(['app.env' => 'development']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -585,12 +592,11 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_skips_in_testing_environment(): void
     {
-        $envContent = 'APP_ENV=testing';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'vendor/autoload.php' => '<?php // Autoloader',
         ]);
+
+        config(['app.env' => 'testing']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -693,13 +699,12 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_fails_when_classmap_file_missing_in_production(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'vendor/autoload.php' => '<?php // Autoloader',
             // No autoload_classmap.php file
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -712,13 +717,12 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_fails_when_classmap_returns_non_array(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'vendor/autoload.php' => '<?php // Autoloader',
             'vendor/composer/autoload_classmap.php' => '<?php return "not an array";',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -731,10 +735,7 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
 
     public function test_handles_non_string_paths_in_classmap(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('authoritative'),
             'app/ValidClass.php' => '<?php namespace App; class ValidClass {}',
@@ -753,6 +754,8 @@ PHP;
 
         file_put_contents($tempDir.'/vendor/composer/autoload_classmap.php', $classmap);
 
+        config(['app.env' => 'production']);
+
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
 
@@ -764,10 +767,7 @@ PHP;
 
     public function test_handles_windows_paths_with_drive_letters(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('authoritative'),
             'app/MyClass.php' => '<?php namespace App; class MyClass {}',
@@ -785,6 +785,8 @@ PHP;
 
         file_put_contents($tempDir.'/vendor/composer/autoload_classmap.php', $classmap);
 
+        config(['app.env' => 'production']);
+
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
 
@@ -796,10 +798,7 @@ PHP;
 
     public function test_handles_paths_with_parent_directory_references(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('authoritative'),
             'app/MyClass.php' => '<?php namespace App; class MyClass {}',
@@ -815,6 +814,8 @@ PHP;
 
         file_put_contents($tempDir.'/vendor/composer/autoload_classmap.php', $classmap);
 
+        config(['app.env' => 'production']);
+
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
 
@@ -829,13 +830,14 @@ PHP;
         // A root `classmap` rule (database/seeds on older skeletons) puts its classes in the
         // classmap in every dump mode; they are not the PSR-4 classes -o adds.
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $this->composerJson(['autoload' => [
                 'psr-4' => ['App\\' => 'app/'],
                 'classmap' => ['database/seeds'],
             ]]),
             ...$this->composerOutput('plain', classmapClasses: ['DatabaseSeeder', 'UserSeeder']),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -851,13 +853,12 @@ PHP;
 
     public function test_handles_invalid_composer_json(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => '{invalid json',
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -871,17 +872,16 @@ PHP;
 
     public function test_handles_non_array_config_in_composer_json(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'config' => 'invalid',
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -898,8 +898,6 @@ PHP;
 
     public function test_handles_invalid_script_command_types(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-install-cmd' => 123,
@@ -909,10 +907,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -928,8 +927,6 @@ PHP;
 
     public function test_detects_composer_update_with_optimization(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-update-cmd' => 'composer update --optimize-autoloader',
@@ -937,10 +934,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -954,8 +952,6 @@ PHP;
 
     public function test_handles_authoritative_config_without_optimize(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'config' => [
                 'classmap-authoritative' => true,
@@ -963,10 +959,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -983,8 +980,6 @@ PHP;
 
     public function test_detects_multiple_optimization_flags_in_script(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-install-cmd' => 'composer dump-autoload -o --classmap-authoritative',
@@ -992,10 +987,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -1009,8 +1005,6 @@ PHP;
 
     public function test_detects_short_flag_optimization_in_scripts(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-install-cmd' => 'composer dump-autoload -o',
@@ -1018,10 +1012,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -1034,10 +1029,7 @@ PHP;
 
     public function test_handles_mixed_slash_paths_in_classmap(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('authoritative'),
             'app/MyClass.php' => '<?php namespace App; class MyClass {}',
@@ -1055,6 +1047,8 @@ PHP;
 
         file_put_contents($tempDir.'/vendor/composer/autoload_classmap.php', $classmap);
 
+        config(['app.env' => 'production']);
+
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
 
@@ -1066,10 +1060,7 @@ PHP;
 
     public function test_handles_paths_with_dot_segments(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $this->composerJson(),
             ...$this->composerOutput('authoritative'),
             'app/MyClass.php' => '<?php namespace App; class MyClass {}',
@@ -1085,6 +1076,8 @@ PHP;
 
         file_put_contents($tempDir.'/vendor/composer/autoload_classmap.php', $classmap);
 
+        config(['app.env' => 'production']);
+
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
 
@@ -1096,17 +1089,16 @@ PHP;
 
     public function test_fails_when_scripts_config_is_non_array(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => 'not an array',
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -1122,8 +1114,6 @@ PHP;
 
     public function test_detects_authoritative_with_formatting_variations(): void
     {
-        $envContent = 'APP_ENV=production';
-
         // Test different formatting variations of setClassMapAuthoritative(true)
         $formattingVariations = [
             'setClassMapAuthoritative(true)',           // Standard
@@ -1134,6 +1124,8 @@ PHP;
             "setClassMapAuthoritative(\ttrue\t)",       // Tabs
         ];
 
+        config(['app.env' => 'production']);
+
         foreach ($formattingVariations as $variation) {
             $authoritativeContent = <<<PHP
 <?php
@@ -1141,7 +1133,6 @@ PHP;
 PHP;
 
             $tempDir = $this->createTempDirectory([
-                '.env' => $envContent,
                 'composer.json' => $this->composerJson(),
                 ...$this->composerOutput('plain'),
                 'vendor/composer/autoload_real.php' => $authoritativeContent,
@@ -1159,8 +1150,6 @@ PHP;
 
     public function test_ignores_echo_statements_in_scripts(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-install-cmd' => [
@@ -1171,10 +1160,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -1193,8 +1183,6 @@ PHP;
 
     public function test_requires_composer_and_dump_autoload_in_same_command(): void
     {
-        $envContent = 'APP_ENV=production';
-
         // These commands should NOT be detected (missing "composer" keyword)
         $composerJson = $this->composerJson([
             'scripts' => [
@@ -1206,10 +1194,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -1228,8 +1217,6 @@ PHP;
 
     public function test_detects_actual_composer_optimization_commands(): void
     {
-        $envContent = 'APP_ENV=production';
-
         $composerJson = $this->composerJson([
             'scripts' => [
                 'post-install-cmd' => [
@@ -1239,10 +1226,11 @@ PHP;
         ]);
 
         $tempDir = $this->createTempDirectory([
-            '.env' => $envContent,
             'composer.json' => $composerJson,
             ...$this->composerOutput('plain'),
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);

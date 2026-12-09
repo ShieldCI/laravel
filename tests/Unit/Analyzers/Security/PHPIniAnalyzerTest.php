@@ -83,11 +83,12 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
     public function test_it_is_skipped_outside_relevant_environments(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=local\n",
             'php.ini' => 'display_errors = On',
         ]);
 
         $iniPath = $tempDir.'/php.ini';
+
+        config(['app.env' => 'local']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -99,6 +100,7 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
         $result = $analyzer->analyze();
 
         $this->assertSkipped($result);
+        $this->assertStringContainsString("'local'", $result->getMessage());
     }
 
     public function test_it_detects_verbose_error_reporting_with_e_strict(): void
@@ -151,9 +153,9 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
 
     public function test_it_handles_missing_php_ini_path_gracefully(): void
     {
-        $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=production\n",
-        ]);
+        $tempDir = $this->createTempDirectory([]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setPhpIniPath('/nonexistent/php.ini');
@@ -239,8 +241,9 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
      */
     private function createPhpIniFixture(array $lines): string
     {
+        config(['app.env' => 'production']);
+
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=production\n",
             'php.ini' => implode(PHP_EOL, $lines),
         ]);
 
@@ -295,11 +298,12 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
     {
         // Create php.ini with only some settings, not all
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=production\n",
             'php.ini' => "expose_php = Off\ndisplay_errors = Off\n",
         ]);
 
         $iniPath = $tempDir.'/php.ini';
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setPhpIniPath($iniPath);
@@ -992,8 +996,9 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
      */
     private function createVaporFixture(array $iniLines, array $confDLines = []): string
     {
+        config(['app.env' => 'production']);
+
         $files = [
-            '.env' => "APP_ENV=production\n",
             'php.ini' => implode(PHP_EOL, $iniLines),
             'vapor.yml' => "id: 12345\nname: my-app\n",
         ];

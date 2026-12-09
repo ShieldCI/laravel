@@ -661,13 +661,8 @@ return [
 ];
 PHP;
 
-        $envFile = <<<'ENV'
-APP_ENV=production
-ENV;
-
         $tempDir = $this->createTempDirectory([
             'config/cache.php' => $cacheConfig,
-            '.env' => $envFile,
         ]);
 
         $analyzer = $this->createAnalyzer();
@@ -675,6 +670,7 @@ ENV;
 
         config(['cache.default' => 'array']);
         config(['cache.stores.array.driver' => 'array']);
+        config(['app.env' => 'production']);
 
         $result = $analyzer->analyze();
 
@@ -732,13 +728,8 @@ return [
 ];
 PHP;
 
-        $envFile = <<<'ENV'
-APP_ENV=staging
-ENV;
-
         $tempDir = $this->createTempDirectory([
             'config/cache.php' => $cacheConfig,
-            '.env' => $envFile,
         ]);
 
         $analyzer = $this->createAnalyzer();
@@ -746,6 +737,7 @@ ENV;
 
         config(['cache.default' => 'array']);
         config(['cache.stores.array.driver' => 'array']);
+        config(['app.env' => 'staging']);
 
         $result = $analyzer->analyze();
 
@@ -885,13 +877,8 @@ return [
 ];
 PHP;
 
-        $envFile = <<<'ENV'
-APP_ENV=production
-ENV;
-
         $tempDir = $this->createTempDirectory([
             'config/cache.php' => $cacheConfig,
-            '.env' => $envFile,
         ]);
 
         $analyzer = $this->createAnalyzer();
@@ -899,6 +886,7 @@ ENV;
 
         config(['cache.default' => 'array']);
         config(['cache.stores.array.driver' => 'array']);
+        config(['app.env' => 'production']);
 
         $result = $analyzer->analyze();
 

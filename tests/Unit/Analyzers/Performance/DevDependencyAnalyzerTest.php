@@ -36,7 +36,6 @@ class DevDependencyAnalyzerTest extends AnalyzerTestCase
     public function test_fails_when_composer_lock_missing(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
         ]);
 
@@ -72,7 +71,6 @@ class DevDependencyAnalyzerTest extends AnalyzerTestCase
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/autoload.php' => '<?php',
@@ -119,7 +117,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/autoload.php' => '<?php',
@@ -154,7 +151,6 @@ JSON;
     public function test_skips_in_local_environment(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=local',
             'composer.json' => '{}',
             'composer.lock' => '{}',
         ]);
@@ -183,7 +179,6 @@ JSON;
     public function test_skips_in_development_environment(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=development',
             'composer.json' => '{}',
         ]);
 
@@ -208,7 +203,6 @@ JSON;
     public function test_skips_in_testing_environment(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=testing',
             'composer.json' => '{}',
         ]);
 
@@ -233,7 +227,6 @@ JSON;
     public function test_runs_in_staging_environment(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=staging',
             'composer.json' => '{}',
             'composer.lock' => '{"packages":[],"packages-dev":[]}',
         ]);
@@ -264,9 +257,7 @@ JSON;
 
     public function test_skips_when_composer_json_missing(): void
     {
-        $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
-        ]);
+        $tempDir = $this->createTempDirectory([]);
 
         /** @var Config $config */
         $config = $this->app?->make('config') ?? app('config');
@@ -298,7 +289,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             // No vendor directory
@@ -339,7 +329,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/.gitkeep' => '',
@@ -373,7 +362,6 @@ JSON;
     public function test_handles_malformed_composer_lock_json(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^10.0"}}',
             'composer.lock' => '{invalid json',
             'vendor/phpunit/phpunit/composer.json' => '{}',
@@ -414,7 +402,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/symfony/console/composer.json' => '{}',
@@ -454,7 +441,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
         ]);
@@ -498,7 +484,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/phpunit/phpunit/composer.json' => '{}',
@@ -543,7 +528,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/phpunit/phpunit/composer.json' => '{}',
@@ -579,7 +563,6 @@ JSON;
     public function test_handles_malformed_composer_json(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{invalid',
             'composer.lock' => '{"packages":[],"packages-dev":[]}',
         ]);
@@ -619,7 +602,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":null}',
             'composer.lock' => $composerLock,
         ]);
@@ -658,7 +640,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{}}',
             'composer.lock' => $composerLock,
         ]);
@@ -700,7 +681,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/symfony/polyfill-php8.0/composer.json' => '{}',
@@ -736,7 +716,6 @@ JSON;
     {
         $packages = [];
         $vendorFiles = [
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
         ];
 
@@ -802,7 +781,6 @@ JSON;
     public function test_relevant_environments(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => '{"packages":[],"packages-dev":[]}',
         ]);
@@ -841,7 +819,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/phpunit/phpunit/composer.json' => '{}',
@@ -888,7 +865,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/phpunit/phpunit/composer.json' => '{}',
@@ -935,7 +911,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{}',
             'composer.lock' => $composerLock,
             'vendor/phpunit/phpunit/composer.json' => '{}',
@@ -988,7 +963,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => $composerJson,
             // composer.lock exists but empty/malformed - falls back to composer.json
             'composer.lock' => 'null',
@@ -1034,7 +1008,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"}}',
             'composer.lock' => $composerLock,
             'vendor/autoload.php' => '<?php',
@@ -1066,7 +1039,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"}}',
             'composer.lock' => $composerLock,
             'vendor/autoload.php' => '<?php',
@@ -1096,7 +1068,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"}}',
             'composer.lock' => $composerLock,
             'vendor/autoload.php' => '<?php',
@@ -1126,7 +1097,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.lock' => $composerLock,
             'lib/vendor/autoload.php' => '<?php',
             'lib/vendor/phpunit/phpunit/composer.json' => '{}',
@@ -1168,7 +1138,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"},"config":{"vendor-dir":"lib/vendor"}}',
             'composer.lock' => $composerLock,
             'lib/vendor/autoload.php' => '<?php',
@@ -1192,7 +1161,6 @@ JSON;
 JSON;
 
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"},"config":{"sort-packages":true}}',
             'composer.lock' => $composerLock,
             'vendor/autoload.php' => '<?php',
@@ -1208,7 +1176,6 @@ JSON;
     public function test_passes_when_installed_json_says_no_dev_but_a_stale_dev_dir_remains(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"}}',
             'composer.lock' => '{"packages":[],"packages-dev":[{"name":"phpunit/phpunit"}]}',
             'vendor/composer/installed.json' => '{"packages":[],"dev":false,"dev-package-names":[]}',
@@ -1225,7 +1192,6 @@ JSON;
     public function test_reads_installed_json_from_configured_vendor_dir(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"},"config":{"vendor-dir":"lib/vendor"}}',
             'composer.lock' => '{"packages":[],"packages-dev":[{"name":"phpunit/phpunit"}]}',
             'lib/vendor/composer/installed.json' => '{"packages":[],"dev":false,"dev-package-names":[]}',
@@ -1242,7 +1208,6 @@ JSON;
     public function test_passes_when_composer_dry_run_removes_only_production_packages(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"}}',
             'composer.lock' => '{"packages":[],"packages-dev":[{"name":"phpunit/phpunit"}]}',
             'vendor/composer/installed.json' => '{"packages":[],"dev":false,"dev-package-names":[]}',
@@ -1259,7 +1224,6 @@ JSON;
     public function test_reports_only_dev_packages_among_composer_dry_run_removals(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
             'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"}}',
             'composer.lock' => '{"packages":[],"packages-dev":[{"name":"phpunit/phpunit"}]}',
             'vendor/composer/installed.json' => '{"packages":[],"dev":true,"dev-package-names":["phpunit/phpunit"]}',

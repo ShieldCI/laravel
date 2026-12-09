@@ -48,8 +48,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -71,8 +72,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -94,8 +96,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -117,8 +120,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -140,8 +144,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -165,8 +170,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -188,8 +194,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -202,9 +209,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
     public function test_skips_when_composer_json_not_found(): void
     {
-        $tempDir = $this->createTempDirectory([
-            '.env' => 'APP_ENV=production',
-        ]);
+        $tempDir = $this->createTempDirectory([]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -212,6 +219,7 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
         $result = $analyzer->analyze();
 
         $this->assertSkipped($result);
+        $this->assertSame('No composer.json found', $result->getMessage());
     }
 
     public function test_provides_helpful_recommendation(): void
@@ -225,8 +233,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -244,8 +253,9 @@ class MissingErrorTrackingAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'composer.json' => 'invalid json {{{',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -286,9 +296,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -329,9 +340,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -377,9 +389,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -418,9 +431,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -460,9 +474,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -502,9 +517,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -544,9 +560,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -587,9 +604,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -632,9 +650,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'config/logging.php' => $loggingConfig,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -680,9 +699,10 @@ PHP;
 
         $tempDir = $this->createTempDirectory([
             'composer.json' => $composerJson,
-            '.env' => 'APP_ENV=production',
             'app/Exceptions/Handler.php' => $handlerContent,
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -712,7 +732,7 @@ PHP;
     {
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=false",
+            '.env' => 'NIGHTWATCH_ENABLED=false',
             'config/logging.php' => <<<'PHP'
 <?php
 
@@ -754,7 +774,7 @@ PHP,
     {
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=false\nNIGHTWATCH_TOKEN=abc123",
+            '.env' => "NIGHTWATCH_ENABLED=false\nNIGHTWATCH_TOKEN=abc123",
         ]);
 
         $this->assertWarning($result);
@@ -766,7 +786,7 @@ PHP,
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
             'config/nightwatch.php' => "<?php\n\nreturn [\n    'enabled' => env('NIGHTWATCH_ENABLED', true),\n    'token' => env('NIGHTWATCH_TOKEN'),\n];\n",
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=\"(false)\" # paused\nNIGHTWATCH_TOKEN=abc123",
+            '.env' => "NIGHTWATCH_ENABLED=\"(false)\" # paused\nNIGHTWATCH_TOKEN=abc123",
         ]);
 
         $this->assertWarning($result);
@@ -776,7 +796,7 @@ PHP,
     {
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=false # paused\nNIGHTWATCH_TOKEN=abc123",
+            '.env' => "NIGHTWATCH_ENABLED=false # paused\nNIGHTWATCH_TOKEN=abc123",
         ]);
 
         $this->assertWarning($result);
@@ -786,7 +806,7 @@ PHP,
     {
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=true # on\nNIGHTWATCH_TOKEN='abc123'",
+            '.env' => "NIGHTWATCH_ENABLED=true # on\nNIGHTWATCH_TOKEN='abc123'",
         ]);
 
         $this->assertPassed($result);
@@ -803,7 +823,7 @@ PHP,
     {
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_TOKEN=",
+            '.env' => 'NIGHTWATCH_TOKEN=',
         ]);
 
         $this->assertWarning($result);
@@ -813,7 +833,7 @@ PHP,
     {
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nexport NIGHTWATCH_TOKEN=null",
+            '.env' => 'export NIGHTWATCH_TOKEN=null',
         ]);
 
         $this->assertWarning($result);
@@ -824,7 +844,7 @@ PHP,
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
             'config/nightwatch.php' => "<?php\n\nreturn [\n    'enabled' => true,\n    'token' => '',\n];\n",
-            '.env' => "APP_ENV=production\nNIGHTWATCH_TOKEN=abc123",
+            '.env' => 'NIGHTWATCH_TOKEN=abc123',
         ]);
 
         $this->assertWarning($result);
@@ -835,7 +855,7 @@ PHP,
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
             'config/nightwatch.php' => "<?php\n\nreturn [\n    'token' => 'abc123',\n];\n",
-            '.env' => "APP_ENV=production\nNIGHTWATCH_TOKEN=",
+            '.env' => 'NIGHTWATCH_TOKEN=',
         ]);
 
         $this->assertPassed($result);
@@ -849,8 +869,9 @@ PHP,
                 'sentry/sentry-laravel' => '^4.0',
             ]]),
             'config/nightwatch.php' => "<?php\n\nreturn ['enabled' => false];\n",
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer(['known_packages' => ['laravel/nightwatch', 'sentry/sentry-laravel']]);
         $analyzer->setBasePath($tempDir);
@@ -884,7 +905,7 @@ PHP,
         $result = $this->analyzeRunningApp(
             [
                 'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-                '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=false",
+                '.env' => 'NIGHTWATCH_ENABLED=false',
             ],
             ['NIGHTWATCH_ENABLED' => 'true'],
         );
@@ -897,7 +918,7 @@ PHP,
         $result = $this->analyzeRunningApp(
             [
                 'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-                '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=false",
+                '.env' => 'NIGHTWATCH_ENABLED=false',
             ],
             ['NIGHTWATCH_ENABLED' => null],
         );
@@ -970,7 +991,7 @@ PHP,
         // env() reads "(empty)" as an empty string, which Nightwatch takes as false
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=(empty)\nNIGHTWATCH_TOKEN=abc123",
+            '.env' => "NIGHTWATCH_ENABLED=(empty)\nNIGHTWATCH_TOKEN=abc123",
         ]);
 
         $this->assertWarning($result);
@@ -981,7 +1002,7 @@ PHP,
         // Nightwatch reads a null flag as its default, true
         $result = $this->analyzeProject([
             'composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            '.env' => "APP_ENV=production\nNIGHTWATCH_ENABLED=null\nNIGHTWATCH_TOKEN=abc123",
+            '.env' => "NIGHTWATCH_ENABLED=null\nNIGHTWATCH_TOKEN=abc123",
         ]);
 
         $this->assertPassed($result);
@@ -1000,12 +1021,13 @@ PHP,
     {
         $tempDir = $this->createTempDirectory([
             'project/composer.json' => $this->composerRequiring('laravel/nightwatch'),
-            'project/.env' => 'APP_ENV=production',
         ]);
 
         if (! @symlink($tempDir.'/project', $tempDir.'/link')) {
             $this->markTestSkipped('Cannot create symlinks on this system');
         }
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir.'/project');
@@ -1106,9 +1128,10 @@ PHP,
         $tempDir = $this->createTempDirectory([
             'composer.json' => $this->composerRequiring('sentry/sentry-laravel'),
             'composer.lock' => $this->composerLock(['sentry/sentry-laravel']),
-            '.env' => 'APP_ENV=production',
         ]);
         chmod($tempDir.'/composer.lock', 0000);
+
+        config(['app.env' => 'production']);
 
         try {
             $analyzer = $this->createAnalyzer();
@@ -1148,8 +1171,9 @@ PHP,
     {
         $tempDir = $this->createTempDirectory([
             'composer.json' => (string) json_encode(['require' => ['Sentry/Sentry-Laravel' => '^4.0']]),
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer(['known_packages' => ['SENTRY/sentry-laravel']]);
         $analyzer->setBasePath($tempDir);
@@ -1162,8 +1186,9 @@ PHP,
         $tempDir = $this->createTempDirectory([
             'composer.json' => $this->composerRequiring('acme/error-reporter'),
             'composer.lock' => $this->composerLock(['acme/error-reporter']),
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer(['known_packages' => ['Acme/Error-Reporter']]);
         $analyzer->setBasePath($tempDir);
@@ -1234,8 +1259,9 @@ PHP,
         $tempDir = $this->createTempDirectory([
             'composer.json' => $this->composerRequiring('acme/error-reporter'),
             'composer.lock' => $this->composerLock(['acme/error-reporter']),
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer(['known_packages' => ['acme/error-reporter']]);
         $analyzer->setBasePath($tempDir);
@@ -1248,7 +1274,9 @@ PHP,
      */
     private function analyzeProject(array $files): ResultInterface
     {
-        $tempDir = $this->createTempDirectory($files + ['.env' => 'APP_ENV=production']);
+        config(['app.env' => 'production']);
+
+        $tempDir = $this->createTempDirectory($files);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -1265,7 +1293,9 @@ PHP,
      */
     private function analyzeRunningApp(array $files, array $env): ResultInterface
     {
-        $tempDir = $this->createTempDirectory($files + ['.env' => 'APP_ENV=production']);
+        config(['app.env' => 'production']);
+
+        $tempDir = $this->createTempDirectory($files);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);

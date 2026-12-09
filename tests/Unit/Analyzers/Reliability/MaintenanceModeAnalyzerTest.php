@@ -47,8 +47,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/.gitkeep' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -66,8 +67,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -99,8 +101,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => $maintenanceData,
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -118,8 +121,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -143,8 +147,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -166,8 +171,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -187,8 +193,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -225,8 +232,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -251,8 +259,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -278,8 +287,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=staging',
         ]);
+
+        config(['app.env' => 'staging']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -304,8 +314,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=development',
         ]);
+
+        config(['app.env' => 'development']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -321,8 +332,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=local',
         ]);
+
+        config(['app.env' => 'local']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -337,8 +349,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=testing',
         ]);
+
+        config(['app.env' => 'testing']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -353,8 +366,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'storage/framework/down' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -468,8 +482,9 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
 
         $tempDir = $this->createTempDirectory([
             'storage/framework/.gitkeep' => '',
-            '.env' => 'APP_ENV=production',
         ]);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);

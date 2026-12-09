@@ -225,10 +225,12 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
     public function test_detects_env_file_with_644_permissions(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=production\nAPP_KEY=test",
+            '.env' => 'APP_KEY=test',
         ]);
 
         chmod($tempDir.'/.env', 0644);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -249,10 +251,12 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
         // umask (644) would flag nearly every .env. The world-readable check is
         // suppressed outside staging/production.
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=local\nAPP_KEY=test",
+            '.env' => 'APP_KEY=test',
         ]);
 
         chmod($tempDir.'/.env', 0644);
+
+        config(['app.env' => 'local']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -265,10 +269,12 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
     public function test_detects_env_file_with_644_permissions_in_staging(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=staging\nAPP_KEY=test",
+            '.env' => 'APP_KEY=test',
         ]);
 
         chmod($tempDir.'/.env', 0644);
+
+        config(['app.env' => 'staging']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -285,10 +291,12 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
         // World-writable is a genuine tampering vector regardless of environment,
         // so it is flagged even in local.
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=local\nAPP_KEY=test",
+            '.env' => 'APP_KEY=test',
         ]);
 
         chmod($tempDir.'/.env', 0666);
+
+        config(['app.env' => 'local']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -457,11 +465,13 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
     {
         $tempDir = $this->createTempDirectory([
             'app/Models/User.php' => '<?php class User {}',
-            '.env' => "APP_ENV=production\nAPP_KEY=test",
+            '.env' => 'APP_KEY=test',
         ]);
 
         chmod($tempDir.'/app', 0777);
         chmod($tempDir.'/.env', 0644);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);
@@ -532,7 +542,7 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
     public function test_overly_permissive_stops_further_checks(): void
     {
         $tempDir = $this->createTempDirectory([
-            '.env' => "APP_ENV=production\nAPP_KEY=test",
+            '.env' => 'APP_KEY=test',
         ]);
 
         // 0620 exceeds max 0600 (group-write bit set) but is not world-writable/world-readable.
@@ -541,6 +551,8 @@ class FilePermissionsAnalyzerTest extends AnalyzerTestCase
         // Requires production env, since sensitive-file permissiveness checks are
         // suppressed outside staging/production.
         chmod($tempDir.'/.env', 0620);
+
+        config(['app.env' => 'production']);
 
         $analyzer = $this->createAnalyzer();
         $analyzer->setBasePath($tempDir);

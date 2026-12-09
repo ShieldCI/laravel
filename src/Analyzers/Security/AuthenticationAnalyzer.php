@@ -214,7 +214,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * File-level URI prefixes the framework applies when registering whole route
-     * files (e.g. 'api' for routes/api.php), keyed by route file basename: one per
+     * files (e.g. 'api' for routes/api.php), keyed by route file (see
+     * {@see self::routeFileRelativeKey()}): one per
      * registration of the file, '' for one without a prefix, and whether they are required,
      * read from registrations that provably run, so every URL they give must be public for
      * the file's routes to be (see {@see self::resolveRouteFileBasePrefixes()}).
@@ -225,21 +226,37 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * Middleware the framework applies when registering whole route files, keyed by route
-     * file basename: what every registration of the file applies, when each of them
-     * authenticates (see {@see self::resolveRouteFileBaseMiddleware()}).
+     * file (see {@see self::routeFileRelativeKey()}): what every registration of the file
+     * applies, when each of them authenticates (see
+     * {@see self::resolveRouteFileBaseMiddleware()}).
      *
      * @var array<string, list<string>>
      */
     private array $routeFileBaseMiddleware = [];
 
     /**
-     * The middleware each registration of a route file gives it, by basename, for the files
+     * The middleware each registration of a route file gives it, keyed as above, for the files
      * $routeFileBaseMiddleware holds: each load runs its own, so the auth a file's exclusions
      * leave must survive on every one (see {@see self::authSurvivesEveryLoad()}).
      *
      * @var array<string, list<list<string>>>
      */
     private array $routeFileLoadMiddleware = [];
+
+    /**
+     * The position of the action each route registration method takes, by lowercase name
+     * (Router::get() and the other verbs, match(), fallback() and addRoute()).
+     */
+    private const ROUTE_ACTION_POSITIONS = ['get' => 1, 'post' => 1, 'put' => 1, 'patch' => 1, 'delete' => 1, 'options' => 1, 'any' => 1, 'match' => 2, 'fallback' => 0, 'addroute' => 2];
+
+    /**
+     * The route files in subdirectories of routes/ a load that provably runs, and that the
+     * analysis reads, reaches (see {@see self::resolveNestedRouteFiles()}), graded beside the
+     * files directly under routes/.
+     *
+     * @var list<string>
+     */
+    private array $nestedRouteFiles = [];
 
     /**
      * Per FormRequest class, lowercase, the public controller methods that take it (see
@@ -315,6 +332,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $this->controllerAuthEntriesMemo = [];
         $this->routeVisitors = [];
         $this->controllerParameterTypes = null;
+        $this->nestedRouteFiles = [];
 
         // Resolve file-level prefixes and middleware the framework applies outside the route
         // files. One parser follows the registrations for both, as a closure importing a
@@ -347,6 +365,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $routeParser = new BootstrapRouteParser($this->getBasePath(), $this->parser, byValueCaptures: true);
             $this->routeFileBasePrefixes = $this->resolveRouteFileBasePrefixes($routeParser);
             $this->routeFileBaseMiddleware = $this->resolveRouteFileBaseMiddleware($routeParser);
+            $this->resolveNestedRouteFiles($routeParser);
         } finally {
             // What the registrations read memoized came from those trees: read the rest afresh
             $this->parser = $shared;
@@ -469,7 +488,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * Resolve file-level URI prefixes the framework applies when registering
-     * whole route files, keyed by route file basename, one per registration.
+     * whole route files, keyed by route file (see {@see self::routeFileRelativeKey()}),
+     * one per registration. A file in a subdirectory of routes/ that is graded takes its
+     * prefixes from the loads reaching it instead (see {@see self::resolveNestedRouteFiles()}).
      *
      * - the registrations the route parser follows (see
      *   {@see self::extractFollowedRoutePrefixes()}): those that provably run give a file
@@ -547,7 +568,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 }
 
                 if ($arg->name->toString() === 'api') {
-                    $apiFile = $this->extractRouteFileBasename($arg->value);
+                    $apiFile = $this->extractRouteFileKey($arg->value);
                 } elseif ($arg->name->toString() === 'apiPrefix' && $arg->value instanceof Node\Scalar\String_) {
                     $apiPrefix = trim($arg->value->value, '/');
                 }
@@ -562,10 +583,11 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Extract a route file's basename from a withRouting file argument:
-     * a string literal or a __DIR__.'/../routes/api.php' style concat.
+     * Extract a route file's key from a withRouting file argument (see
+     * {@see self::routesRelativeName()}): a string literal or a __DIR__.'/../routes/api.php'
+     * style concat.
      */
-    private function extractRouteFileBasename(Node\Expr $expr): ?string
+    private function extractRouteFileKey(Node\Expr $expr): ?string
     {
         if ($expr instanceof Node\Scalar\String_) {
             $path = $expr->value;
@@ -575,7 +597,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             return null;
         }
 
-        return str_ends_with($path, '.php') ? basename($path) : null;
+        return str_ends_with($path, '.php') ? $this->routesRelativeName($path) : null;
     }
 
     /**
@@ -660,9 +682,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
 
             foreach ($routeParser->groupRoutes($call->args) as $entry) {
-                $basename = $this->extractBasePathRouteFile($entry);
-                if ($basename !== null && ! in_array($prefix, $map[$basename] ?? [], true)) {
-                    $map[$basename][] = $prefix;
+                $key = $this->extractBasePathRouteFile($entry);
+                if ($key !== null && ! in_array($prefix, $map[$key] ?? [], true)) {
+                    $map[$key][] = $prefix;
                 }
             }
         }
@@ -671,7 +693,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Extract a route file's basename from a base_path('routes/X.php') argument.
+     * Extract a route file's key from a base_path('routes/X.php') argument (see
+     * {@see self::routesRelativeName()}).
      */
     private function extractBasePathRouteFile(?Node\Expr $expr): ?string
     {
@@ -686,7 +709,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             return null;
         }
 
-        return basename($arg->value);
+        return $this->routesRelativeName($arg->value);
     }
 
     /**
@@ -735,8 +758,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * or a method of the same class they call (see {@see self::providerRegistrationCalls()}),
      * which Laravel runs only if something registers the provider.
      *
-     * The map is keyed by basename, so only a file directly under routes/ is recorded: a
-     * nested routes/partners/web.php would otherwise lend its prefix to routes/web.php.
+     * Only a file directly under routes/ is recorded: a nested file is read by
+     * {@see self::resolveNestedRouteFiles()}.
      *
      * A file registered several times keeps the prefix of each registration, as Laravel
      * serves its routes at each URL whatever order it registers them in. A registration
@@ -806,8 +829,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     /**
      * Per-file middleware from the registrations of the route files directly under routes/,
-     * keyed by basename: when each registration of a file authenticates, as Laravel runs the
-     * file's routes under each registration's, the middleware every one of them gives it, with
+     * keyed by basename (a nested file's is read by {@see self::resolveNestedRouteFiles()}):
+     * when each registration of a file authenticates, as Laravel runs the file's routes under
+     * each registration's, the middleware every one of them gives it, with
      * the middleware each authenticates by, each registration's own list kept apart in
      * $routeFileLoadMiddleware.
      *
@@ -982,31 +1006,896 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         $map = [];
         foreach ($registrations as $basename => $layers) {
-            $shared = null;
-            $authenticating = [];
-            $loads = [];
-            foreach ($layers as $layer) {
-                if ($layer === null || $this->removesAuthInAnyForm($layer['remove']) || ! $this->isRouteMiddlewareAuthenticated($layer['add'], $layer['remove'])) {
-                    continue 2;
-                }
-                $shared = $shared === null ? $layer['add'] : array_values(array_intersect($shared, $layer['add']));
-                $loads[] = $layer['add'];
-                foreach ($layer['add'] as $middleware) {
-                    if ($this->isRouteMiddlewareAuthenticated([$middleware], $layer['remove'])) {
-                        $authenticating[] = $middleware;
-                    }
-                }
-            }
-            // Every registration authenticates: the middleware they share, with what each
-            // authenticates by, such as auth:web under one and auth:sanctum under another, which
-            // the file's exclusions may leave in place where they take out what is shared
-            if ($shared !== null) {
-                $map[$basename] = array_values(array_unique([...$shared, ...$authenticating]));
-                $this->routeFileLoadMiddleware[$basename] = $loads;
+            $base = $this->authenticatingBase($layers);
+            if ($base !== null) {
+                [$map[$basename], $this->routeFileLoadMiddleware[$basename]] = $base;
             }
         }
 
         return $map;
+    }
+
+    /**
+     * The middleware a route file's registrations give it when every one of them
+     * authenticates: the middleware they share, with what each authenticates by, such as
+     * auth:web under one and auth:sanctum under another, which the file's exclusions may
+     * leave in place where they take out what is shared; and the middleware each gives.
+     * Null when there are none, or one cannot be read, excludes auth in any form or does not
+     * authenticate.
+     *
+     * @param  list<array{add: list<string>, remove: list<string>}|null>  $layers
+     * @return array{list<string>, list<list<string>>}|null
+     */
+    private function authenticatingBase(array $layers): ?array
+    {
+        $shared = null;
+        $authenticating = [];
+        $loads = [];
+        foreach ($layers as $layer) {
+            if ($layer === null || $this->removesAuthInAnyForm($layer['remove']) || ! $this->isRouteMiddlewareAuthenticated($layer['add'], $layer['remove'])) {
+                return null;
+            }
+            $shared = $shared === null ? $layer['add'] : array_values(array_intersect($shared, $layer['add']));
+            $loads[] = $layer['add'];
+            foreach ($layer['add'] as $middleware) {
+                if ($this->isRouteMiddlewareAuthenticated([$middleware], $layer['remove'])) {
+                    $authenticating[] = $middleware;
+                }
+            }
+        }
+
+        return $shared !== null ? [array_values(array_unique([...$shared, ...$authenticating])), $loads] : null;
+    }
+
+    /**
+     * Grade the route files in subdirectories of routes/ that a load the analysis reads, and
+     * that provably runs, reaches, under the prefixes and middleware those loads give. A load
+     * is read from:
+     *
+     * - bootstrap/app.php, through the withRouting() of the chain it returns (see
+     *   {@see self::returnedBuilderCalls()}): the web: and api: files it registers, at any
+     *   depth under routes/, under web and api,
+     *   unless it runs a using: callback in place of its own, and the loads among the
+     *   statements of the routing callback it runs (see {@see self::withRoutingCallback()})
+     * - each App\ service provider the application lists (see {@see self::listedProviders()})
+     *   that directly extends the framework's ServiceProvider or RouteServiceProvider,
+     *   implements no interface, uses no trait and does not override isDeferred(), so it is
+     *   not deferred, those bootstrap/providers.php lists only when withProviders() does not
+     *   turn it off: the loads among the statements of its own boot() and, in a
+     *   RouteServiceProvider declaring none of register(), loadRoutes() and routes(), of the
+     *   callback the one $this->routes() call of boot(), as a statement of it, is handed
+     * - each route file: the loads among its own statements
+     *
+     * each read as {@see self::runningLoads()} reads them: a group given the file's path, or a
+     * require or include, as one of the statements or in the callback of such a group, before
+     * any statement that may leave the body (see {@see self::mayLeave()}). A load in a route
+     * file gives the loaded file each registration of the loading one, composed with the
+     * groups enclosing it (see {@see self::reachingRegistrations()}). A require_once or
+     * include_once gives nothing, as it runs only where the file is first loaded, which may be
+     * a load the analysis does not read.
+     *
+     * A nested file is graded only when such a load reaches it and every one that does gives
+     * middleware and a prefix the analysis reads; its routes register where it declares them,
+     * as it declares no function or class and keeps no closure registering routes anywhere
+     * but in a group() call (see {@see self::registersRoutesThroughOtherCalls()}); and, when a
+     * require or include reaches it, it reads no variable it does not bind itself (see
+     * {@see self::readsUnboundVariables()}) and writes out all its middleware (see
+     * {@see self::middlewareWrittenOut()}), as such a load shares the loading scope. It is
+     * then graded as a file directly under routes/ given the same registrations is. A nested
+     * file no such load reaches is not read. Its prefixes are those of its loads, each URL they give required.
+     */
+    private function resolveNestedRouteFiles(BootstrapRouteParser $routeParser): void
+    {
+        $routesDir = realpath($this->buildPath('routes'));
+        if ($routesDir === false) {
+            return;
+        }
+        $routesDir = str_replace('\\', '/', $routesDir);
+        $normalized = fn (string $path): string => str_replace('\\', '/', realpath($path) ?: $path);
+        $routeFiles = $routeParser->phpFilesUnder('routes');
+        // A file is nested by the path it is listed under, wherever a symbolic link leads
+        $listedNested = fn (string $path): bool => str_contains($this->routeFileRelativeKey($path), '/');
+        $nested = array_values(array_filter($routeFiles, $listedNested));
+        if ($nested === []) {
+            return;
+        }
+        sort($nested);
+
+        $reader = new RouteAuthVisitor($routeParser, [], readsCanAttribute: $this->isLaravel11OrNewer());
+        // Each load of a file: the route file making it, null for bootstrap/app.php or a
+        // provider, and the middleware and prefix the groups enclosing it give. A require_once
+        // or include_once runs only where the file is first loaded, which may be a load the
+        // analysis does not read, so it gives nothing
+        $edges = [];
+        $add = function (?string $from, array $found, BootstrapRouteParser $parser, RouteAuthVisitor $visitor) use (&$edges): void {
+            foreach ($found['loads'] as $load) {
+                if ($load['once']) {
+                    continue;
+                }
+                $readable = array_filter($load['calls'], fn (Node\Expr\MethodCall|Node\Expr\StaticCall $call): bool => ! $visitor->addedMiddlewareReadable($call) || ! $visitor->registrarChainKnown($call)) === [];
+                $edges[$load['file']][] = [
+                    'from' => $from,
+                    'middleware' => $readable ? $this->registrationMiddleware($visitor, $load['calls'], $found['routers']) : null,
+                    'prefix' => $this->composeGroupPrefixes($parser, $load['calls'], ''),
+                    'include' => $load['include'],
+                ];
+            }
+        };
+        $bootstrap = $this->getBasePath().'/bootstrap/app.php';
+        $tree = is_file($bootstrap) ? $this->parser->parseFile($bootstrap) : [];
+        // Each withRouting() call replaces the routing callback the one before set, so only the
+        // last runs
+        foreach (array_slice($this->returnedBuilderCalls($tree, 'withRouting'), -1) as $call) {
+            $then = $this->withRoutingArgument($call, 'then');
+            $using = $this->withRoutingArgument($call, 'using');
+            // Beside a using: callback, Laravel registers web: and api: only when then: is
+            // callable when it runs, as only a closure literal surely is
+            $thenCallback = $then !== null ? BootstrapRouteParser::heldValue($then) : null;
+            $builds = $thenCallback instanceof Node\Expr\Closure || $thenCallback instanceof Node\Expr\ArrowFunction || $using === null || $this->isNullLiteral($using);
+            $apiPrefix = $this->withRoutingArgument($call, 'apiPrefix');
+            $apiPrefix = $apiPrefix !== null ? BootstrapRouteParser::heldValue($apiPrefix) : new Node\Scalar\String_('api');
+            foreach (['web' => ['web'], 'api' => ['api'], 'commands' => [], 'channels' => []] as $name => $middleware) {
+                $files = $this->withRoutingArgument($call, $name);
+                if ($files === null) {
+                    continue;
+                }
+                // Each file it names, resolved as the route parser resolves a group's path
+                $held = BootstrapRouteParser::heldValue($files);
+                $files = [];
+                foreach ($held instanceof Node\Expr\Array_ ? $held->items : [$held] as $entry) {
+                    $entry = $entry instanceof Node\Expr\ArrayItem ? ($entry->unpack ? null : BootstrapRouteParser::heldValue($entry->value)) : $entry;
+                    $file = $entry instanceof Node\Expr ? $routeParser->groupRouteFile($entry, dirname($bootstrap)) : null;
+                    if ($file !== null) {
+                        $files[] = $file;
+                    }
+                }
+                if (! $builds || $middleware === []) {
+                    continue;
+                }
+                $prefix = $name === 'web' ? '' : ($apiPrefix instanceof Node\Scalar\String_ ? trim($apiPrefix->value, '/') : null);
+                foreach ($files as $file) {
+                    $edges[$file][] = ['from' => null, 'middleware' => ['add' => $middleware, 'remove' => []], 'prefix' => $prefix, 'include' => false];
+                }
+            }
+            $callback = $this->withRoutingCallback($call);
+            if ($callback !== null) {
+                $body = $callback instanceof Node\Expr\ArrowFunction ? [$callback->expr] : $callback->stmts;
+                $add(null, $this->runningLoads($routeParser, $reader, $tree, $body, $routeParser->routeFileWalk($bootstrap), dirname($bootstrap), true), $routeParser, $reader);
+            }
+        }
+
+        // bootstrap/providers.php is read only when no withProviders() call turns it off
+        $listed = $this->listedProvidersBySource();
+        foreach ($this->parser->findMethodCalls($tree, 'withProviders') as $call) {
+            $argument = $call instanceof Node\Expr\MethodCall ? $this->callArgument($call, 1, 'withBootstrapProviders') : null;
+            if ($argument !== null && ! ($argument instanceof Node\Expr\ConstFetch && $argument->name->toLowerString() === 'true')) {
+                $listed['bootstrap'] = [];
+            }
+        }
+        $seen = [];
+        foreach ([...$listed['bootstrap'], ...$listed['config'], ...$listed['with']] as $provider) {
+            $file = $this->getBasePath().'/app/'.str_replace('\\', '/', substr($provider, 4)).'.php';
+            if (isset($seen[strtolower($provider)]) || ! str_starts_with(strtolower($provider), 'app\\') || ! is_file($file)) {
+                continue;
+            }
+            $seen[strtolower($provider)] = true;
+            $found = $this->appClass($provider);
+            $boot = $found !== null ? $found[0]->getMethod('boot') : null;
+            if ($found === null || $boot === null) {
+                continue;
+            }
+            [$class, $tree] = $found;
+            // A deferred provider boots only when something resolves what it provides, and
+            // ServiceProvider::isDeferred() reads any DeferrableProvider, however it gets there:
+            // only a provider extending the framework's own, implementing nothing, using no
+            // trait, which may declare isDeferred(), and keeping isDeferred() as it is, is known
+            // to boot
+            $parent = $class->extends !== null ? strtolower($this->resolvedName($class->extends)) : '';
+            $traits = array_filter($class->stmts, fn (Node\Stmt $statement): bool => $statement instanceof Node\Stmt\TraitUse);
+            if (! in_array($parent, ['illuminate\\support\\serviceprovider', 'illuminate\\foundation\\support\\providers\\routeserviceprovider'], true)
+                || $class->implements !== [] || $traits !== [] || $class->getMethod('isDeferred') !== null) {
+                continue;
+            }
+            // RouteServiceProvider::register() runs the routes() callback through loadRoutes(),
+            // so only one routes() call, in a class overriding none of the three, is read
+            $routesCalls = array_filter($this->parser->findMethodCalls([$boot], 'routes'), fn (Node $call): bool => $call instanceof Node\Expr\MethodCall
+                && $call->var instanceof Node\Expr\Variable && $call->var->name === 'this');
+            $readsRoutes = str_ends_with($parent, 'routeserviceprovider') && count($routesCalls) === 1
+                && $class->getMethod('register') === null && $class->getMethod('loadRoutes') === null && $class->getMethod('routes') === null;
+            $bodies = [$boot->stmts ?? []];
+            foreach ($readsRoutes ? $boot->stmts ?? [] : [] as $statement) {
+                if ($this->mayLeave($statement)) {
+                    break;
+                }
+                $routes = $statement instanceof Node\Stmt\Expression ? $statement->expr : null;
+                $callback = $routes instanceof Node\Expr\MethodCall && $routes->var instanceof Node\Expr\Variable && $routes->var->name === 'this'
+                    && $routes->name instanceof Node\Identifier && $routes->name->toLowerString() === 'routes'
+                    ? ($routes->getArgs()[0] ?? null)?->value : null;
+                if ($callback instanceof Node\Expr\Closure) {
+                    $bodies[] = $callback->stmts;
+                } elseif ($callback instanceof Node\Expr\ArrowFunction) {
+                    $bodies[] = [$callback->expr];
+                }
+            }
+            $walk = $routeParser->routeFileWalk($file);
+            foreach ($bodies as $body) {
+                $add(null, $this->runningLoads($routeParser, $reader, $tree, $body, $walk, dirname($file), true), $routeParser, $reader);
+            }
+        }
+
+        // A file the analysis reads nowhere else is parsed apart, as it is not graded
+        $apart = new AstParser;
+        $apartRouteParser = new BootstrapRouteParser($this->getBasePath(), $apart, byValueCaptures: true);
+        $apartReader = new RouteAuthVisitor($apartRouteParser, [], readsCanAttribute: $this->isLaravel11OrNewer());
+        foreach ($routeFiles as $path) {
+            $file = $normalized($path);
+            [$parser, $sourceParser, $sourceReader] = ! $listedNested($path) ? [$this->parser, $routeParser, $reader] : [$apart, $apartRouteParser, $apartReader];
+            $tree = $parser->parseFile($path);
+            if ($parser->hasFailure($path)) {
+                continue;
+            }
+            $top = [];
+            foreach ($tree as $statement) {
+                array_push($top, ...$statement instanceof Node\Stmt\Namespace_ ? $statement->stmts : [$statement]);
+            }
+            $add($file, $this->runningLoads($sourceParser, $sourceReader, $tree, $top, $sourceParser->routeFileWalk($path), dirname($path), true), $sourceParser, $sourceReader);
+        }
+
+        // A file listed twice, such as through a symbolic link into a subdirectory, is graded
+        // where it is first listed, a file directly under routes/ before any nested one
+        $graded = [];
+        foreach ($routeFiles as $path) {
+            if (! $listedNested($path)) {
+                $graded[$normalized($path)] = true;
+            }
+        }
+        $memo = [];
+        foreach ($nested as $path) {
+            if (isset($graded[$normalized($path)])) {
+                continue;
+            }
+            $graded[$normalized($path)] = true;
+            $registrations = $this->reachingRegistrations($normalized($path), $edges, [], $memo);
+            $layers = [];
+            $prefixes = [];
+            foreach ($registrations as $registration) {
+                if ($registration['middleware'] === null || $registration['prefix'] === null) {
+                    continue 2;
+                }
+                $layers[] = $registration['middleware'];
+                $prefixes[] = $registration['prefix'];
+            }
+            if ($prefixes === []) {
+                continue;
+            }
+
+            $ast = $this->parser->parseFile($path);
+            if ($ast === [] || $this->parser->hasFailure($path)) {
+                continue;
+            }
+            $ast = $this->resolveNamesForMatching($ast);
+            if ($this->parser->findNodes($ast, Node\Stmt\Function_::class) !== [] || $this->parser->findNodes($ast, Node\Stmt\ClassLike::class) !== []
+                || $this->registersRoutesThroughOtherCalls($ast, unpassed: true)) {
+                continue;
+            }
+            // A file a require or include loads runs in the loading scope, whose variables it
+            // may read, such as the middleware a group is given
+            $included = array_filter($edges[$normalized($path)] ?? [], fn (array $edge): bool => $edge['include']) !== [];
+            if ($included && ($this->readsUnboundVariables($ast) || ! $this->middlewareWrittenOut($ast))) {
+                continue;
+            }
+            // Exclusions that may take out the auth the loads give withhold it, as for a file
+            // directly under routes/ (see self::visitRouteFile())
+            $base = $this->authenticatingBase($layers);
+
+            $key = $this->routeFileRelativeKey($path);
+            $this->routeFileBasePrefixes[$key] = ['prefixes' => array_values(array_unique($prefixes)), 'required' => true];
+            unset($this->routeFileBaseMiddleware[$key], $this->routeFileLoadMiddleware[$key]);
+            if ($base !== null) {
+                [$this->routeFileBaseMiddleware[$key], $this->routeFileLoadMiddleware[$key]] = $base;
+            }
+            $this->nestedRouteFiles[] = $path;
+        }
+    }
+
+    /**
+     * Whether an expression is a route registration chain on the Route facade: a static call
+     * on a class named Route, and each method call made on it, each a RouteRegistrar
+     * attribute method or where*() constraint, group(), or a route registration method (see
+     * {@see self::ROUTE_ACTION_POSITIONS}). Any other call, such as getFacadeApplication(),
+     * leaves the router.
+     */
+    private function onRouteFacade(Node\Expr $expr): bool
+    {
+        $known = fn (Node\Identifier|Node\Expr $name): bool => $name instanceof Node\Identifier
+            && (in_array($name->toLowerString(), [...RouteAuthVisitor::REGISTRAR_CHAIN_METHODS, 'group'], true)
+                || isset(self::ROUTE_ACTION_POSITIONS[$name->toLowerString()]) || str_starts_with($name->toLowerString(), 'where'));
+        while ($expr instanceof Node\Expr\MethodCall) {
+            if (! $known($expr->name)) {
+                return false;
+            }
+            $expr = $expr->var;
+        }
+
+        return $expr instanceof Node\Expr\StaticCall && $expr->class instanceof Node\Name && strcasecmp($expr->class->getLast(), 'Route') === 0 && $known($expr->name);
+    }
+
+    /**
+     * Whether a call only reads the arguments it is given: a global function taking them by
+     * value, such as in_array() or count(), called by its fully qualified name, or unqualified
+     * in a file declaring no namespace, where PHP may find a namespaced one first; a single
+     * logging call, logger()->info() or Log::info() and the other levels, or logger() or
+     * info(); or a route registration method called on a router: a chain on the Route facade
+     * (see {@see self::onRouteFacade()}) or one of $routers.
+     *
+     * @param  array<string, true>  $routers
+     */
+    private function readsArgumentsOnly(Node\Expr\CallLike $call, array $routers, bool $namespaced): bool
+    {
+        $levels = ['info', 'debug', 'notice', 'warning', 'error', 'critical', 'alert', 'emergency', 'log'];
+        $global = fn (Node\Name $name): bool => count($name->getParts()) === 1 && ($name->isFullyQualified() || ! $namespaced);
+        if ($call instanceof Node\Expr\FuncCall) {
+            return $call->name instanceof Node\Name && $global($call->name) && in_array($call->name->toLowerString(), [
+                'in_array', 'count', 'sizeof', 'array_merge', 'array_key_exists', 'implode', 'is_array', 'array_values', 'array_keys',
+                'array_unique', 'array_diff', 'array_intersect', 'json_encode', 'array_map', 'array_filter', 'array_search', 'array_flip',
+                'print_r', 'dump', 'info', 'logger',
+            ], true);
+        }
+        if (! ($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall || $call instanceof Node\Expr\StaticCall)
+            || ! $call->name instanceof Node\Identifier) {
+            return false;
+        }
+        $name = $call->name->toLowerString();
+        if (in_array($name, $levels, true)
+            && (($call instanceof Node\Expr\MethodCall && $call->var instanceof Node\Expr\FuncCall && $call->var->name instanceof Node\Name
+                    && $global($call->var->name) && $call->var->name->toLowerString() === 'logger' && $call->var->args === [])
+                || ($call instanceof Node\Expr\StaticCall && $call->class instanceof Node\Name
+                    && in_array(strtolower($this->resolvedName($call->class)), ['log', 'illuminate\\support\\facades\\log'], true)))) {
+            return true;
+        }
+        $root = $call instanceof Node\Expr\StaticCall ? $call : $this->chainRoot($call instanceof Node\Expr\NullsafeMethodCall ? $call->var : $call);
+        $registration = isset(self::ROUTE_ACTION_POSITIONS[$name])
+            || in_array($name, ['middleware', 'withoutmiddleware', 'middlewarefor', 'withoutmiddlewarefor', 'group', 'controller', 'resource', 'apiresource', 'singleton', 'apisingleton'], true);
+
+        return $registration && ($this->onRouteFacade($call)
+            || ($root instanceof Node\Expr\Variable && is_string($root->name) && isset($routers[$root->name])));
+    }
+
+    /**
+     * Whether a closure names the router in any form, so it may register routes: a class
+     * named Route, Router, RouteRegistrar or Registrar, such as the Registrar contract, in a
+     * static call, a class constant, new, instanceof or a type, as the file's imports resolve
+     * it, or a string naming one of the last two, as app('router') or
+     * resolve('Illuminate\\Routing\\Router') do. A function's name, such as the route()
+     * helper's, and a static call reading the current route, such as Route::current(), are
+     * not read.
+     */
+    private function namesRouter(Node\FunctionLike $closure): bool
+    {
+        $routerClass = function (Node\Name $name): bool {
+            $segments = explode('\\', $this->resolvedName($name));
+
+            return in_array(strtolower(end($segments)), ['route', 'router', 'routeregistrar', 'registrar'], true);
+        };
+        foreach ($this->parser->findNodes([$closure], Node::class) as $node) {
+            // A Route facade call reading the current route registers nothing
+            if ($node instanceof Node\Expr\StaticCall && $node->name instanceof Node\Identifier && in_array($node->name->toLowerString(), [
+                'current', 'currentroutename', 'currentrouteaction', 'currentroutenamed', 'currentrouteuses', 'is', 'has', 'getcurrentroute',
+                'getcurrentrequest', 'getroutes', 'input', 'uses', 'getgroupstack', 'hasgroupstack', 'getmiddleware', 'getmiddlewaregroups',
+                'getpatterns',
+            ], true)) {
+                continue;
+            }
+            $classes = match (true) {
+                $node instanceof Node\Expr\StaticCall, $node instanceof Node\Expr\ClassConstFetch, $node instanceof Node\Expr\New_,
+                $node instanceof Node\Expr\Instanceof_ => [$node->class],
+                $node instanceof Node\Param => $node->type !== null ? $this->parser->findNodes([$node->type], Node\Name::class) : [],
+                $node instanceof Node\FunctionLike => $node->getReturnType() !== null ? $this->parser->findNodes([$node->getReturnType()], Node\Name::class) : [],
+                default => [],
+            };
+            foreach ($classes as $class) {
+                if ($class instanceof Node\Name && $routerClass($class)) {
+                    return true;
+                }
+            }
+            if ($node instanceof Node\Scalar\String_) {
+                $segments = explode('\\', $node->value);
+                if (in_array(strtolower(end($segments)), ['router', 'registrar'], true)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a file writes out every middleware it gives or excludes, as literals (see
+     * RouteAuthVisitor::middlewareLiteral()) or in a variable the file binds once, by a plain
+     * assignment that is one of its own statements, to such a literal: each argument of each
+     * middleware() and withoutMiddleware() call; the attribute array each group() call given
+     * routes beside it is given, in place or in such a variable, with no unpacked item and only
+     * literal keys; the 'middleware' and 'excluded_middleware' entries, the 'can' abilities
+     * as strings or lists of them, and a 'prefix' string, of each array any call is given,
+     * such as a route's action array; the middleware arguments of middlewareFor() and
+     * withoutMiddlewareFor(); and the action of each route registered, a closure, a string, a
+     * ::class constant or such an array, as is a controller() given. A method named by an
+     * expression, or an attribute() call, may set any attribute, and a file making a goto, or
+     * holding a label, may skip the binding read: each writes out nothing. All of it is read
+     * in every call, whatever router or registrar it is made on, but those in a route
+     * handler, a closure given as a route verb's action or an action array's 'uses', which
+     * runs on a request and registers nothing.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function middlewareWrittenOut(array $ast): bool
+    {
+        if ($this->parser->findNodes($ast, Node\Stmt\Goto_::class) !== [] || $this->parser->findNodes($ast, Node\Stmt\Label::class) !== []) {
+            return false;
+        }
+        // Variables read or written by a name the file does not write out (see
+        // self::readsUnnamedVariables()), an include, which runs in the file's scope, and
+        // extract(), parse_str() or get_defined_vars() called through call_user_func()
+        foreach ($this->parser->findNodes($ast, Node::class) as $node) {
+            $function = $node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name ? strtolower($node->name->getLast()) : null;
+            $callback = in_array($function, ['call_user_func', 'call_user_func_array'], true) && $node instanceof Node\Expr\FuncCall
+                ? ($node->getArgs()[0] ?? null)?->value : null;
+            if (self::readsUnnamedVariables($node) || ($function === 'parse_str' && $node instanceof Node\Expr\FuncCall && count($node->args) < 2)
+                || ($callback instanceof Node\Scalar\String_ && in_array(strtolower(ltrim($callback->value, '\\')), ['extract', 'parse_str', 'get_defined_vars'], true))) {
+                return false;
+            }
+        }
+
+        // How many times each variable is bound anywhere in the file, and the value of each
+        // plain assignment that is one of its own statements
+        $bindings = [];
+        $count = function (?Node $target) use (&$bindings): void {
+            foreach ($target !== null ? $this->parser->findNodes([$target], Node\Expr\Variable::class) : [] as $variable) {
+                if ($variable instanceof Node\Expr\Variable && is_string($variable->name)) {
+                    $bindings[$variable->name] = ($bindings[$variable->name] ?? 0) + 1;
+                }
+            }
+        };
+        foreach ($this->parser->findNodes($ast, Node::class) as $node) {
+            if ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignRef || $node instanceof Node\Expr\AssignOp
+                || $node instanceof Node\Param || $node instanceof Node\StaticVar || $node instanceof Node\Stmt\Catch_) {
+                $count($node->var);
+            } elseif ($node instanceof Node\Stmt\Foreach_) {
+                $count($node->keyVar);
+                $count($node->valueVar);
+            } elseif ($node instanceof Node\Stmt\Global_) {
+                foreach ($node->vars as $global) {
+                    $count($global);
+                }
+            }
+            // One taken by reference, in an assignment, an array item or a spread, or iterated
+            // by reference, may be changed through the reference
+            if ($node instanceof Node\Expr\AssignRef) {
+                $count($node->expr);
+            }
+            if ($node instanceof Node\Expr\ArrayItem && $node->byRef) {
+                $count($node->value);
+            }
+            if ($node instanceof Node\Expr\PreInc || $node instanceof Node\Expr\PostInc || $node instanceof Node\Expr\PreDec || $node instanceof Node\Expr\PostDec) {
+                $count($node->var);
+            }
+            if ($node instanceof Node\Stmt\Foreach_ && $node->byRef) {
+                $count($node->expr);
+            }
+        }
+
+        // A variable is a router only when the file binds it once, to such a chain, and a group
+        // callback's parameter only when nothing in the file assigns its name
+        $assigned = [];
+        foreach ($this->parser->findNodes($ast, Node::class) as $node) {
+            if ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignRef || $node instanceof Node\Expr\AssignOp) {
+                foreach ($this->parser->findNodes([$node->var], Node\Expr\Variable::class) as $target) {
+                    if ($target instanceof Node\Expr\Variable && is_string($target->name)) {
+                        $assigned[$target->name] = true;
+                    }
+                }
+            }
+        }
+        // The routers the file registers on, which the reads below and the handler reading
+        // trust
+        $routers = [];
+        foreach ($this->parser->findNodes($ast, Node::class) as $node) {
+            if ($node instanceof Node\Expr\Assign && $node->var instanceof Node\Expr\Variable && is_string($node->var->name)
+                && ($bindings[$node->var->name] ?? 0) === 1 && $this->onRouteFacade($node->expr)) {
+                $routers[$node->var->name] = true;
+            }
+            if (($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\StaticCall) && $node->name instanceof Node\Identifier
+                && $node->name->toLowerString() === 'group' && ! $node->isFirstClassCallable()) {
+                foreach ($node->getArgs() as $argument) {
+                    $parameter = $argument->value instanceof Node\FunctionLike ? $argument->value->getParams()[0] ?? null : null;
+                    if ($parameter !== null && $parameter->var instanceof Node\Expr\Variable && is_string($parameter->var->name)
+                        && ! isset($assigned[$parameter->var->name]) && ($bindings[$parameter->var->name] ?? 0) === 1) {
+                        $routers[$parameter->var->name] = true;
+                    }
+                }
+            }
+        }
+        $namespaced = array_filter($ast, fn (Node $statement): bool => $statement instanceof Node\Stmt\Namespace_ && $statement->name !== null) !== [];
+        // A variable handed to a call may be changed there by reference, such as by
+        // array_push(): but a function taking its arguments by value, a logger, and a route
+        // registration method made on a router, which only reads them
+        foreach ($this->parser->findNodes($ast, Node\Expr\CallLike::class) as $node) {
+            if (! $node instanceof Node\Expr\CallLike || $node->isFirstClassCallable() || $this->readsArgumentsOnly($node, $routers, $namespaced)) {
+                continue;
+            }
+            foreach ($node->getArgs() as $argument) {
+                if ($argument->value instanceof Node\Expr\Variable) {
+                    $count($argument->value);
+                    // A router so handed may be replaced
+                    if (is_string($argument->value->name)) {
+                        unset($routers[$argument->value->name]);
+                    }
+                }
+            }
+        }
+        $values = [];
+        foreach ($ast as $statement) {
+            foreach ($statement instanceof Node\Stmt\Namespace_ ? $statement->stmts : [$statement] as $own) {
+                if ($own instanceof Node\Stmt\Expression && $own->expr instanceof Node\Expr\Assign
+                    && $own->expr->var instanceof Node\Expr\Variable && is_string($own->expr->var->name)) {
+                    $values[$own->expr->var->name] = $own->expr->expr;
+                }
+            }
+        }
+        $variable = fn (Node\Expr\Variable $read): ?Node\Expr => is_string($read->name) && ($bindings[$read->name] ?? 0) === 1 ? $values[$read->name] ?? null : null;
+        $resolve = fn (Node\Expr $value): Node\Expr => $value instanceof Node\Expr\Variable ? ($variable($value) ?? $value) : $value;
+        $literal = fn (Node\Expr $value): bool => RouteAuthVisitor::middlewareLiteral($value, $variable);
+
+        $classLiteral = function (Node\Expr $value) use ($resolve): bool {
+            $value = $resolve($value);
+
+            return $value instanceof Node\Scalar\String_
+                || ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name && $value->name instanceof Node\Identifier && $value->name->toLowerString() === 'class');
+        };
+        // A route action: a closure, a string, a ::class constant, or an array, checked below,
+        // whose controller and method, given as a list, are literals
+        $action = function (Node\Expr $value) use ($resolve, $classLiteral): bool {
+            $value = $resolve($value);
+            if ($value instanceof Node\Expr\Array_) {
+                $listed = array_values(array_filter($value->items, fn (?Node\Expr\ArrayItem $item): bool => $item !== null && $item->key === null));
+
+                // [Controller::class, 'method'], or a closure, as Router::convertToControllerAction()
+                // finds the first callable item
+                if (isset($listed[0]) && ($listed[0]->value instanceof Node\Expr\Closure || $listed[0]->value instanceof Node\Expr\ArrowFunction)) {
+                    return true;
+                }
+
+                return (! isset($listed[0]) || $classLiteral($listed[0]->value)) && (! isset($listed[1]) || $resolve($listed[1]->value) instanceof Node\Scalar\String_);
+            }
+
+            return $value instanceof Node\Expr\Closure || $value instanceof Node\Expr\ArrowFunction || $classLiteral($value);
+        };
+        // A can attribute: an ability string, or a list of them or of [ability, ...arguments]
+        $abilities = function (Node\Expr $value) use (&$abilities, $resolve): bool {
+            $value = $resolve($value);
+            if ($value instanceof Node\Expr\Array_) {
+                foreach ($value->items as $item) {
+                    if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || $item->byRef || $item->key !== null || ! $abilities($item->value)) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+
+            return $value instanceof Node\Scalar\String_;
+        };
+        // A middleware_for resource option: a list of middleware per method
+        $middlewareFor = function (Node\Expr $value) use ($resolve, $literal): bool {
+            $value = $resolve($value);
+            if (! $value instanceof Node\Expr\Array_) {
+                return false;
+            }
+            foreach ($value->items as $item) {
+                if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || $item->byRef
+                    || ($item->key !== null && ! $item->key instanceof Node\Scalar\String_) || ! $literal($item->value)) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+
+        // The calls inside a route handler, which runs on a request and registers nothing: the
+        // body of a closure or arrow function given as the action of a route a registration
+        // registers, in place, as an action array's 'uses' or as one of its unkeyed items. A
+        // registration is a chain on the Route facade, on a variable assigned one, or on the
+        // router a group callback is given. A closure given anywhere else, such as to group()
+        // or Cache::get(), is read, and so is a handler that names the router in any form, as
+        // it may register routes itself (see self::namesRouter())
+        $handlers = [];
+        foreach ($this->parser->findNodes($ast, Node\Expr\CallLike::class) as $node) {
+            if (! ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\StaticCall) || ! $node->name instanceof Node\Identifier || $node->isFirstClassCallable()) {
+                continue;
+            }
+            $actionAt = self::ROUTE_ACTION_POSITIONS[$node->name->toLowerString()] ?? null;
+            $root = $this->chainRoot($node);
+            $registers = $this->onRouteFacade($node) || ($root instanceof Node\Expr\Variable && is_string($root->name) && isset($routers[$root->name]));
+            if ($actionAt === null || ! $registers) {
+                continue;
+            }
+            foreach ($node->getArgs() as $index => $argument) {
+                if (! ($argument->name !== null ? $argument->name->toLowerString() === 'action' : $index === $actionAt)) {
+                    continue;
+                }
+                $actions = [$argument->value];
+                foreach ($argument->value instanceof Node\Expr\Array_ ? $argument->value->items : [] as $item) {
+                    if ($item instanceof Node\Expr\ArrayItem && ($item->key === null || ($item->key instanceof Node\Scalar\String_ && $item->key->value === 'uses'))) {
+                        $actions[] = $item->value;
+                    }
+                }
+                foreach ($actions as $handler) {
+                    if (($handler instanceof Node\Expr\Closure || $handler instanceof Node\Expr\ArrowFunction) && ! $this->namesRouter($handler)) {
+                        foreach ($this->parser->findNodes([$handler], Node\Expr\CallLike::class) as $inner) {
+                            $handlers[spl_object_id($inner)] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach ($this->parser->findNodes($ast, Node\Expr\CallLike::class) as $call) {
+            if (! $call instanceof Node\Expr\CallLike || $call->isFirstClassCallable()) {
+                continue;
+            }
+            $method = $call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall || $call instanceof Node\Expr\StaticCall;
+            $name = $method && $call->name instanceof Node\Identifier ? $call->name->toLowerString() : null;
+            $arguments = $call->getArgs();
+            // Middleware given in any call of these names
+            if (in_array($name, ['middleware', 'withoutmiddleware'], true)) {
+                foreach ($arguments as $argument) {
+                    if ($argument->unpack || ! $literal($argument->value)) {
+                        return false;
+                    }
+                }
+            }
+            // middlewareFor($methods, $middleware) and withoutMiddlewareFor($methods, $middleware)
+            if (in_array($name, ['middlewarefor', 'withoutmiddlewarefor'], true)) {
+                foreach ($arguments as $index => $argument) {
+                    $methods = $argument->name !== null ? $argument->name->toLowerString() === 'methods' : $index === 0;
+                    if ($argument->unpack || (! $methods && ! $literal($argument->value))) {
+                        return false;
+                    }
+                }
+            }
+
+            // The rest reads every call but those in a route handler, whatever it is made on, as
+            // a router or registrar may be reached any way
+            if (isset($handlers[spl_object_id($call)])) {
+                continue;
+            }
+            // A method named by an expression may be any, and attribute() sets any attribute
+            if (($method && ! $call->name instanceof Node\Identifier) || $name === 'attribute') {
+                return false;
+            }
+            if ($name === 'controller') {
+                foreach ($arguments as $argument) {
+                    if ($argument->unpack || ! $classLiteral($argument->value)) {
+                        return false;
+                    }
+                }
+            }
+            $actionAt = self::ROUTE_ACTION_POSITIONS[$name] ?? (in_array($name, ['resource', 'apiresource', 'singleton', 'apisingleton'], true) ? 1 : null);
+            foreach ($actionAt !== null ? $arguments : [] as $index => $argument) {
+                $isAction = $argument->name !== null ? in_array($argument->name->toLowerString(), ['action', 'controller'], true) : $index === $actionAt;
+                if ($argument->unpack || ($isAction && ! $action($argument->value))) {
+                    return false;
+                }
+            }
+            if ($name === 'group' && count($arguments) > 1 && ! $resolve($arguments[0]->value) instanceof Node\Expr\Array_) {
+                return false;
+            }
+            foreach ($arguments as $argument) {
+                $array = $resolve($argument->value);
+                if (! $array instanceof Node\Expr\Array_) {
+                    continue;
+                }
+                foreach ($array->items as $item) {
+                    if (! $item instanceof Node\Expr\ArrayItem || $item->unpack
+                        || ($item->key !== null && ! $item->key instanceof Node\Scalar\String_ && ! $item->key instanceof Node\Scalar\Int_)) {
+                        return false;
+                    }
+                    $key = $item->key instanceof Node\Scalar\String_ ? $item->key->value : null;
+                    if ((in_array($key, ['middleware', 'excluded_middleware'], true) && ! $literal($item->value))
+                        || ($key === 'can' && ! $abilities($item->value))
+                        || ($key === 'middleware_for' && ! $middlewareFor($item->value))
+                        || ($key === 'uses' && ! $action($item->value))
+                        || ($key === 'controller' && ! $classLiteral($item->value))
+                        || ($key === 'prefix' && ! $resolve($item->value) instanceof Node\Scalar\String_)) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether a file reads, in its own scope, a variable it has not bound there before: in file
+     * order, a variable is bound only by a plain = assignment, of it or of a list holding it,
+     * that is one of the file's own statements and whose value reads no variable not yet
+     * bound. A compound assignment such as ??=, a binding by reference, and a variable bound
+     * in a closure bind nothing in the file's scope. A closure reads the variables it imports
+     * by use, and an arrow function those it reads but its parameters; what a closure binds
+     * and reads in its own body stays in it. $this is bound by the class, and a variable
+     * named by an expression may be any of them.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function readsUnboundVariables(array $ast): bool
+    {
+        $statements = [];
+        foreach ($ast as $statement) {
+            array_push($statements, ...$statement instanceof Node\Stmt\Namespace_ ? $statement->stmts : [$statement]);
+        }
+
+        $bound = ['this' => true];
+        foreach ($statements as $statement) {
+            $read = $statement;
+            $targets = [];
+            $assign = $statement instanceof Node\Stmt\Expression && $statement->expr instanceof Node\Expr\Assign ? $statement->expr : null;
+            if ($assign !== null && $assign->var instanceof Node\Expr\Variable) {
+                [$read, $targets] = [$assign->expr, [$assign->var]];
+            } elseif ($assign !== null && ($assign->var instanceof Node\Expr\List_ || $assign->var instanceof Node\Expr\Array_)) {
+                $read = $assign->expr;
+                foreach ($assign->var->items as $item) {
+                    if ($item === null) {
+                        continue;
+                    }
+                    if ($item->key !== null || $item->byRef || $item->unpack || ! $item->value instanceof Node\Expr\Variable) {
+                        return true;
+                    }
+                    $targets[] = $item->value;
+                }
+            }
+
+            foreach ($this->scopeReads($read) as $name) {
+                if ($name === null || ! isset($bound[$name])) {
+                    return true;
+                }
+            }
+            foreach ($targets as $target) {
+                if (! is_string($target->name)) {
+                    return true;
+                }
+                $bound[$target->name] = true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The variables a node reads in the scope it is in, by name, null for one named by an
+     * expression: those under it, but in the body of a closure, which reads only the variables
+     * it imports by use, and of an arrow function, which reads the scope's variables but its
+     * own parameters; a function or class declared has a scope of its own.
+     *
+     * @return list<string|null>
+     */
+    private function scopeReads(Node $node): array
+    {
+        if ($node instanceof Node\Expr\Variable) {
+            return [is_string($node->name) ? $node->name : null];
+        }
+        if ($node instanceof Node\Expr\Closure) {
+            return array_values(array_map(fn (Node\ClosureUse $use): ?string => is_string($use->var->name) ? $use->var->name : null, $node->uses));
+        }
+        if ($node instanceof Node\Expr\ArrowFunction) {
+            $parameters = [];
+            foreach ($node->params as $param) {
+                if ($param->var instanceof Node\Expr\Variable && is_string($param->var->name)) {
+                    $parameters[] = $param->var->name;
+                }
+            }
+
+            return array_values(array_filter($this->scopeReads($node->expr), fn (?string $name): bool => ! in_array($name, $parameters, true)));
+        }
+        if ($node instanceof Node\Stmt\Function_ || $node instanceof Node\Stmt\ClassLike) {
+            return [];
+        }
+
+        $reads = [];
+        foreach ($node->getSubNodeNames() as $subNode) {
+            $value = $node->{$subNode};
+            foreach (is_array($value) ? $value : [$value] as $child) {
+                if ($child instanceof Node) {
+                    array_push($reads, ...$this->scopeReads($child));
+                }
+            }
+        }
+
+        return $reads;
+    }
+
+    /**
+     * The calls named $name in the method chain bootstrap/app.php returns, which Laravel runs:
+     * the chain of the first return among the file's own statements, started by a static
+     * call such as Application::configure(). A call on a builder held in a variable, inside
+     * a condition or in a function is not read.
+     *
+     * @param  array<Node>  $tree
+     * @return list<Node\Expr\MethodCall>
+     */
+    private function returnedBuilderCalls(array $tree, string $name): array
+    {
+        foreach ($tree as $statement) {
+            if (! $statement instanceof Node\Stmt\Return_) {
+                continue;
+            }
+            $calls = [];
+            $link = $statement->expr;
+            while ($link instanceof Node\Expr\MethodCall) {
+                if ($link->name instanceof Node\Identifier && $link->name->toLowerString() === strtolower($name)) {
+                    $calls[] = $link;
+                }
+                $link = $link->var;
+            }
+
+            return $link instanceof Node\Expr\StaticCall ? array_reverse($calls) : [];
+        }
+
+        return [];
+    }
+
+    /**
+     * The registrations that reach a route file through the loads {@see self::resolveNestedRouteFiles()}
+     * reads, each as the middleware and prefix it gives the file's routes, null where one
+     * cannot be read: a load from bootstrap/app.php or a provider gives what its groups give,
+     * and a load from a route file gives each registration of that file composed with what its
+     * groups give, their exclusions applied to both, as the groups' exclusions accumulate
+     * (RouteGroup::merge()), and their prefixes appended. A load back into a file being read,
+     * a cycle the analysis cannot order, gives a registration that cannot be read. Equal
+     * registrations are kept once, and a file's are read once.
+     *
+     * @param  array<string, list<array{from: string|null, middleware: array{add: list<string>, remove: list<string>}|null, prefix: string|null, include: bool}>>  $edges
+     * @param  array<string, true>  $reading  The files whose registrations are being read
+     * @param  array<string, list<array{middleware: array{add: list<string>, remove: list<string>}|null, prefix: string|null}>>  $memo
+     * @return list<array{middleware: array{add: list<string>, remove: list<string>}|null, prefix: string|null}>
+     */
+    private function reachingRegistrations(string $file, array $edges, array $reading, array &$memo): array
+    {
+        if (isset($memo[$file])) {
+            return $memo[$file];
+        }
+
+        $found = [];
+        $reading[$file] = true;
+        foreach ($edges[$file] ?? [] as $edge) {
+            if ($edge['from'] === null) {
+                $found[] = ['middleware' => $edge['middleware'], 'prefix' => $edge['prefix']];
+
+                continue;
+            }
+            if (isset($reading[$edge['from']])) {
+                $found[] = ['middleware' => null, 'prefix' => null];
+
+                continue;
+            }
+            $outers = $this->reachingRegistrations($edge['from'], $edges, $reading, $memo);
+            foreach ($outers as $outer) {
+                $middleware = null;
+                if ($outer['middleware'] !== null && $edge['middleware'] !== null) {
+                    $remove = array_values(array_unique([...$outer['middleware']['remove'], ...$edge['middleware']['remove']]));
+                    $middleware = ['add' => array_values(array_diff(array_unique([...$outer['middleware']['add'], ...$edge['middleware']['add']]), $remove)), 'remove' => $remove];
+                }
+                $prefix = $outer['prefix'] !== null && $edge['prefix'] !== null ? trim(trim($outer['prefix'], '/').'/'.$edge['prefix'], '/') : null;
+                $found[] = ['middleware' => $middleware, 'prefix' => $prefix];
+            }
+        }
+
+        $unique = [];
+        foreach ($found as $registration) {
+            $unique[serialize($registration)] = $registration;
+        }
+
+        return $memo[$file] = array_values($unique);
     }
 
     /**
@@ -1068,6 +1957,60 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * Whether a statement may leave the body it is in, so the statements after it may never
+     * run: it holds a return, a goto, a throw, an exit or die, a call to abort(), abort_if(),
+     * abort_unless(), dd(), throw_if() or throw_unless(), or any method or static call named
+     * abort(), such as app()->abort() or App::abort(). A closure or arrow function given to
+     * any call, or called in place as (function () { ... })(), may run there, so its body is
+     * read too, for what leaves more than the closure: all of these but a return or a goto,
+     * which end only the closure. A closure that is not called, and a function or class
+     * declared, is not read.
+     */
+    private function mayLeave(Node $statement): bool
+    {
+        // Each node, with whether it is inside a closure read as running in place
+        $pending = [[$statement, false]];
+        $runs = [];
+        while ($pending !== []) {
+            [$node, $inClosure] = array_pop($pending);
+            $name = match (true) {
+                $node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name => strtolower(ltrim($node->name->toString(), '\\')),
+                ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\NullsafeMethodCall || $node instanceof Node\Expr\StaticCall)
+                    && $node->name instanceof Node\Identifier => $node->name->toLowerString(),
+                default => null,
+            };
+            if ((! $inClosure && ($node instanceof Node\Stmt\Return_ || $node instanceof Node\Stmt\Goto_))
+                || $node instanceof Node\Expr\Throw_ || $node instanceof Node\Expr\Exit_
+                || ($node instanceof Node\Expr\FuncCall && in_array($name, ['abort', 'abort_if', 'abort_unless', 'dd', 'throw_if', 'throw_unless'], true))
+                || (! $node instanceof Node\Expr\FuncCall && $name === 'abort')) {
+                return true;
+            }
+            if ($node instanceof Node\Expr\FuncCall && ($node->name instanceof Node\Expr\Closure || $node->name instanceof Node\Expr\ArrowFunction)) {
+                $runs[spl_object_id($node->name)] = true;
+            }
+            if ($node instanceof Node\Expr\CallLike && ! $node->isFirstClassCallable()) {
+                foreach ($node->getArgs() as $arg) {
+                    $runs[spl_object_id($arg->value)] = true;
+                }
+            }
+            if (($node instanceof Node\FunctionLike && ! isset($runs[spl_object_id($node)])) || $node instanceof Node\Stmt\ClassLike) {
+                continue;
+            }
+            $inClosure = $inClosure || $node instanceof Node\FunctionLike;
+            foreach ($node->getSubNodeNames() as $subNode) {
+                $value = $node->{$subNode};
+                foreach (is_array($value) ? $value : [$value] as $child) {
+                    if ($child instanceof Node) {
+                        $pending[] = [$child, $inClosure];
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * The route files a route file loads as its own statements or as statements of the
      * callback of a group on the router, or of a group nested that way, before any return,
      * which run whenever the file and the groups do: a require or include, alone, assigned to
@@ -1091,18 +2034,52 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      */
     private function runningRouteFileLoads(BootstrapRouteParser $routeParser, RouteAuthVisitor $reader, array $tree, array $walk, string $dir): array
     {
-        $closures = [];
-        foreach ($walk['closures'] as $closure) {
-            $closures[spl_object_id($closure['closure'])] = $closure['calls'];
-        }
-
         $top = [];
         foreach ($tree as $statement) {
             array_push($top, ...$statement instanceof Node\Stmt\Namespace_ ? $statement->stmts : [$statement]);
         }
 
+        $found = $this->runningLoads($routeParser, $reader, $tree, $top, $walk, $dir);
         $callbacks = [];
         $statements = [];
+        foreach ($found['loads'] as $load) {
+            $signature = $load['file'].'|'.implode(',', array_map(spl_object_id(...), $load['calls']));
+            if ($load['include'] && $load['calls'] !== []) {
+                $callbacks[$signature] = ($callbacks[$signature] ?? 0) + 1;
+            } else {
+                $statements[$signature] = ($statements[$signature] ?? 0) + 1;
+            }
+        }
+
+        return ['callbacks' => $callbacks, 'statements' => $statements, 'routers' => $found['routers'], 'fileRouters' => $found['fileRouters']];
+    }
+
+    /**
+     * The route files the statements $top of a file load whenever they run, read as
+     * {@see self::runningRouteFileLoads()} reads a route file's own statements: each require
+     * or include among them or among the statements of the callback of a group on the router
+     * they make, or of a group nested that way, before any return, and each group among them
+     * given a file's path, with the group calls enclosing the load, its own group call last,
+     * whether it is a require or include, and whether it is a require_once or include_once,
+     * which runs nothing when the file was loaded before. 'routers' and 'fileRouters' hold
+     * the group calls made on the router as {@see self::runningRouteFileLoads()} reads them,
+     * $tree being the file's statements. With $untilLeaving, a body is read only up to its
+     * first statement that may leave it (see {@see self::mayLeave()}), not only its first
+     * return.
+     *
+     * @param  array<Node>  $tree
+     * @param  array<Node>  $top
+     * @param  array{closures: list<array{closure: Node, calls: non-empty-list<Node\Expr\MethodCall|Node\Expr\StaticCall>}>, groups: array<int, list<Node\Expr>>}  $walk
+     * @return array{loads: list<array{file: string, calls: list<Node\Expr\MethodCall|Node\Expr\StaticCall>, include: bool, once: bool}>, routers: array<int, true>, fileRouters: array<int, true>}
+     */
+    private function runningLoads(BootstrapRouteParser $routeParser, RouteAuthVisitor $reader, array $tree, array $top, array $walk, string $dir, bool $untilLeaving = false): array
+    {
+        $closures = [];
+        foreach ($walk['closures'] as $closure) {
+            $closures[spl_object_id($closure['closure'])] = $closure['calls'];
+        }
+
+        $loads = [];
         $routers = [];
         $fileRouters = [];
         $harmless = fn (Node\Expr\Include_ $include, Node\Expr\MethodCall $group, string $variable, bool $ordered): bool => ($ordered && $include->getStartFilePos() > $group->getEndFilePos())
@@ -1112,18 +2089,17 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         while ($pending !== []) {
             [$body, $calls, $callback] = array_pop($pending);
             foreach ($body as $statement) {
+                if ($untilLeaving && $this->mayLeave($statement)) {
+                    break;
+                }
                 $expr = $statement instanceof Node\Stmt\Expression || $statement instanceof Node\Stmt\Return_ ? $statement->expr : $statement;
                 // $routes = require ...; runs the require
                 if ($expr instanceof Node\Expr\Assign && $expr->var instanceof Node\Expr\Variable && $expr->expr instanceof Node\Expr\Include_) {
                     $expr = $expr->expr;
                 }
                 if ($expr instanceof Node\Expr\Include_ && ($file = $routeParser->includedFile($expr, $dir)) !== null) {
-                    $signature = $file.'|'.implode(',', array_map(spl_object_id(...), $calls));
-                    if ($calls !== []) {
-                        $callbacks[$signature] = ($callbacks[$signature] ?? 0) + 1;
-                    } else {
-                        $statements[$signature] = ($statements[$signature] ?? 0) + 1;
-                    }
+                    $once = in_array($expr->type, [Node\Expr\Include_::TYPE_INCLUDE_ONCE, Node\Expr\Include_::TYPE_REQUIRE_ONCE], true);
+                    $loads[] = ['file' => $file, 'calls' => $calls, 'include' => true, 'once' => $once];
                 } elseif (($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\StaticCall) && isset($walk['groups'][spl_object_id($expr)])) {
                     if ($expr instanceof Node\Expr\MethodCall && $reader->groupOnRouter($expr, $callback, $tree, $harmless)) {
                         if ($callback !== null) {
@@ -1135,8 +2111,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                     foreach ($walk['groups'][spl_object_id($expr)] as $entry) {
                         $file = $routeParser->groupRouteFile($entry, $dir);
                         if ($file !== null) {
-                            $signature = $file.'|'.implode(',', array_map(spl_object_id(...), [...$calls, $expr]));
-                            $statements[$signature] = ($statements[$signature] ?? 0) + 1;
+                            $loads[] = ['file' => $file, 'calls' => [...$calls, $expr], 'include' => false, 'once' => false];
                         }
                     }
                     foreach ($routeParser->closureArguments($expr->args) as $closure) {
@@ -1152,7 +2127,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
         }
 
-        return ['callbacks' => $callbacks, 'statements' => $statements, 'routers' => $routers, 'fileRouters' => $fileRouters];
+        return ['loads' => $loads, 'routers' => $routers, 'fileRouters' => $fileRouters];
     }
 
     /**
@@ -1747,6 +2722,38 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         }
 
         return $namespaces;
+    }
+
+    /**
+     * The key of the route file at a path, as the prefix and middleware maps hold it: the
+     * path it is listed under relative to routes/, which for a file directly under routes/
+     * is its basename, so a nested routes/partners/web.php is kept apart from routes/web.php.
+     * The listed path is read, not where a symbolic link leads, so a link keeps the key of the
+     * place it is listed at. A path outside routes/ is keyed by its basename.
+     */
+    private function routeFileRelativeKey(string $file): string
+    {
+        $path = str_replace('\\', '/', $file);
+        foreach (array_unique([$this->buildPath('routes'), $this->getBasePath().'/routes']) as $dir) {
+            $dir = rtrim(str_replace('\\', '/', $dir), '/').'/';
+            if (str_starts_with($path, $dir)) {
+                $relative = substr($path, strlen($dir));
+
+                return str_contains($relative, '/') ? $relative : basename($file);
+            }
+        }
+
+        return basename($file);
+    }
+
+    /**
+     * The key a literal route file path names (see {@see self::routeFileRelativeKey()}): the
+     * part after its routes/ directory, such as admin/web.php for base_path('routes/admin/web.php')
+     * or web.php for __DIR__.'/../routes/web.php', and the basename of any other path.
+     */
+    private function routesRelativeName(string $path): string
+    {
+        return preg_match('~(?:^|/)routes/(.+)$~', str_replace('\\', '/', $path), $match) === 1 ? $match[1] : basename($path);
     }
 
     /**
@@ -2585,7 +3592,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $ast = $this->resolveNamesForMatching($ast);
 
         $visitor = $this->visitRouteFile($file, $ast);
-        $base = $this->routeFileBaseMiddleware[basename($file)] ?? [];
+        $base = $this->routeFileBaseMiddleware[$this->routeFileRelativeKey($file)] ?? [];
 
         foreach ($visitor->getCollectedRoutes() as $route) {
             $controller = $route['controller'];
@@ -3135,7 +4142,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $ast = $this->resolveNamesForMatching($ast);
 
         $visitor = $this->visitRouteFile($file, $ast);
-        $base = $this->routeFileBaseMiddleware[basename($file)] ?? [];
+        $base = $this->routeFileBaseMiddleware[$this->routeFileRelativeKey($file)] ?? [];
 
         // Check route groups (only Route::group([...], fn) static-call style)
         foreach ($visitor->getCollectedGroups() as $group) {
@@ -3242,13 +4249,13 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $ast = (new NodeTraverser(new CloningVisitor))->traverse($ast);
             $routerGroups = $routeParser->routerGroupCalls($ast);
         }
-        $prefixes = $this->routeFileBasePrefixes[basename($file)] ?? ['prefixes' => [''], 'required' => false];
+        $prefixes = $this->routeFileBasePrefixes[$this->routeFileRelativeKey($file)] ?? ['prefixes' => [''], 'required' => false];
         // The middleware a registration applies is withheld from a file that may exclude auth,
         // as an exclusion the visitor does not attach to a route, such as one on a group given
         // a closure variable, may take it out
-        $base = $this->routeFileBaseMiddleware[basename($file)] ?? [];
+        $base = $this->routeFileBaseMiddleware[$this->routeFileRelativeKey($file)] ?? [];
         // Each load runs its own registration's middleware, whose auth must survive on each
-        $loads = $this->routeFileLoadMiddleware[basename($file)] ?? [$base];
+        $loads = $this->routeFileLoadMiddleware[$this->routeFileRelativeKey($file)] ?? [$base];
         $base = $base !== [] && $this->exclusionsSpareAuth($ast, $base, $loads) && ! $this->registersRoutesThroughOtherCalls($ast) ? $base : [];
         $visitor = new RouteAuthVisitor($routeParser, $routerGroups, $prefixes['prefixes'], $prefixes['required'], $base, $this->isLaravel11OrNewer());
         $traverser = new NodeTraverser;
@@ -3583,11 +4590,13 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * Whether a route file registers routes in a closure it gives a call other than group(),
      * such as a macro or a helper, which may wrap them in a group excluding middleware the
      * file does not show: a closure or arrow function argument whose body makes a route verb
-     * or group() call. A route's own handler registers none.
+     * or group() call. A route's own handler registers none. With $unpassed, a closure or
+     * arrow function given to no group() call at all, such as one held in a variable, which
+     * may run anywhere or never, counts too.
      *
      * @param  array<Node>  $ast
      */
-    private function registersRoutesThroughOtherCalls(array $ast): bool
+    private function registersRoutesThroughOtherCalls(array $ast, bool $unpassed = false): bool
     {
         $registering = [...RouteAuthVisitor::ROUTE_VERBS, 'group', 'options', 'any', 'match', 'redirect', 'view', 'fallback'];
         // A call on the Route facade, under any import alias, or on a $router
@@ -3600,21 +4609,42 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             return ($root instanceof Node\Expr\Variable && $root->name === 'router')
                 || ($root instanceof Node\Expr\PropertyFetch && $root->name instanceof Node\Identifier && $root->name->toString() === 'router');
         };
+        $registers = function (Node $closure) use ($registering, $onRouter): bool {
+            foreach ($this->parser->findNodes([$closure], Node\Expr\CallLike::class) as $inner) {
+                if (($inner instanceof Node\Expr\MethodCall || $inner instanceof Node\Expr\StaticCall) && $inner->name instanceof Node\Identifier
+                    && in_array($inner->name->toLowerString(), $registering, true) && $onRouter($inner)) {
+                    return true;
+                }
+            }
+
+            return false;
+        };
+        $grouped = [];
         foreach ($this->parser->findNodes($ast, Node\Expr\CallLike::class) as $call) {
             $name = ($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\StaticCall) && $call->name instanceof Node\Identifier ? $call->name->toLowerString() : null;
-            if ($name === 'group' || ! $call instanceof Node\Expr\CallLike || $call->isFirstClassCallable()) {
+            if (! $call instanceof Node\Expr\CallLike || $call->isFirstClassCallable()) {
                 continue;
             }
             foreach ($call->getArgs() as $arg) {
                 if (! $arg->value instanceof Node\Expr\Closure && ! $arg->value instanceof Node\Expr\ArrowFunction) {
                     continue;
                 }
-                foreach ($this->parser->findNodes([$arg->value], Node\Expr\CallLike::class) as $inner) {
-                    if (($inner instanceof Node\Expr\MethodCall || $inner instanceof Node\Expr\StaticCall) && $inner->name instanceof Node\Identifier
-                        && in_array($inner->name->toLowerString(), $registering, true) && $onRouter($inner)) {
-                        return true;
-                    }
+                if ($name === 'group') {
+                    $grouped[spl_object_id($arg->value)] = true;
+                } elseif ($registers($arg->value)) {
+                    return true;
                 }
+            }
+        }
+
+        foreach ($unpassed ? $this->parser->findNodes($ast, Node\Expr\Closure::class) : [] as $closure) {
+            if (! isset($grouped[spl_object_id($closure)]) && $registers($closure)) {
+                return true;
+            }
+        }
+        foreach ($unpassed ? $this->parser->findNodes($ast, Node\Expr\ArrowFunction::class) : [] as $closure) {
+            if (! isset($grouped[spl_object_id($closure)]) && $registers($closure)) {
+                return true;
             }
         }
 
@@ -5948,7 +6978,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Get route files.
+     * Get route files: those directly under routes/, and those in its subdirectories a
+     * readable load reaches (see {@see self::resolveNestedRouteFiles()}).
      *
      * @return array<string>
      */
@@ -5971,7 +7002,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             // Silently fail if directory iterator fails
         }
 
-        return $files;
+        // A file in a subdirectory is read only when a readable load reaches it
+        return [...$files, ...$this->nestedRouteFiles];
     }
 
     /**
@@ -7630,6 +8662,127 @@ class RouteAuthVisitor extends NodeVisitorAbstract
         }
 
         return $this->extractGroupMiddleware($group);
+    }
+
+    /**
+     * Whether the middleware a group call adds can be read, each of it named in a form
+     * {@see self::addedMiddlewareNameReadable()} reads: the arguments of the last
+     * ->middleware() call of its chain, which {@see self::extractGroupMiddleware()} reads, and
+     * each 'middleware' entry of the attribute array Router::group() is given, an array with
+     * no unpacked item and no key it cannot read, as either may set any attribute. Middleware
+     * read any other way, such as a config() value, may be auth.
+     *
+     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
+     */
+    public function addedMiddlewareReadable(Node\Expr\MethodCall|Node\Expr\StaticCall $group): bool
+    {
+        $attributes = $group->args[0] ?? null;
+        $attributes = $attributes instanceof Node\Arg ? BootstrapRouteParser::heldValue($attributes->value) : null;
+        foreach ($attributes instanceof Node\Expr\Array_ ? $attributes->items : [] as $item) {
+            if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || ($item->key !== null && ! $item->key instanceof Node\Scalar\String_)) {
+                return false;
+            }
+            if ($item->key instanceof Node\Scalar\String_ && $item->key->value === 'middleware' && ! $this->addedMiddlewareNameReadable($item->value)) {
+                return false;
+            }
+        }
+
+        foreach ($group instanceof Node\Expr\MethodCall ? $this->registrarCalls($group) : [] as $call) {
+            if ($call->name instanceof Node\Identifier && $call->name->toLowerString() === 'middleware') {
+                foreach ($call->args as $arg) {
+                    if (! $arg instanceof Node\Arg || $arg->unpack || ! $this->addedMiddlewareNameReadable($arg->value)) {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The RouteRegistrar attribute methods a group's registrar chain may call, lowercase
+     * (RouteRegistrar::$allowedAttributes), besides its where*() constraints.
+     *
+     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
+     */
+    public const REGISTRAR_CHAIN_METHODS = ['as', 'can', 'controller', 'domain', 'metadata', 'middleware', 'missing', 'name', 'namespace', 'prefix', 'scopebindings', 'where', 'withoutmiddleware', 'withoutscopedbindings'];
+
+    /**
+     * Whether every call building a group's registrar, as the route parser reads the chain
+     * (see BootstrapRouteParser::groupChain()), from its root on the router to the group()
+     * itself, is a RouteRegistrar attribute method or a where*() constraint, so the chain
+     * sets nothing but the attributes the analysis reads. Any other name, such as a macro on
+     * the router or the registrar, may set any middleware, auth among it.
+     *
+     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
+     */
+    public function registrarChainKnown(Node\Expr\MethodCall|Node\Expr\StaticCall $group): bool
+    {
+        $chain = $group instanceof Node\Expr\MethodCall ? $this->routeParser->groupChain($group) : [$group];
+        foreach (array_slice($chain, 0, -1) as $call) {
+            $name = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : null;
+            if ($name === null || (! in_array($name, self::REGISTRAR_CHAIN_METHODS, true) && ! str_starts_with($name, 'where'))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether middleware a group adds is named in a form whose value the analysis knows (see
+     * {@see self::middlewareLiteral()}), a variable read as the value the walk knows it holds.
+     */
+    private function addedMiddlewareNameReadable(Node\Expr $value): bool
+    {
+        return self::middlewareLiteral($value, function (Node\Expr\Variable $variable): ?Node\Expr {
+            $held = BootstrapRouteParser::heldValue($variable);
+
+            return $held !== $variable ? $held : null;
+        });
+    }
+
+    /**
+     * Whether middleware is named in a form whose value the analysis knows: a string, a
+     * ::class constant, alone or with a ':parameters' string appended, a Class::using(...)
+     * call, a list of these, or a variable $variable gives such a value for. Any other
+     * expression, such as another constant, a property or a call, may hold any middleware,
+     * auth among it.
+     *
+     * @param  Closure(Node\Expr\Variable): ?Node\Expr  $variable  The value a variable is known to hold, null when it is not known
+     *
+     * @internal An implementation detail of authentication-authorization, outside this package's backward-compatibility promise.
+     */
+    public static function middlewareLiteral(Node\Expr $value, Closure $variable, int $depth = 0): bool
+    {
+        if ($value instanceof Node\Expr\Variable) {
+            $held = $depth < 10 ? $variable($value) : null;
+
+            return $held !== null && self::middlewareLiteral($held, $variable, $depth + 1);
+        }
+
+        if ($value instanceof Node\Expr\Array_) {
+            foreach ($value->items as $item) {
+                if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || $item->byRef || ! self::middlewareLiteral($item->value, $variable, $depth)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        $classConstant = fn (Node\Expr $expr): bool => $expr instanceof Node\Expr\ClassConstFetch && $expr->class instanceof Node\Name
+            && $expr->name instanceof Node\Identifier && $expr->name->toLowerString() === 'class';
+
+        return $value instanceof Node\Scalar\String_
+            || $classConstant($value)
+            || ($value instanceof Node\Expr\BinaryOp\Concat && $classConstant($value->left)
+                && $value->right instanceof Node\Scalar\String_ && str_starts_with($value->right->value, ':'))
+            || ($value instanceof Node\Expr\StaticCall && $value->class instanceof Node\Name
+                && $value->name instanceof Node\Identifier && $value->name->toLowerString() === 'using');
     }
 
     /**

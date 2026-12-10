@@ -65,6 +65,20 @@ class AnalyzeCommand extends Command
     /** @var array<string, list<SuppressionRecord>> */
     private array $suppressedIssues = [];
 
+    /**
+     * The dont_report of the baseline this run applied, set only once filterAgainstBaseline()
+     * has validated the file.
+     *
+     * determineExitCode() used to read the baseline file a second time without validating
+     * it, so a baseline the filter step had rejected as invalid still waived the exit code
+     * through its dont_report: the run printed "Invalid baseline" and then passed on the
+     * strength of that same file. Remembering what the filter step accepted keeps the two
+     * in agreement on whether the baseline is usable at all.
+     *
+     * @var list<string>
+     */
+    private array $baselineDontReport = [];
+
     public function handle(
         AnalyzerManager $manager,
         ReporterInterface $reporter,
@@ -72,6 +86,7 @@ class AnalyzeCommand extends Command
     ): int {
         $this->suppressionParser = new InlineSuppressionParser;
         $this->suppressedIssues = [];
+        $this->baselineDontReport = [];
 
         // A command invocation is one run; the shared parser's failure log outlives it.
         $manager->resetParseFailures();
@@ -999,19 +1014,10 @@ class AnalyzeCommand extends Command
         // would otherwise reopen the same permanent, invisible hole in the check below.
         $configDontReport = $dontReport;
 
-        // If baseline was used, merge with baseline's dont_report
-        if ($this->option('baseline')) {
-            $baselineFileRaw = config('shieldci.baseline_file');
-            $baselineFile = is_string($baselineFileRaw) ? $baselineFileRaw : null;
-
-            if ($baselineFile && file_exists($baselineFile)) {
-                $baselineContent = FileParser::readFile($baselineFile);
-                $baseline = $baselineContent !== null ? json_decode($baselineContent, true) : null;
-                if (is_array($baseline) && isset($baseline['dont_report']) && is_array($baseline['dont_report'])) {
-                    $dontReportMerged = array_merge($dontReport, array_values(array_filter($baseline['dont_report'], 'is_string')));
-                    $dontReport = array_values(array_unique($dontReportMerged));
-                }
-            }
+        // Merge the dont_report of the baseline the filter step applied. Empty when
+        // --baseline was not passed, the file is missing, or it failed validation.
+        if ($this->baselineDontReport !== []) {
+            $dontReport = array_values(array_unique(array_merge($dontReport, $this->baselineDontReport)));
         }
 
         // Filter out analyzers in dont_report list
@@ -1751,6 +1757,7 @@ class AnalyzeCommand extends Command
             ? $baseline['dont_report']
             : [];
         $baselineDontReport = array_values(array_filter($baselineDontReportRaw, 'is_string'));
+        $this->baselineDontReport = $baselineDontReport;
 
         // dont_report is deliberately not applied here. It is documented as "runs and shows
         // in the report, but does not affect the exit code", so it belongs in
@@ -2088,12 +2095,16 @@ class AnalyzeCommand extends Command
     /**
      * Validate baseline file structure.
      *
+     * Failures go to stderr like the rest of the baseline path. They used to be written to
+     * stdout, so `--format=json` with an invalid baseline put the message ahead of the report
+     * and stdout no longer parsed as JSON.
+     *
      * @param  array<string, mixed>|null  $baseline
      */
     private function validateBaseline(?array $baseline): bool
     {
         if (! is_array($baseline)) {
-            $this->error('❌ Invalid baseline: file is not valid JSON or is empty');
+            $this->errorOnStderr('❌ Invalid baseline: file is not valid JSON or is empty');
 
             return false;
         }
@@ -2102,14 +2113,14 @@ class AnalyzeCommand extends Command
 
         foreach ($required as $key) {
             if (! isset($baseline[$key])) {
-                $this->error("❌ Invalid baseline: missing '{$key}' field");
+                $this->errorOnStderr("❌ Invalid baseline: missing '{$key}' field");
 
                 return false;
             }
         }
 
         if (! is_array($baseline['errors'])) {
-            $this->error("❌ Invalid baseline: 'errors' must be an array");
+            $this->errorOnStderr("❌ Invalid baseline: 'errors' must be an array");
 
             return false;
         }

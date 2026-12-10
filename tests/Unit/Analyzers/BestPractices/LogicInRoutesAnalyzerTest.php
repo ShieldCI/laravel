@@ -14,6 +14,7 @@ use ShieldCI\Analyzers\BestPractices\LogicInRoutesAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
+use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
@@ -1302,6 +1303,21 @@ PHP;
         $issue = $result->getIssues()[0];
         $this->assertSame('route-file-parse-error', $issue->metadata['code'] ?? null);
         $this->assertStringStartsWith('Route file could not be parsed: ', $issue->message);
+
+        // analyzers-core 2.14.0 records a file that tokenises but does not compile as a syntax
+        // error; earlier releases could not tell it from syntax newer than the parser, so the
+        // recommendation had to cover both causes. Either way it must send the user to the code.
+        $probe = new AstParser;
+        $probe->parseFile($tempDir.'/routes/web.php');
+        $cause = $probe->failures()[0]->cause ?? null;
+
+        if ($cause === ParseFailureCause::SyntaxError) {
+            $this->assertStringStartsWith('Fix the syntax error in this route file.', $issue->recommendation);
+
+            return;
+        }
+
+        $this->assertSame(ParseFailureCause::UnsupportedSyntax, $cause);
         $this->assertStringContainsString('php -l', $issue->recommendation);
         $this->assertStringContainsString('does not compile', $issue->recommendation);
         $this->assertStringContainsString('nikic/php-parser', $issue->recommendation);

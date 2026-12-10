@@ -1742,7 +1742,7 @@ class AnalyzeCommand extends Command
             return $report;
         }
 
-        /** @var array<string, array<int, array<string, mixed>>> $baselineErrors */
+        /** @var array<string, mixed> $baselineErrors */
         $baselineErrors = is_array($baseline) && isset($baseline['errors']) && is_array($baseline['errors'])
             ? $baseline['errors']
             : [];
@@ -1765,8 +1765,9 @@ class AnalyzeCommand extends Command
         $filteredResults = $report->results->map(function ($result) use ($baselineErrors) {
             $analyzerId = $result->getAnalyzerId();
 
-            // If no baseline for this analyzer, return as-is
-            if (! isset($baselineErrors[$analyzerId])) {
+            // If no baseline for this analyzer, return as-is. An entry that is not a list
+            // records no issues, so it counts as absent rather than failing the whole run.
+            if (! isset($baselineErrors[$analyzerId]) || ! is_array($baselineErrors[$analyzerId])) {
                 return $result;
             }
 

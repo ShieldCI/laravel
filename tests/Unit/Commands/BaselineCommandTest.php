@@ -6,6 +6,7 @@ namespace ShieldCI\Tests\Unit\Commands;
 
 use Illuminate\Support\Facades\Artisan;
 use Mockery;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use ShieldCI\AnalyzerManager;
 use ShieldCI\AnalyzersCore\Enums\Severity;
@@ -786,6 +787,230 @@ class BaselineCommandTest extends TestCase
         $this->assertArrayHasKey('old-analyzer', $content['errors']);
     }
 
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function unmergeableBaselines(): array
+    {
+        return [
+            'truncated JSON' => ['{"errors": {"sample-analyzer": [{"type": "hash", "hash": "f00d"}]}, "dont_report": ["waived-analyzer"],'],
+            'empty file' => [''],
+            'scalar top level' => ['"sample"'],
+            'errors is not an object' => ['{"errors": "sample", "dont_report": ["waived-analyzer"]}'],
+            'dont_report is not a list' => ['{"errors": {"sample-analyzer": []}, "dont_report": "waived-analyzer"}'],
+            'top-level list' => ['[{"errors": {"sample-analyzer": [{"type": "hash", "hash": "f00d"}]}, "dont_report": ["waived-analyzer"]}]'],
+            'object without baseline fields' => ['{"name": "sample/package", "require": {}}'],
+        ];
+    }
+
+    /**
+     * @dataProvider unmergeableBaselines
+     *
+     * @test
+     */
+    #[Test]
+    #[DataProvider('unmergeableBaselines')]
+    public function it_refuses_to_merge_into_a_baseline_it_cannot_decode(string $contents): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, $contents);
+
+        $ran = $this->registerRecordingAnalyzerManager();
+
+        $exitCode = Artisan::call('shield:baseline', ['--merge' => true]);
+        $output = Artisan::output();
+
+        $this->assertSame(1, $exitCode);
+        $this->assertFalse($ran->ran, 'The analyzers ran although the baseline could not be merged');
+        $this->assertSame($contents, file_get_contents($this->baselinePath));
+        $this->assertStringContainsString($this->baselinePath, $output);
+        $this->assertStringContainsString('without --merge', $output);
+        $this->assertStringNotContainsString('Merging with existing baseline', $output);
+        $this->assertStringNotContainsString('Baseline file generated successfully', $output);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_refuses_to_merge_into_a_baseline_it_cannot_read(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('chmod does not stop root from reading the file');
+        }
+
+        $contents = (string) json_encode([
+            'errors' => ['sample-analyzer' => [['type' => 'hash', 'hash' => 'f00d']]],
+            'dont_report' => ['waived-analyzer'],
+        ]);
+
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, $contents);
+
+        $ran = $this->registerRecordingAnalyzerManager();
+
+        chmod($this->baselinePath, 0000);
+
+        try {
+            $exitCode = Artisan::call('shield:baseline', ['--merge' => true]);
+            $output = Artisan::output();
+        } finally {
+            chmod($this->baselinePath, 0644);
+        }
+
+        $this->assertSame(1, $exitCode);
+        $this->assertFalse($ran->ran, 'The analyzers ran although the baseline could not be merged');
+        $this->assertSame($contents, file_get_contents($this->baselinePath));
+        $this->assertStringContainsString($this->baselinePath, $output);
+        $this->assertStringContainsString('could not be read', $output);
+        $this->assertStringNotContainsString('Baseline file generated successfully', $output);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_skips_a_baseline_entry_that_is_not_a_list_when_merging(): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, (string) json_encode([
+            'errors' => [
+                'malformed-analyzer' => 'sample',
+                'kept-analyzer' => [['type' => 'hash', 'path' => '/app/Kept.php', 'line' => 2, 'message' => 'kept', 'hash' => 'beef']],
+            ],
+            'dont_report' => ['waived-analyzer'],
+        ]));
+
+        $this->registerMockAnalyzerManager([$this->highSeverityIssue()]);
+
+        $exitCode = Artisan::call('shield:baseline', ['--merge' => true]);
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('Dropped the baseline entry for malformed-analyzer: it is not a list of issues, so its old value is discarded', $output);
+
+        $content = json_decode((string) file_get_contents($this->baselinePath), true);
+        $this->assertIsArray($content);
+        $this->assertArrayNotHasKey('malformed-analyzer', $content['errors']);
+        $this->assertCount(1, $content['errors']['kept-analyzer']);
+        $this->assertCount(1, $content['errors']['test-analyzer']);
+        $this->assertSame(['waived-analyzer'], $content['dont_report']);
+        $this->assertSame(2, $content['total_issues']);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_refuses_a_top_level_json_list(): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        $contents = '[{"errors": {"sample-analyzer": [{"type": "hash", "hash": "f00d"}]}, "dont_report": ["waived-analyzer"]}]';
+        file_put_contents($this->baselinePath, $contents);
+
+        $ran = $this->registerRecordingAnalyzerManager();
+
+        $this->assertSame(1, Artisan::call('shield:baseline', ['--merge' => true]));
+        $this->assertFalse($ran->ran, 'The analyzers ran although the baseline could not be merged');
+        $this->assertSame($contents, file_get_contents($this->baselinePath));
+    }
+
+    /** @test */
+    #[Test]
+    public function it_replaces_a_malformed_entry_with_the_issues_the_same_analyzer_reports_now(): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, (string) json_encode([
+            'errors' => ['test-analyzer' => 'sample'],
+            'dont_report' => [],
+        ]));
+
+        $this->registerMockAnalyzerManager([$this->highSeverityIssue()]);
+
+        $exitCode = Artisan::call('shield:baseline', ['--merge' => true]);
+        $output = Artisan::output();
+
+        $this->assertSame(0, $exitCode);
+        $this->assertStringContainsString('Dropped the baseline entry for test-analyzer: it is not a list of issues, so its old value is discarded', $output);
+
+        $content = json_decode((string) file_get_contents($this->baselinePath), true);
+        $this->assertIsArray($content);
+        $this->assertCount(1, $content['errors']['test-analyzer']);
+        $this->assertSame('/app/Test.php', $content['errors']['test-analyzer'][0]['path']);
+        $this->assertSame(1, $content['total_issues']);
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function emptyBaselines(): array
+    {
+        return [
+            'empty object' => ['{}'],
+            'empty list' => ['[]'],
+        ];
+    }
+
+    /**
+     * @dataProvider emptyBaselines
+     *
+     * @test
+     */
+    #[Test]
+    #[DataProvider('emptyBaselines')]
+    public function it_merges_into_an_empty_baseline(string $contents): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, $contents);
+
+        $this->registerMockAnalyzerManager([$this->highSeverityIssue()]);
+
+        $this->artisan('shield:baseline', ['--merge' => true])->assertSuccessful();
+
+        $content = json_decode((string) file_get_contents($this->baselinePath), true);
+        $this->assertIsArray($content);
+        $this->assertCount(1, $content['errors']['test-analyzer']);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_keeps_existing_entries_and_waivers_when_merging_a_valid_baseline(): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, (string) json_encode([
+            'generated_at' => '2024-01-01T00:00:00Z',
+            'version' => '1.0.0',
+            'errors' => [
+                'kept-analyzer' => [['type' => 'hash', 'path' => '/app/Kept.php', 'line' => 2, 'message' => 'kept', 'hash' => 'beef']],
+            ],
+            'dont_report' => ['waived-analyzer'],
+        ]));
+
+        $this->registerMockAnalyzerManager([$this->highSeverityIssue()]);
+
+        $this->artisan('shield:baseline', ['--merge' => true])
+            ->assertSuccessful()
+            ->expectsOutputToContain('Merging with existing baseline');
+
+        $content = json_decode((string) file_get_contents($this->baselinePath), true);
+        $this->assertIsArray($content);
+        $this->assertSame('beef', $content['errors']['kept-analyzer'][0]['hash']);
+        $this->assertCount(1, $content['errors']['test-analyzer']);
+        $this->assertSame(['waived-analyzer'], $content['dont_report']);
+        $this->assertSame(2, $content['total_issues']);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_adds_new_issues_when_merging_a_baseline_without_errors(): void
+    {
+        config(['shieldci.baseline_file' => $this->baselinePath]);
+        file_put_contents($this->baselinePath, (string) json_encode(['dont_report' => ['waived-analyzer']]));
+
+        $this->registerMockAnalyzerManager([$this->highSeverityIssue()]);
+
+        $this->artisan('shield:baseline', ['--merge' => true])->assertSuccessful();
+
+        $content = json_decode((string) file_get_contents($this->baselinePath), true);
+        $this->assertIsArray($content);
+        $this->assertCount(1, $content['errors']['test-analyzer']);
+        $this->assertSame(['waived-analyzer'], $content['dont_report']);
+    }
+
     /** @test */
     #[Test]
     public function it_uses_analyzer_id_when_metadata_has_no_name(): void
@@ -823,6 +1048,36 @@ class BaselineCommandTest extends TestCase
             severity: Severity::High,
             recommendation: 'Fix this issue',
         );
+    }
+
+    /**
+     * Register an AnalyzerManager whose runAll() records that it was called and reports one
+     * issue, so a refusal that came too late shows up as both a run and a rewritten file.
+     */
+    private function registerRecordingAnalyzerManager(): \stdClass
+    {
+        $probe = new \stdClass;
+        $probe->ran = false;
+
+        $result = new AnalysisResult(
+            analyzerId: 'test-analyzer',
+            status: Status::Failed,
+            message: 'Found issues',
+            issues: [$this->highSeverityIssue()],
+            executionTime: 0.1,
+            metadata: ['name' => 'Test Analyzer'],
+        );
+
+        $manager = Mockery::mock(AnalyzerManager::class);
+        $manager->shouldReceive('runAll')->andReturnUsing(function () use ($probe, $result) {
+            $probe->ran = true;
+
+            return collect([$result]);
+        });
+
+        $this->app->singleton(AnalyzerManager::class, fn () => $manager);
+
+        return $probe;
     }
 
     /**

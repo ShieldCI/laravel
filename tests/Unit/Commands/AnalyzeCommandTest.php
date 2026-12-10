@@ -1042,6 +1042,41 @@ class AnalyzeCommandTest extends TestCase
         $this->assertStringNotContainsString('All issues are in baseline', $output);
     }
 
+    /** @test */
+    #[Test]
+    public function a_baseline_entry_that_is_not_a_list_leaves_that_analyzers_issues_unsuppressed(): void
+    {
+        $this->registerManagerWithResults([
+            AnalysisResult::failed('sample-analyzer', 'Found 1 issue', [
+                new Issue(
+                    message: 'Sample finding',
+                    location: new Location('app/Sample.php', 4),
+                    severity: Severity::High,
+                    recommendation: 'Fix the sample',
+                ),
+            ]),
+        ]);
+
+        $baselinePath = base_path('tests/test-baseline-non-list-entry.json');
+        file_put_contents($baselinePath, json_encode([
+            'generated_at' => '2024-01-01T00:00:00Z',
+            'version' => '1.0.0',
+            'errors' => ['sample-analyzer' => 'not-a-list'],
+        ]));
+        config(['shieldci.baseline_file' => $baselinePath]);
+
+        try {
+            $exitCode = Artisan::call('shield:analyze', ['--baseline' => true, '--format' => 'json']);
+            $output = Artisan::output();
+        } finally {
+            @unlink($baselinePath);
+        }
+
+        $this->assertSame(1, $exitCode);
+        $this->assertStringContainsString('Sample finding', $output);
+        $this->assertStringNotContainsString('All issues are in baseline', $output);
+    }
+
     private const SYNTHETIC_CAVEAT = 'Example probe not verified: synthetic timeout';
 
     /**

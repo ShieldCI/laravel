@@ -179,6 +179,20 @@ final class EloquentModelDetector
     }
 
     /**
+     * Whether a fully qualified class name is one of the Eloquent base classes a model extends,
+     * compared as PHP compares class names, without case. `Eloquent`, Laravel's global alias
+     * of Model, counts as well.
+     */
+    public static function isEloquentBaseClass(string $fqn): bool
+    {
+        return in_array(
+            strtolower(ltrim($fqn, '\\')),
+            array_map(strtolower(...), [...self::ELOQUENT_BASE_FQNS, 'Eloquent']),
+            true,
+        );
+    }
+
+    /**
      * Whether an App\\ class provably extends an Eloquent base: its declaration under app/ is
      * read and its `extends` chain, resolved through imports, reaches one of the Eloquent base
      * classes by fully qualified name.
@@ -329,8 +343,7 @@ final class EloquentModelDetector
 
         // Step 3: the resolved parent FQN is a known Eloquent base. A proven chain compares it
         // as PHP does, without case, and also accepts `Eloquent`, Laravel's global Model alias.
-        if (in_array($parentFqn, self::ELOQUENT_BASE_FQNS, true)
-            || ($proven && in_array(strtolower($parentFqn), array_map(strtolower(...), [...self::ELOQUENT_BASE_FQNS, 'Eloquent']), true))) {
+        if (in_array($parentFqn, self::ELOQUENT_BASE_FQNS, true) || ($proven && self::isEloquentBaseClass($parentFqn))) {
             return true;
         }
 

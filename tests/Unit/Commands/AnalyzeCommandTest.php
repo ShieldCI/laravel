@@ -2164,6 +2164,194 @@ class AnalyzeCommandTest extends TestCase
         @unlink($baselinePath);
     }
 
+    /**
+     * Baselines that validateBaseline() rejects. Each names the failing analyzer in
+     * dont_report where the file can carry one, so a waiver read from it would be visible
+     * in the exit code. The third element is a file mode to apply after writing, or null to
+     * leave the file readable.
+     *
+     * @return array<string, array{string, string, ?int}>
+     */
+    public static function invalidBaselineProvider(): array
+    {
+        return [
+            'not valid JSON' => [
+                'not json',
+                'Invalid baseline: file is not valid JSON or is empty',
+                null,
+            ],
+            'missing generated_at' => [
+                '{"version":"1.0.0","errors":{},"dont_report":["baseline-waived-analyzer"]}',
+                "Invalid baseline: missing 'generated_at' field",
+                null,
+            ],
+            'missing version' => [
+                '{"generated_at":"2024-01-01T00:00:00Z","errors":{},"dont_report":["baseline-waived-analyzer"]}',
+                "Invalid baseline: missing 'version' field",
+                null,
+            ],
+            'missing errors' => [
+                '{"generated_at":"2024-01-01T00:00:00Z","version":"1.0.0","dont_report":["baseline-waived-analyzer"]}',
+                "Invalid baseline: missing 'errors' field",
+                null,
+            ],
+            'errors not an array' => [
+                '{"generated_at":"2024-01-01T00:00:00Z","version":"1.0.0","errors":"not-an-array","dont_report":["baseline-waived-analyzer"]}',
+                "Invalid baseline: 'errors' must be an array",
+                null,
+            ],
+            // A valid baseline carrying the waiver, which the run must not be able to read.
+            'unreadable file' => [
+                '{"generated_at":"2024-01-01T00:00:00Z","version":"1.0.0","errors":{},"dont_report":["baseline-waived-analyzer"]}',
+                'Invalid baseline: file is not valid JSON or is empty',
+                0000,
+            ],
+        ];
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider invalidBaselineProvider
+     */
+    #[Test]
+    #[DataProvider('invalidBaselineProvider')]
+    public function an_invalid_baseline_does_not_waive_the_exit_code_through_its_dont_report(string $contents, string $expectedMessage, ?int $mode): void
+    {
+        // The filter step refuses an invalid baseline, so the exit code must not read the
+        // same file's dont_report anyway: the run would print that the baseline is invalid
+        // and then pass on the strength of it. Which stream the message lands on is pinned
+        // by the stderr test below; here it only has to have been reported.
+        [$exitCode, $stdout, $stderr] = $this->runAgainstBaselineContents($contents, $mode);
+
+        $this->assertSame(1, $exitCode);
+        $this->assertStringContainsString($expectedMessage, $stdout.$stderr);
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider invalidBaselineProvider
+     */
+    #[Test]
+    #[DataProvider('invalidBaselineProvider')]
+    public function an_invalid_baseline_is_reported_on_stderr_so_json_on_stdout_stays_parseable(string $contents, string $expectedMessage, ?int $mode): void
+    {
+        [, $stdout, $stderr] = $this->runAgainstBaselineContents($contents, $mode);
+
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringNotContainsString('Invalid baseline', $stdout);
+        $this->assertStringContainsString($expectedMessage, $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function a_valid_baseline_dont_report_still_waives_the_exit_code(): void
+    {
+        [$exitCode, $stdout, $stderr] = $this->runAgainstBaselineContents(
+            '{"generated_at":"2024-01-01T00:00:00Z","version":"1.0.0","errors":{},"dont_report":["baseline-waived-analyzer"]}'
+        );
+
+        $this->assertSame(0, $exitCode);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Using 1 analyzer(s) from baseline dont_report', $stderr);
+        $this->assertStringNotContainsString('Invalid baseline', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function a_baseline_dont_report_does_not_outlive_the_run_that_applied_it(): void
+    {
+        // Artisan reuses one command instance across calls in a process, such as a queue
+        // worker or this suite, so the remembered waiver must be cleared per run. Otherwise a
+        // later run without --baseline would still be waived by an earlier run's baseline.
+        [$baselineExitCode] = $this->runAgainstBaselineContents(
+            '{"generated_at":"2024-01-01T00:00:00Z","version":"1.0.0","errors":{},"dont_report":["baseline-waived-analyzer"]}'
+        );
+
+        $plainExitCode = Artisan::call('shield:analyze', ['--format' => 'json']);
+
+        $this->assertSame(0, $baselineExitCode);
+        $this->assertSame(1, $plainExitCode);
+    }
+
+    /** @test */
+    #[Test]
+    public function a_missing_baseline_file_neither_waives_the_exit_code_nor_reports_an_invalid_baseline(): void
+    {
+        [$exitCode, $stdout, $stderr] = $this->runAgainstBaselineContents(null);
+
+        $this->assertSame(1, $exitCode);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('No baseline file found', $stderr);
+        $this->assertStringNotContainsString('Invalid baseline', $stderr);
+    }
+
+    /**
+     * Run `shield:analyze --baseline --format=json` with one High finding from
+     * baseline-waived-analyzer, against a baseline file holding $contents (no file at all
+     * when null) with $mode applied when given, and stdout and stderr captured separately.
+     *
+     * @return array{int, string, string} exit code, stdout, stderr
+     */
+    private function runAgainstBaselineContents(?string $contents, ?int $mode = null): array
+    {
+        // Root reads a file whatever its mode, so an unreadable fixture cannot be built.
+        if ($mode !== null && function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('File modes do not restrict root');
+        }
+
+        $this->registerManagerWithResults([
+            AnalysisResult::failed('baseline-waived-analyzer', 'Found 1 issue', [
+                new Issue(
+                    message: 'Synthetic high finding',
+                    location: new Location('/app/Sample.php', 7),
+                    severity: Severity::High,
+                    recommendation: 'Address the sample',
+                ),
+            ]),
+        ]);
+
+        $baselinePath = $this->uniqueTempPath('shieldci-baseline-validity-').'.json';
+        if ($contents !== null) {
+            file_put_contents($baselinePath, $contents);
+        }
+        if ($mode !== null) {
+            chmod($baselinePath, $mode);
+        }
+        config([
+            'shieldci.baseline_file' => $baselinePath,
+            'shieldci.fail_on' => 'high',
+        ]);
+
+        $stdoutStream = fopen('php://memory', 'w+');
+        $stderrStream = fopen('php://memory', 'w+');
+        $this->assertIsResource($stdoutStream);
+        $this->assertIsResource($stderrStream);
+
+        try {
+            $exitCode = Artisan::call(
+                'shield:analyze',
+                ['--baseline' => true, '--format' => 'json'],
+                new AnalyzeCommandTwoStreamOutput($stdoutStream, $stderrStream)
+            );
+        } finally {
+            if ($mode !== null) {
+                @chmod($baselinePath, 0644);
+            }
+            @unlink($baselinePath);
+        }
+
+        rewind($stdoutStream);
+        rewind($stderrStream);
+        $stdout = (string) stream_get_contents($stdoutStream);
+        $stderr = (string) stream_get_contents($stderrStream);
+        fclose($stdoutStream);
+        fclose($stderrStream);
+
+        return [$exitCode, $stdout, $stderr];
+    }
+
     /** @test */
     #[Test]
     public function it_fails_on_medium_severity_when_fail_on_medium(): void

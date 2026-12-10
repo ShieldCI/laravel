@@ -34,6 +34,25 @@ class BaselineCommand extends Command
      */
     public function handle(AnalyzerManager $manager, Config $config): int
     {
+        // Get output path
+        $outputPathRaw = $config->get('shieldci.baseline_file');
+        $outputPath = is_string($outputPathRaw) ? $outputPathRaw : base_path('.shieldci-baseline.json');
+
+        // Load existing baseline if merging. This happens before the analysis so a baseline
+        // that cannot be merged is refused before a slow run whose result would be discarded.
+        $existingBaseline = [];
+        $existingDontReport = [];
+        $merging = $this->option('merge') && file_exists($outputPath);
+        if ($merging) {
+            $existing = $this->loadBaselineForMerge($outputPath);
+
+            if ($existing === null) {
+                return self::FAILURE;
+            }
+
+            [$existingBaseline, $existingDontReport] = $existing;
+        }
+
         // If --ci flag is used, enable CI mode for baseline generation
         if ($this->option('ci')) {
             $config->set('shieldci.ci_mode', true);
@@ -46,23 +65,7 @@ class BaselineCommand extends Command
         // Run all analyzers (respects CI mode set above or via --ci flag)
         $results = $manager->runAll();
 
-        // Get output path
-        $outputPathRaw = $config->get('shieldci.baseline_file');
-        $outputPath = is_string($outputPathRaw) ? $outputPathRaw : base_path('.shieldci-baseline.json');
-
-        // Load existing baseline if merging
-        $existingBaseline = [];
-        $existingDontReport = [];
-        if ($this->option('merge') && file_exists($outputPath)) {
-            $content = FileParser::readFile($outputPath);
-            $decoded = $content !== null ? json_decode($content, true) : null;
-            /** @var array<string, array<int, mixed>> $existingBaseline */
-            $existingBaseline = is_array($decoded) && isset($decoded['errors']) && is_array($decoded['errors'])
-                ? $decoded['errors']
-                : [];
-            $existingDontReport = is_array($decoded) && isset($decoded['dont_report']) && is_array($decoded['dont_report'])
-                ? array_values(array_filter($decoded['dont_report'], 'is_string'))
-                : [];
+        if ($merging) {
             $this->info("📋 Merging with existing baseline at: {$outputPath}");
         }
 
@@ -241,6 +244,75 @@ class BaselineCommand extends Command
         $this->comment('💡 To analyze against baseline: php artisan shield:analyze --baseline');
 
         return self::SUCCESS;
+    }
+
+    /**
+     * Read the baseline that --merge adds to, or explain why it cannot be merged.
+     *
+     * Reading an unreadable or undecodable file as empty used to report a merge and then
+     * overwrite the file with only the current run, so every earlier entry and dont_report
+     * waiver was lost while the command exited 0. Refusing leaves the file as it was.
+     *
+     * @return array{0: array<string, array<array-key, mixed>>, 1: list<string>}|null
+     */
+    private function loadBaselineForMerge(string $path): ?array
+    {
+        $remedy = 'Fix or delete it, or run without --merge to replace it.';
+
+        $content = FileParser::readFile($path);
+
+        if ($content === null) {
+            $this->error("❌ The baseline at {$path} could not be read, so it was not merged. {$remedy}");
+
+            return null;
+        }
+
+        $decoded = json_decode($content, true);
+
+        if (! is_array($decoded)) {
+            $this->error("❌ The baseline at {$path} is not valid JSON or does not hold a JSON object, so it was not merged. {$remedy}");
+
+            return null;
+        }
+
+        // A file with content but neither baseline field, such as a JSON list or another
+        // tool's config, is not a baseline, and merging would overwrite it with one. An empty
+        // object or list holds nothing to lose, so it still merges as an empty baseline.
+        if ($decoded !== [] && ! array_key_exists('errors', $decoded) && ! array_key_exists('dont_report', $decoded)) {
+            $this->error("❌ The file at {$path} is not a ShieldCI baseline: it has neither an 'errors' nor a 'dont_report' field, so it was not merged. {$remedy}");
+
+            return null;
+        }
+
+        foreach (['errors', 'dont_report'] as $key) {
+            if (array_key_exists($key, $decoded) && ! is_array($decoded[$key])) {
+                $this->error("❌ The baseline at {$path} has a field '{$key}' that is not a list or object, so it was not merged. {$remedy}");
+
+                return null;
+            }
+        }
+
+        /** @var array<array-key, mixed> $errors */
+        $errors = $decoded['errors'] ?? [];
+        $baseline = [];
+
+        foreach ($errors as $analyzerId => $entries) {
+            // One malformed entry carries no suppressions, so dropping it loses nothing and
+            // is safer than refusing a file whose other entries are intact. It used to reach
+            // the total_issues count and crash the command after the analysis had run.
+            if (! is_array($entries)) {
+                $this->warn("⚠️  Dropped the baseline entry for {$analyzerId}: it is not a list of issues, so its old value is discarded. It suppressed nothing.");
+
+                continue;
+            }
+
+            $baseline[(string) $analyzerId] = $entries;
+        }
+
+        /** @var array<array-key, mixed> $dontReport */
+        $dontReport = $decoded['dont_report'] ?? [];
+
+        return [$baseline, array_values(array_filter($dontReport, 'is_string'))];
     }
 
     /**

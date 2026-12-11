@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\Security;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\Security\PasswordSecurityAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
@@ -5751,5 +5752,1463 @@ PHP;
         }
 
         $this->assertTrue($hasPlainTextIssue, 'Should still flag CreateRecord handler when no dehydrateStateUsing hashing is present');
+    }
+
+    // ==================== Hashed Cast Tests (#636) ====================
+
+    private const HASHED_METHOD_MODEL = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+class User extends Authenticatable
+{
+    use Notifiable;
+
+    protected $fillable = ['name', 'email', 'password'];
+
+    protected function casts(): array
+    {
+        return [
+            'email_verified_at' => 'datetime',
+            'password' => 'hashed',
+        ];
+    }
+}
+PHP;
+
+    private const HASHED_PROPERTY_MODEL = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    protected $casts = [
+        'email_verified_at' => 'datetime',
+        'password' => 'hashed',
+    ];
+}
+PHP;
+
+    private const HASHED_MERGE_MODEL = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return array_merge(parent::casts(), [
+            'password' => 'hashed',
+        ]);
+    }
+}
+PHP;
+
+    private const UNCAST_MODEL = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['email_verified_at' => 'datetime'];
+    }
+}
+PHP;
+
+    private const ENCRYPTED_MODEL = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['password' => 'encrypted'];
+    }
+}
+PHP;
+
+    private const AUTH_CONFIG = <<<'PHP'
+<?php
+
+return [
+    'defaults' => [
+        'guard' => env('AUTH_GUARD', 'web'),
+    ],
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'users'],
+    ],
+    'providers' => [
+        'users' => [
+            'driver' => 'eloquent',
+            'model' => env('AUTH_MODEL', App\Models\User::class),
+        ],
+    ],
+];
+PHP;
+
+    private const TWO_GUARD_AUTH_CONFIG = <<<'PHP'
+<?php
+
+return [
+    'defaults' => ['guard' => 'web'],
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'users'],
+        'backoffice' => ['driver' => 'session', 'provider' => 'operators'],
+    ],
+    'providers' => [
+        'users' => ['driver' => 'eloquent', 'model' => App\Models\User::class],
+        'operators' => ['driver' => 'eloquent', 'model' => App\Models\Operator::class],
+    ],
+];
+PHP;
+
+    private const STATIC_CREATE_ACTION = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class RegisterMember
+{
+    public function handle(array $fields): User
+    {
+        return User::create([
+            'name' => $fields['name'],
+            'email' => $fields['email'],
+            'password' => $fields['password'],
+        ]);
+    }
+}
+PHP;
+
+    private const REQUEST_USER_CONTROLLER = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Account;
+
+use Illuminate\Http\Request;
+
+class PasswordController
+{
+    public function update(Request $request)
+    {
+        $request->user()->update([
+            'password' => $request->password,
+        ]);
+    }
+}
+PHP;
+
+    /**
+     * @param  array<string, string>  $files
+     * @param  array<int, string>  $excludes
+     */
+    private function plainTextPasswordIssueCount(array $files, array $excludes = []): int
+    {
+        $tempDir = $this->createTempDirectory($files);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+        $analyzer->setExcludePatterns($excludes);
+
+        $result = $analyzer->analyze();
+
+        $count = 0;
+        foreach ($result->getIssues() as $issue) {
+            if (($issue->metadata['issue_type'] ?? null) === 'plain_text_password') {
+                $count++;
+            }
+        }
+
+        return $count;
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function hashedCastWriteProvider(): array
+    {
+        $inheritedParent = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+abstract class Account extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+
+        $inheritedChild = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+class User extends Account
+{
+}
+PHP;
+
+        $queryChain = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class ProvisionMember
+{
+    public function handle(array $fields): void
+    {
+        User::query()->create(['password' => $fields['password']]);
+        User::where('email', $fields['email'])->firstOrCreate(['email' => $fields['email']], ['password' => $fields['password']]);
+        User::updateOrCreate(['email' => $fields['email']], ['password' => $fields['password']]);
+    }
+}
+PHP;
+
+        $authHelper = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Account;
+
+class CredentialController
+{
+    public function update($request)
+    {
+        auth()->user()->update(['password' => $request->input('password')]);
+    }
+}
+PHP;
+
+        $authFacade = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Account;
+
+use Illuminate\Support\Facades\Auth;
+
+class CredentialController
+{
+    public function update($request)
+    {
+        Auth::user()->update(['password' => $request->input('password')]);
+    }
+}
+PHP;
+
+        $typedParam = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+
+class MemberPasswordController
+{
+    public function update(Request $request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+        $member->fill(['password' => $request->password]);
+        $member->password = $request->password;
+        $member->save();
+    }
+}
+PHP;
+
+        $typedClosure = <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+
+class Resetter
+{
+    public function callback(): \Closure
+    {
+        return function (User $member, string $password) {
+            $member->password = $password;
+            $member->save();
+        };
+    }
+}
+PHP;
+
+        $arrayVariable = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class RegisterMember
+{
+    public function handle(array $fields): User
+    {
+        $payload = ['name' => $fields['name'], 'password' => $fields['password']];
+
+        return User::create($payload);
+    }
+}
+PHP;
+
+        $guardConfig = <<<'PHP'
+<?php
+
+use App\Models\Staff;
+
+return [
+    'defaults' => ['guard' => 'web'],
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'users'],
+        'admin' => ['driver' => 'session', 'provider' => 'staff'],
+    ],
+    'providers' => [
+        'users' => ['driver' => 'eloquent', 'model' => 'App\Models\Member'],
+        'staff' => ['driver' => env('STAFF_DRIVER', 'eloquent'), 'model' => Staff::class],
+    ],
+];
+PHP;
+
+        $staffModel = str_replace('class User extends', 'class Staff extends', self::HASHED_METHOD_MODEL);
+
+        $guardedWrites = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Staff;
+
+use App\Http\Requests\ChangeSecretRequest;
+use Illuminate\Support\Facades\Auth;
+
+class CredentialController
+{
+    public function update(ChangeSecretRequest $input)
+    {
+        auth('admin')->user()->update(['password' => $input->password]);
+        auth()->guard('admin')->user()->update(['password' => $input->password]);
+        Auth::guard('admin')->user()->update(['password' => $input->password]);
+        $input->user('admin')->update(['password' => $input->password]);
+    }
+}
+PHP;
+
+        $requestHelper = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Account;
+
+class CredentialController
+{
+    public function update()
+    {
+        request()->user()->fill(['password' => request()->input('password')]);
+        request()->user()->password = request()->input('password');
+    }
+}
+PHP;
+
+        $nestedFunctions = <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+
+class Resetter
+{
+    public function reset(?User $member, string $password): void
+    {
+        $apply = fn () => $member->update(['password' => $password]);
+        $later = function () use ($member, $password) {
+            $member->fill(['password' => $password]);
+        };
+    }
+}
+PHP;
+
+        $eloquentAlias = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+class User extends \Eloquent
+{
+    protected $casts = ['password' => 'hashed'];
+}
+PHP;
+
+        $hashedOperator = str_replace('class User extends', 'class Operator extends', self::HASHED_METHOD_MODEL);
+
+        // Laravel 11+ merges the framework's web guard and users provider into this file.
+        $mergedConfig = <<<'PHP'
+<?php
+
+return [
+    'guards' => [
+        'backoffice' => ['driver' => 'session', 'provider' => 'operators'],
+    ],
+    'providers' => [
+        'operators' => ['driver' => 'eloquent', 'model' => App\Models\Operator::class],
+    ],
+];
+PHP;
+
+        $abstractAccount = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+abstract class Account extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+
+        $accountAction = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\Account;
+
+class ChangeAccountSecret
+{
+    public function handle(Account $account, array $input): void
+    {
+        $account->update(['password' => $input['password']]);
+    }
+}
+PHP;
+
+        $sanctumComposer = '{"require": {"php": "^8.2", "laravel/sanctum": "^4.0"}}';
+
+        $tokenUser = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Laravel\Sanctum\HasApiTokens;
+
+class User extends Authenticatable
+{
+    use HasApiTokens;
+
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+
+        $keptCastSubclass = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+class MemberAccount extends Account
+{
+    protected $fillable = ['name'];
+}
+PHP;
+
+        $finalUser = str_replace('class User extends', 'final class User extends', self::HASHED_METHOD_MODEL);
+
+        $sanctumGuardConfig = <<<'PHP'
+<?php
+
+return [
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'users'],
+        'sanctum' => ['driver' => 'sanctum', 'provider' => null],
+    ],
+    'providers' => [
+        'users' => ['driver' => 'eloquent', 'model' => App\Models\User::class],
+    ],
+];
+PHP;
+
+        $typedUserController = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+
+class MemberPasswordController
+{
+    public function update($request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        return [
+            'casts() method, static create' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            '$casts property, static create' => [[
+                'app/Models/User.php' => self::HASHED_PROPERTY_MODEL,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'array_merge(parent::casts()), static create' => [[
+                'app/Models/User.php' => self::HASHED_MERGE_MODEL,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'cast declared on a project parent' => [[
+                'app/Models/Account.php' => $inheritedParent,
+                'app/Models/User.php' => $inheritedChild,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'builder chains rooted at the class' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/ProvisionMember.php' => $queryChain,
+            ]],
+            '$request->user() with config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::AUTH_CONFIG,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            '$request->user() without config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'auth()->user() with config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::AUTH_CONFIG,
+                'app/Http/Controllers/Account/CredentialController.php' => $authHelper,
+            ]],
+            'auth()->user() without config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Account/CredentialController.php' => $authHelper,
+            ]],
+            'Auth::user() with config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::AUTH_CONFIG,
+                'app/Http/Controllers/Account/CredentialController.php' => $authFacade,
+            ]],
+            'Auth::user() without config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Account/CredentialController.php' => $authFacade,
+            ]],
+            'parameter type-hinted as the model' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $typedParam,
+            ]],
+            'closure parameter type-hinted as the model' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Support/Resetter.php' => $typedClosure,
+            ]],
+            'array variable passed to create' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/RegisterMember.php' => $arrayVariable,
+            ]],
+            'guard-specific authenticated user' => [[
+                'app/Models/Staff.php' => $staffModel,
+                'config/auth.php' => $guardConfig,
+                'app/Http/Controllers/Staff/CredentialController.php' => $guardedWrites,
+            ]],
+            'request() helper user' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Account/CredentialController.php' => $requestHelper,
+            ]],
+            'arrow function and closure capture of a typed parameter' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Support/Resetter.php' => $nestedFunctions,
+            ]],
+            'parent written as the Eloquent alias' => [[
+                'app/Models/User.php' => $eloquentAlias,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'guard-less user when the framework adds the web guard back' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/Operator.php' => $hashedOperator,
+                'config/auth.php' => $mergedConfig,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'guard-less user when every guard authenticates a hashing model' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/Operator.php' => $hashedOperator,
+                'config/auth.php' => self::TWO_GUARD_AUTH_CONFIG,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'typed parameter whose project subclasses keep the cast' => [[
+                'app/Models/Account.php' => $abstractAccount,
+                'app/Models/MemberAccount.php' => $keptCastSubclass,
+                'app/Actions/Accounts/ChangeAccountSecret.php' => $accountAction,
+            ]],
+            'typed parameter of a final model' => [[
+                'app/Models/User.php' => $finalUser,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+
+class MemberPasswordController
+{
+    public function update($request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP,
+            ]],
+            'Sanctum installed and only the hashing user model issues tokens' => [[
+                'composer.json' => $sanctumComposer,
+                'app/Models/User.php' => $tokenUser,
+                'config/auth.php' => self::AUTH_CONFIG,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'config/auth.php without guards or providers on Laravel 11+' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => "<?php\n\nreturn ['password_timeout' => 3600];\n",
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'sanctum-driver guard with no provider and only the hashing user model issues tokens' => [[
+                'composer.json' => $sanctumComposer,
+                'app/Models/User.php' => $tokenUser,
+                'config/auth.php' => $sanctumGuardConfig,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'an unparseable app file that never names the model' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Support/Draft.php' => "<?php\n\nnamespace App\\Support;\n\nclass Draft {\n",
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $typedUserController,
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider hashedCastWriteProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('hashedCastWriteProvider')]
+    public function test_ignores_raw_password_written_to_a_model_that_casts_it_to_hashed(array $files): void
+    {
+        $this->skipUnlessInstalledLaravelHashes($files);
+
+        $this->assertSame(0, $this->plainTextPasswordIssueCount($files));
+    }
+
+    public function test_keeps_the_finding_where_the_installed_laravel_does_not_hash_the_cast(): void
+    {
+        $version = app()->version();
+
+        if (version_compare($version, '11.0.0', '>=')) {
+            $this->markTestSkipped('Laravel '.$version.' hashes a password cast to hashed through $casts or casts().');
+        }
+
+        $model = version_compare($version, '10.10.0', '<') ? self::HASHED_PROPERTY_MODEL : self::HASHED_METHOD_MODEL;
+
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => $model,
+            'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+        ]));
+    }
+
+    /**
+     * Skips a case whose password the installed Laravel would not hash, where the analyzer
+     * rightly keeps the finding: the hashed cast arrived in Laravel 10.10, and Eloquent reads
+     * a casts() method only from Laravel 11.
+     *
+     * @param  array<string, string>  $files
+     */
+    private function skipUnlessInstalledLaravelHashes(array $files): void
+    {
+        $version = app()->version();
+
+        if (version_compare($version, '10.10.0', '<')) {
+            $this->markTestSkipped('Laravel '.$version.' has no hashed cast.');
+        }
+
+        if (version_compare($version, '11.0.0', '<') && str_contains(implode("\n", $files), 'function casts(')) {
+            $this->markTestSkipped('Laravel '.$version.' does not read a casts() method.');
+        }
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function unprovenHashedCastWriteProvider(): array
+    {
+        $unresolvable = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\Customer;
+
+class RegisterCustomer
+{
+    public function handle(array $fields): void
+    {
+        Customer::create(['password' => $fields['password']]);
+    }
+}
+PHP;
+
+        $queryBuilder = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use Illuminate\Support\Facades\DB;
+
+class ImportMember
+{
+    public function handle(array $fields): void
+    {
+        DB::table('users')->insert(['password' => $fields['password']]);
+    }
+}
+PHP;
+
+        $eloquentBuilderWrites = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class ResetMember
+{
+    public function handle(array $fields): void
+    {
+        User::where('email', $fields['email'])->update(['password' => $fields['password']]);
+    }
+}
+PHP;
+
+        $staticInsert = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class ImportMember
+{
+    public function handle(array $fields): void
+    {
+        User::insert(['password' => $fields['password']]);
+    }
+}
+PHP;
+
+        $untyped = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+class MemberPasswordController
+{
+    public function update($request, $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        $reassigned = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+
+class MemberPasswordController
+{
+    public function update($request, User $member)
+    {
+        $member = $member->replacement;
+        $member->password = $request->password;
+    }
+}
+PHP;
+
+        $relationUser = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+class OrderController
+{
+    public function update($request, $order)
+    {
+        $order->user()->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        $adminModel = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class Admin extends Authenticatable
+{
+}
+PHP;
+
+        $adminConfig = str_replace('App\Models\User::class', 'App\Models\Admin::class', self::AUTH_CONFIG);
+        $dynamicConfig = str_replace("env('AUTH_MODEL', App\Models\User::class)", "config('tenancy.user_model')", self::AUTH_CONFIG);
+
+        $vendorParent = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Vendor\Package\BaseAccount;
+
+class User extends BaseAccount
+{
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+
+        $databaseDriverConfig = str_replace("'driver' => 'eloquent'", "'driver' => 'database'", self::AUTH_CONFIG);
+
+        $adminGuard = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Staff;
+
+class CredentialController
+{
+    public function update($request)
+    {
+        auth('admin')->user()->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        $byReference = <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+
+class Resetter
+{
+    public function reset(User $member, string $password): void
+    {
+        $swap = function () use (&$member) {
+            $member = $member->replacement;
+        };
+        $member->password = $password;
+    }
+}
+PHP;
+
+        $uncapturedClosure = <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+
+class Resetter
+{
+    public function reset(User $member, string $password): void
+    {
+        $later = function ($member) use ($password) {
+            $member->update(['password' => $password]);
+        };
+    }
+}
+PHP;
+
+        $relationCreate = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class AddCredential
+{
+    public function handle(array $fields): void
+    {
+        User::query()->first()->credentials()->create(['password' => $fields['password']]);
+    }
+}
+PHP;
+
+        $setMutator = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = trim($value);
+    }
+}
+PHP;
+
+        $attributeMutator = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class User extends Authenticatable
+{
+    protected $casts = ['password' => 'hashed'];
+
+    protected function password(): Attribute
+    {
+        return Attribute::make(set: fn (string $value) => trim($value));
+    }
+}
+PHP;
+
+        $uncastOperator = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class Operator extends Authenticatable
+{
+}
+PHP;
+
+        $abstractAccount = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+abstract class Account extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+
+        $accountAction = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\Account;
+
+class ChangeAccountSecret
+{
+    public function handle(Account $account, array $input): void
+    {
+        $account->update(['password' => $input['password']]);
+    }
+}
+PHP;
+
+        $sanctumComposer = '{"require": {"php": "^8.2", "laravel/sanctum": "^4.0"}}';
+
+        $tokenUser = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Laravel\Sanctum\HasApiTokens;
+
+class User extends Authenticatable
+{
+    use HasApiTokens;
+
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+
+        $legacyAccount = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+class LegacyAccount extends Account
+{
+    protected function casts(): array
+    {
+        return ['password' => 'string'];
+    }
+}
+PHP;
+
+        $mutatingSubclass = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+class ImportedUser extends User
+{
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+}
+PHP;
+
+        $typedUserAction = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+
+class MemberPasswordController
+{
+    public function update($request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        $tokenClient = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Laravel\Sanctum\HasApiTokens;
+
+class ApiClient extends Authenticatable
+{
+    use HasApiTokens;
+}
+PHP;
+
+        $sanctumGuardConfig = <<<'PHP'
+<?php
+
+return [
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'users'],
+        'sanctum' => ['driver' => 'sanctum', 'provider' => null],
+    ],
+    'providers' => [
+        'users' => ['driver' => 'eloquent', 'model' => App\Models\User::class],
+    ],
+];
+PHP;
+
+        $statefulCustomerConfig = <<<'PHP'
+<?php
+
+return [
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'customers'],
+        'api' => ['driver' => 'sanctum', 'provider' => null],
+    ],
+    'providers' => [
+        'customers' => ['driver' => 'eloquent', 'model' => App\Models\Customer::class],
+    ],
+];
+PHP;
+
+        $uncastCustomer = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class Customer extends Authenticatable
+{
+}
+PHP;
+
+        $apiGuardRequest = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use Illuminate\Http\Request;
+
+class SecretController
+{
+    public function update(Request $request)
+    {
+        $request->user('api')->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        $apiGuardHelper = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Api;
+
+class SecretController
+{
+    public function update($request)
+    {
+        auth('api')->user()->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+        return [
+            'model without the cast' => [[
+                'app/Models/User.php' => self::UNCAST_MODEL,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'cast to encrypted' => [[
+                'app/Models/User.php' => self::ENCRYPTED_MODEL,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'model chain leaves the project' => [[
+                'app/Models/User.php' => $vendorParent,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'unresolvable class' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/RegisterCustomer.php' => $unresolvable,
+            ]],
+            'DB::table()->insert()' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/ImportMember.php' => $queryBuilder,
+            ]],
+            'Eloquent builder update bypasses casts' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/ResetMember.php' => $eloquentBuilderWrites,
+            ]],
+            'static insert bypasses casts' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/ImportMember.php' => $staticInsert,
+            ]],
+            'untyped variable' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $untyped,
+            ]],
+            'typed parameter reassigned' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $reassigned,
+            ]],
+            'user() relation on an untyped model variable' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Admin/OrderController.php' => $relationUser,
+            ]],
+            'config/auth.php names a model without the cast' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/Admin.php' => $adminModel,
+                'config/auth.php' => $adminConfig,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'config/auth.php model not statically resolvable' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => $dynamicConfig,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'config/auth.php provider uses the database driver' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => $databaseDriverConfig,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'non-default guard without config/auth.php' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Staff/CredentialController.php' => $adminGuard,
+            ]],
+            'typed parameter rebound through a by-reference capture' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Support/Resetter.php' => $byReference,
+            ]],
+            'closure parameter shadows the typed parameter' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Support/Resetter.php' => $uncapturedClosure,
+            ]],
+            'relation create on a chain rooted at the class' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Actions/Accounts/AddCredential.php' => $relationCreate,
+            ]],
+            'set mutator runs instead of the cast' => [[
+                'app/Models/User.php' => $setMutator,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'Attribute mutator runs instead of the cast' => [[
+                'app/Models/User.php' => $attributeMutator,
+                'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+            ]],
+            'guard-less user when another guard authenticates a model without the cast' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/Operator.php' => $uncastOperator,
+                'config/auth.php' => self::TWO_GUARD_AUTH_CONFIG,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'typed parameter whose project subclass drops the cast' => [[
+                'app/Models/Account.php' => $abstractAccount,
+                'app/Models/LegacyAccount.php' => $legacyAccount,
+                'app/Actions/Accounts/ChangeAccountSecret.php' => $accountAction,
+            ]],
+            'typed parameter whose project subclass adds a set mutator' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/ImportedUser.php' => $mutatingSubclass,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $typedUserAction,
+            ]],
+            'grandchild of the typed model drops the cast' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/StaffUser.php' => "<?php\n\nnamespace App\\Models;\n\nclass StaffUser extends User\n{\n}\n",
+                'app/Legacy/ContractorAccount.php' => "<?php\n\nnamespace App\\Legacy;\n\nuse App\\Models\\StaffUser as Base;\n\nclass ContractorAccount extends Base\n{\n    protected function casts(): array\n    {\n        return ['password' => 'string'];\n    }\n}\n",
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $typedUserAction,
+            ]],
+            'anonymous class extends the typed model and drops the cast' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Support/LegacyImporter.php' => <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+
+class LegacyImporter
+{
+    public function model(): User
+    {
+        return new class extends User
+        {
+            protected function casts(): array
+            {
+                return ['password' => 'string'];
+            }
+        };
+    }
+}
+PHP,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $typedUserAction,
+            ]],
+            'a project file that may declare a subclass does not parse' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/Broken.php' => "<?php\n\nnamespace App\\Models;\n\nclass Broken extends User {\n",
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => $typedUserAction,
+            ]],
+            'Sanctum token user without the cast' => [[
+                'composer.json' => $sanctumComposer,
+                'app/Models/User.php' => $tokenUser,
+                'app/Models/ApiClient.php' => $tokenClient,
+                'config/auth.php' => self::AUTH_CONFIG,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'sanctum-driver guard with no provider and a token user without the cast' => [[
+                'composer.json' => $sanctumComposer,
+                'app/Models/User.php' => $tokenUser,
+                'app/Models/ApiClient.php' => $tokenClient,
+                'config/auth.php' => $sanctumGuardConfig,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'session guard with no provider' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => str_replace("'driver' => 'sanctum', 'provider' => null", "'driver' => 'session', 'provider' => null", $sanctumGuardConfig),
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'config/auth.php guards not readable' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => "<?php\n\nreturn ['guards' => require __DIR__.'/guards.php'];\n",
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ]],
+            'sanctum-driver guard falls back to a stateful guard without the cast ($request->user)' => [[
+                'composer.json' => $sanctumComposer,
+                'app/Models/User.php' => $tokenUser,
+                'app/Models/Customer.php' => $uncastCustomer,
+                'config/auth.php' => $statefulCustomerConfig,
+                'app/Http/Controllers/Api/SecretController.php' => $apiGuardRequest,
+            ]],
+            'sanctum-driver guard falls back to a stateful guard without the cast (auth helper)' => [[
+                'composer.json' => $sanctumComposer,
+                'app/Models/User.php' => $tokenUser,
+                'app/Models/Customer.php' => $uncastCustomer,
+                'config/auth.php' => $statefulCustomerConfig,
+                'app/Http/Controllers/Api/SecretController.php' => $apiGuardHelper,
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider unprovenHashedCastWriteProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('unprovenHashedCastWriteProvider')]
+    public function test_still_flags_raw_password_when_a_hashed_cast_is_not_proven(array $files): void
+    {
+        $this->assertGreaterThan(0, $this->plainTextPasswordIssueCount($files));
+    }
+
+    public function test_an_unreadable_directory_under_app_keeps_the_typed_parameter_finding_without_erroring(): void
+    {
+        if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+            $this->markTestSkipped('root reads a directory whatever its mode');
+        }
+
+        $dir = $this->createTempDirectory([
+            'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+            'app/Sealed/Hidden.php' => "<?php\n\nnamespace App\\Sealed;\n\nclass Hidden extends \\App\\Models\\User {}\n",
+            'app/Http/Controllers/Admin/MemberPasswordController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+
+class MemberPasswordController
+{
+    public function update($request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP,
+        ]);
+        chmod($dir.'/app/Sealed', 0000);
+
+        try {
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($dir);
+            $analyzer->setPaths(['app']);
+
+            $result = $analyzer->analyze();
+
+            $this->assertFailed($result);
+            $this->assertHasIssueContaining('plain-text password', $result);
+        } finally {
+            chmod($dir.'/app/Sealed', 0755);
+        }
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, array<int, string>}>
+     */
+    public static function excludedDeclarationProvider(): array
+    {
+        return [
+            'excluded token owner without the cast' => [[
+                'composer.json' => '{"require": {"laravel/sanctum": "^4.0"}}',
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Models/ApiClient.php' => <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+use Laravel\Sanctum\HasApiTokens;
+
+class ApiClient extends Model
+{
+    use HasApiTokens;
+}
+PHP,
+                'app/Http/Controllers/Account/PasswordController.php' => self::REQUEST_USER_CONTROLLER,
+            ], ['app/Models/ApiClient.php']],
+            'excluded subclass that drops the cast' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Legacy/LegacyUser.php' => <<<'PHP'
+<?php
+
+namespace App\Legacy;
+
+use App\Models\User;
+
+class LegacyUser extends User
+{
+    protected function casts(): array
+    {
+        return ['password' => 'string'];
+    }
+}
+PHP,
+                'app/Http/Controllers/Admin/MemberPasswordController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+
+class MemberPasswordController
+{
+    public function update(Request $request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP,
+            ], ['app/Legacy/*']],
+        ];
+    }
+
+    /**
+     * Exclude patterns decide where findings are reported, not which classes exist.
+     *
+     * @dataProvider excludedDeclarationProvider
+     *
+     * @param  array<string, string>  $files
+     * @param  array<int, string>  $excludes
+     */
+    #[DataProvider('excludedDeclarationProvider')]
+    public function test_still_flags_raw_password_when_an_excluded_file_declares_an_unproven_model(array $files, array $excludes): void
+    {
+        $this->assertGreaterThan(0, $this->plainTextPasswordIssueCount($files, $excludes));
     }
 }

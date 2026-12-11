@@ -4,18 +4,26 @@ declare(strict_types=1);
 
 namespace ShieldCI\Analyzers\Security;
 
+use PhpParser\NameContext;
 use PhpParser\Node;
+use PhpParser\NodeFinder;
 use ShieldCI\AnalyzersCore\Abstracts\AbstractFileAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
+use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\ConfigFileHelper;
 use ShieldCI\AnalyzersCore\Support\FileParser;
+use ShieldCI\AnalyzersCore\Support\PackageDetector;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\AnalyzersCore\ValueObjects\Location;
 use ShieldCI\Concerns\DetectsLaravelVersion;
+use ShieldCI\Concerns\TracksImportedNames;
+use ShieldCI\Support\ClassHierarchyIndex;
+use ShieldCI\Support\EloquentModelDetector;
+use ShieldCI\Support\ModelCastResolver;
 
 /**
  * Validates password security: hashing configuration AND password policies.
@@ -37,7 +45,7 @@ use ShieldCI\Concerns\DetectsLaravelVersion;
  */
 class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
 {
-    use DetectsLaravelVersion;
+    use DetectsLaravelVersion, TracksImportedNames;
 
     /**
      * Hashing configuration is environment-specific, not applicable in CI.
@@ -50,7 +58,92 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         'updateOrCreate', 'upsert', 'firstOrCreate', 'firstOrNew',
     ];
 
+    /**
+     * Persistence methods that build a model instance, so the model's casts apply, whether
+     * they are called on the model class, a query builder for it or a model instance.
+     *
+     * @var array<int, string>
+     */
+    private const MODEL_BUILDING_METHODS = [
+        'create', 'forceCreate', 'updateOrCreate', 'firstOrCreate', 'firstOrNew',
+    ];
+
+    /**
+     * Persistence methods that apply the model's casts only on a model instance. On a query
+     * builder, update() writes the values to the table as given.
+     *
+     * @var array<int, string>
+     */
+    private const MODEL_INSTANCE_METHODS = ['update', 'fill'];
+
+    /**
+     * Builder methods a chain rooted at the model class may pass through and still build that
+     * model, alongside any where...() or orWhere...() constraint.
+     *
+     * @var array<int, string>
+     */
+    private const MODEL_QUERY_METHODS = [
+        'query', 'newQuery', 'newModelQuery', 'withTrashed', 'onlyTrashed', 'withoutTrashed',
+        'withoutGlobalScope', 'withoutGlobalScopes', 'lockForUpdate', 'sharedLock',
+    ];
+
+    /**
+     * The model Laravel's own config/auth.php authenticates, read when the app has not
+     * published the file.
+     */
+    private const DEFAULT_AUTH_MODEL = 'App\\Models\\User';
+
     private ?bool $projectUsesPasswordsCache = null;
+
+    private ?ModelCastResolver $castResolver = null;
+
+    private ?EloquentModelDetector $modelDetector = null;
+
+    /**
+     * The project's class and trait declarations found so far this run. Only files whose text
+     * names a class being asked about are parsed, so the index grows as receivers need it.
+     */
+    private ?ClassHierarchyIndex $hierarchy = null;
+
+    /** @var array<string, string> folded key => the name as declared */
+    private array $declaredNames = [];
+
+    /** @var array<string, bool> folded key => whether the declaration is a class */
+    private array $declaredClasses = [];
+
+    /** @var list<string>|false|null the files a declaration may live in, false when a directory could not be read */
+    private array|false|null $discoveryFiles = null;
+
+    /** @var array<string, true> files already parsed into the index */
+    private array $indexedFiles = [];
+
+    /** @var array<string, true> lower-cased short names whose mentions have been looked for */
+    private array $searchedNames = [];
+
+    /** Whether a file that may declare a searched-for class could not be read or parsed. */
+    private bool $discoveryIncomplete = false;
+
+    private ?bool $usesSanctum = null;
+
+    /** @var array<string, bool> lower-cased model FQN => whether it casts password to hashed */
+    private array $hashedPasswordModels = [];
+
+    /** @var array<string, list<string>|null> guard name ('' for every guard) => the models it authenticates */
+    private array $authModels = [];
+
+    /** @var array{Node\Expr\Array_|null, array<Node>}|false|null config/auth.php's array and AST, false when unpublished */
+    private array|false|null $authConfig = null;
+
+    /** @var \WeakMap<Node, list<array{int, int, NameContext}>>|null file root => [start, end, imports] per statement */
+    private ?\WeakMap $importScopes = null;
+
+    /** @var array<string, bool> "spl_object_id(function):name" => whether the function rebinds the variable */
+    private array $rebindings = [];
+
+    /** @var array<int, Node\FunctionLike> spl_object_id(node) => innermost enclosing function */
+    private array $enclosingFunctions = [];
+
+    private ?Node $enclosingFunctionsRoot = null;
 
     public function __construct(
         private ParserInterface $parser
@@ -94,6 +187,23 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
     protected function runAnalysis(): ResultInterface
     {
         $this->projectUsesPasswordsCache = null;
+        $this->castResolver = null;
+        $this->modelDetector = null;
+        $this->hierarchy = null;
+        $this->declaredNames = [];
+        $this->declaredClasses = [];
+        $this->discoveryFiles = null;
+        $this->indexedFiles = [];
+        $this->searchedNames = [];
+        $this->discoveryIncomplete = false;
+        $this->usesSanctum = null;
+        $this->hashedPasswordModels = [];
+        $this->authModels = [];
+        $this->authConfig = null;
+        $this->importScopes = null;
+        $this->rebindings = [];
+        $this->enclosingFunctions = [];
+        $this->enclosingFunctionsRoot = null;
         $issues = [];
 
         $this->checkHashingConfig($issues);
@@ -629,6 +739,11 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
+            if ($assign->var instanceof Node\Expr\PropertyFetch
+                && $this->modelsHashPassword($this->instanceModels($assign->var->var, $ast))) {
+                continue;
+            }
+
             $issues[] = $this->createIssueWithSnippet(
                 message: 'Potential plain-text password storage detected',
                 filePath: $file,
@@ -665,7 +780,13 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
+            $before = count($issues);
             $this->checkArgsForPlaintextPassword($file, $call->args, $call->getStartLine(), $hasherVars, $plaintextVars, $taintedVars, $issues);
+
+            // The receiver is resolved only for a call that would be reported.
+            if (count($issues) > $before && $this->modelsHashPassword($this->methodCallModels($call, $call->name->name, $ast))) {
+                array_splice($issues, $before);
+            }
         }
 
         /** @var array<Node\Expr\StaticCall> $staticCalls */
@@ -681,8 +802,1267 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
+            $before = count($issues);
             $this->checkArgsForPlaintextPassword($file, $call->args, $call->getStartLine(), $hasherVars, $plaintextVars, $taintedVars, $issues);
+
+            if (count($issues) > $before
+                && in_array($call->name->name, self::MODEL_BUILDING_METHODS, true)
+                && $call->class instanceof Node\Name
+                && $this->modelsHashPassword($this->listOf($this->classModel($call->class, $ast)))) {
+                array_splice($issues, $before);
+            }
         }
+    }
+
+    /**
+     * Whether a password written through a receiver is hashed whichever of its possible models
+     * it lands in. Null, or no models, is a receiver that could not be resolved, and keeps the
+     * finding.
+     *
+     * @param  list<string>|null  $models
+     */
+    private function modelsHashPassword(?array $models): bool
+    {
+        if ($models === null || $models === []) {
+            return false;
+        }
+
+        foreach ($models as $model) {
+            if (! $this->modelHashesPassword($model)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    private function listOf(?string $model): ?array
+    {
+        return $model === null ? null : [$model];
+    }
+
+    /**
+     * Whether a password written to $modelFqn is hashed by the model itself: the class is a
+     * project model whose casts provably map `password` to `hashed`, so Eloquent hashes the
+     * value in setAttribute() before it is stored, and neither it nor a project parent declares
+     * a set mutator for `password`, which setAttribute() runs instead of the cast.
+     *
+     * Laravel added the hashed cast in 10.10.0. Before it, `hashed` is an unknown cast type and
+     * the value is stored as given.
+     */
+    private function modelHashesPassword(string $modelFqn): bool
+    {
+        if (version_compare(app()->version(), '10.10.0', '<')) {
+            return false;
+        }
+
+        $key = strtolower($modelFqn);
+
+        if (! array_key_exists($key, $this->hashedPasswordModels)) {
+            $resolver = $this->castResolver();
+            $cast = $resolver?->castFor($modelFqn, 'password', $this->getBasePath(), $this->isLaravel11OrNewer());
+            $this->hashedPasswordModels[$key] = $cast !== null && strtolower(trim($cast)) === 'hashed'
+                && $resolver?->declaresSetMutator($modelFqn, 'password', $this->getBasePath()) === false;
+        }
+
+        return $this->hashedPasswordModels[$key];
+    }
+
+    /**
+     * The resolver needs the concrete parser to locate project classes, so a parser behind
+     * any other implementation of the interface proves no cast and every finding stays.
+     */
+    private function castResolver(): ?ModelCastResolver
+    {
+        $detector = $this->modelDetector();
+
+        if ($this->castResolver === null && $detector !== null) {
+            $this->castResolver = new ModelCastResolver($detector);
+        }
+
+        return $this->castResolver;
+    }
+
+    private function modelDetector(): ?EloquentModelDetector
+    {
+        if ($this->modelDetector === null && $this->parser instanceof AstParser) {
+            $this->modelDetector = new EloquentModelDetector($this->parser);
+        }
+
+        return $this->modelDetector;
+    }
+
+    /**
+     * The models a variable typed as $fqn may hold: the class itself, and, unless it is final,
+     * every project class extending it, any of which may override its casts or add a mutator.
+     * Null when the project's classes could not all be read.
+     *
+     * @return list<string>|null
+     */
+    private function typedModels(string $fqn): ?array
+    {
+        $declaration = $this->modelDetector()?->findProjectClass($fqn, $this->getBasePath());
+
+        if ($declaration !== null && $declaration[0]->isFinal()) {
+            return [$fqn];
+        }
+
+        $models = $this->projectDescendants($fqn);
+
+        return $models === null ? null : [$fqn, ...$models];
+    }
+
+    /**
+     * The project classes that extend $fqn, or use it as a trait, directly or through other
+     * project classes and traits, as declared. Null when a file that may declare one could not
+     * be read.
+     *
+     * @return list<string>|null
+     */
+    private function projectDescendants(string $fqn): ?array
+    {
+        $hierarchy = $this->discoverDescendants($fqn);
+        if ($hierarchy === null) {
+            return null;
+        }
+
+        $descendants = [];
+
+        foreach (array_keys($hierarchy->descendantsOf($fqn)) as $key) {
+            if ($this->declaredClasses[$key] ?? false) {
+                $descendants[] = $this->declaredNames[$key];
+            }
+        }
+
+        return $descendants;
+    }
+
+    /**
+     * Index every declaration that may descend from $fqn. A declaration names its parent or
+     * trait in its file's text, under an alias only after naming it in the `use` line, so only
+     * files mentioning a searched-for short name, as a whole word and without regard to case,
+     * are parsed. Each descendant found adds its own short name to the search, until a pass
+     * finds nothing new, so grandchildren are reached too. An anonymous class is indexed under
+     * a name no class can have, so a hierarchy holding one proves nothing about its parent.
+     */
+    private function discoverDescendants(string $fqn): ?ClassHierarchyIndex
+    {
+        $files = $this->discoveryFiles();
+        $hierarchy = $this->hierarchy ??= new ClassHierarchyIndex;
+
+        if ($files === false || $this->discoveryIncomplete) {
+            return null;
+        }
+
+        $pending = [$this->shortClassName($fqn)];
+
+        while ($pending !== []) {
+            $names = [];
+            foreach ($pending as $name) {
+                $folded = strtolower($name);
+                if ($name !== '' && ! isset($this->searchedNames[$folded])) {
+                    $this->searchedNames[$folded] = true;
+                    $names[] = preg_quote($name, '/');
+                }
+            }
+
+            if ($names === []) {
+                break;
+            }
+
+            $mentions = '/\b(?:'.implode('|', $names).')\b/i';
+            $pending = [];
+
+            foreach ($files as $file) {
+                if (isset($this->indexedFiles[$file])) {
+                    continue;
+                }
+
+                $content = FileParser::readFile($file);
+                if ($content === null) {
+                    $this->discoveryIncomplete = true;
+
+                    return null;
+                }
+
+                if (preg_match($mentions, $content) !== 1) {
+                    continue;
+                }
+
+                $this->indexedFiles[$file] = true;
+
+                if (! $this->indexDeclarations($file, $hierarchy)) {
+                    $this->discoveryIncomplete = true;
+
+                    return null;
+                }
+            }
+
+            // Only a declaration that descends from $fqn can have descendants of its own that
+            // matter, so only its name widens the next pass.
+            foreach (array_keys($hierarchy->descendantsOf($fqn)) as $key) {
+                $pending[] = $this->shortClassName($this->declaredNames[$key]);
+            }
+        }
+
+        return $hierarchy;
+    }
+
+    /**
+     * Record a file's class and trait declarations: each one's parent and the traits it uses,
+     * resolved through the imports in effect where it is declared. False when the file does
+     * not parse.
+     */
+    private function indexDeclarations(string $file, ClassHierarchyIndex $hierarchy): bool
+    {
+        $ast = $this->parser->parseFile($file);
+        if ($ast === []) {
+            return false;
+        }
+
+        /** @var array<Node\Stmt\ClassLike> $declarations */
+        $declarations = $this->parser->findNodes($ast, Node\Stmt\ClassLike::class);
+
+        foreach ($declarations as $declaration) {
+            if (! $declaration instanceof Node\Stmt\Class_ && ! $declaration instanceof Node\Stmt\Trait_) {
+                continue;
+            }
+
+            $this->startTrackingImports();
+            $this->trackImportsUntil($ast, $declaration);
+            $fqn = $this->declarationFqn($declaration) ?? 'class@anonymous '.$file.':'.$declaration->getStartLine();
+
+            $parent = $declaration instanceof Node\Stmt\Class_ && $declaration->extends !== null
+                ? $this->classModel($declaration->extends, $ast)
+                : null;
+
+            $traits = [];
+            foreach ($declaration->getTraitUses() as $use) {
+                foreach ($use->traits as $trait) {
+                    $traits[] = $this->classModel($trait, $ast) ?? $trait->toString();
+                }
+            }
+
+            $key = $hierarchy->record($fqn, $parent, $traits);
+            $this->declaredNames[$key] = $fqn;
+            $this->declaredClasses[$key] = $declaration instanceof Node\Stmt\Class_;
+        }
+
+        return true;
+    }
+
+    private function shortClassName(string $fqn): string
+    {
+        $position = strrpos($fqn, '\\');
+
+        return $position === false ? $fqn : substr($fqn, $position + 1);
+    }
+
+    /**
+     * The files a project declaration may live in: the analyzed files, and every PHP file
+     * under app/, where project models live whatever paths the analysis is scoped to. app/ is
+     * walked without the exclude patterns, which decide where findings are reported, not which
+     * classes exist. False when a walk had to skip a directory it could not read, since a
+     * class declared there would go unseen.
+     *
+     * @return list<string>|false
+     */
+    private function discoveryFiles(): array|false
+    {
+        if ($this->discoveryFiles !== null) {
+            return $this->discoveryFiles;
+        }
+
+        $files = [];
+
+        foreach ($this->getPhpFiles() as $file) {
+            $files[realpath($file) ?: $file] = $file;
+        }
+
+        if ($this->getUnreadablePaths() !== []) {
+            return $this->discoveryFiles = false;
+        }
+
+        // A clone walks app/ with this analyzer's base path, without disturbing the paths
+        // and exclude patterns this one analyzes with.
+        $appWalker = clone $this;
+        $appWalker->setPaths(['app']);
+        $appWalker->setExcludePatterns([]);
+
+        foreach ($appWalker->getPhpFiles() as $file) {
+            $files[realpath($file) ?: $file] ??= $file;
+        }
+
+        if ($appWalker->getUnreadablePaths() !== []) {
+            return $this->discoveryFiles = false;
+        }
+
+        return $this->discoveryFiles = array_values($files);
+    }
+
+    /**
+     * Whether the app requires laravel/sanctum, read from composer.lock or composer.json.
+     */
+    private function usesSanctum(): bool
+    {
+        if ($this->usesSanctum !== null) {
+            return $this->usesSanctum;
+        }
+
+        if (PackageDetector::hasSanctum($this->getBasePath())) {
+            return $this->usesSanctum = true;
+        }
+
+        $content = FileParser::readFile(rtrim($this->getBasePath(), '/').'/composer.json');
+        $json = $content === null ? null : json_decode($content, true);
+
+        if (! is_array($json)) {
+            return $this->usesSanctum = false;
+        }
+
+        foreach (['require', 'require-dev'] as $section) {
+            if (is_array($json[$section] ?? null) && array_key_exists('laravel/sanctum', $json[$section])) {
+                return $this->usesSanctum = true;
+            }
+        }
+
+        return $this->usesSanctum = false;
+    }
+
+    /**
+     * The models a persistence method call may write through, or null when they cannot be
+     * proven.
+     *
+     * The model-building methods apply the casts on a model instance or on a query rooted at
+     * the model class. update() and fill() apply them only on a model instance, since update()
+     * on a query writes the values to the table as given.
+     *
+     * @param  array<Node>  $ast
+     * @return list<string>|null
+     */
+    private function methodCallModels(Node\Expr\MethodCall $call, string $method, array $ast): ?array
+    {
+        if (in_array($method, self::MODEL_BUILDING_METHODS, true)) {
+            return $this->instanceModels($call->var, $ast) ?? $this->listOf($this->queryRootModel($call->var, $ast));
+        }
+
+        if (in_array($method, self::MODEL_INSTANCE_METHODS, true)) {
+            return $this->instanceModels($call->var, $ast);
+        }
+
+        return null;
+    }
+
+    /**
+     * The model class a query chain such as `Model::query()` or `Model::where(...)` is rooted
+     * at. Every link has to be a query method, so that no relation or other call can hand the
+     * chain to a different model.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function queryRootModel(Node\Expr $expr, array $ast): ?string
+    {
+        while ($expr instanceof Node\Expr\MethodCall) {
+            if (! $expr->name instanceof Node\Identifier || ! $this->isModelQueryMethod($expr->name->name)) {
+                return null;
+            }
+
+            $expr = $expr->var;
+        }
+
+        if (! $expr instanceof Node\Expr\StaticCall
+            || ! $expr->name instanceof Node\Identifier
+            || ! $this->isModelQueryMethod($expr->name->name)
+            || ! $expr->class instanceof Node\Name) {
+            return null;
+        }
+
+        return $this->classModel($expr->class, $ast);
+    }
+
+    private function isModelQueryMethod(string $method): bool
+    {
+        return in_array($method, self::MODEL_QUERY_METHODS, true)
+            || preg_match('/^(?:orW|w)here(?:[A-Z]|$)/', $method) === 1;
+    }
+
+    /**
+     * The fully qualified class a name written in the file resolves to, through the
+     * namespace and imports in effect where it is written. Null for self, static and parent,
+     * which name a class the call site does not show.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function classModel(Node\Name $name, array $ast): ?string
+    {
+        if ($name->isSpecialClassName()) {
+            return null;
+        }
+
+        $imports = $this->importsAt($name, $ast);
+
+        if ($imports === null) {
+            $this->startTrackingImports();
+            $this->trackImportsUntil($ast, $name);
+            $imports = $this->importedNames;
+        }
+
+        return ltrim($imports->getResolvedClassName($name)->toString(), '\\');
+    }
+
+    /**
+     * The imports in effect at $node, read off a table built once per file: the state
+     * trackImportsUntil() reaches at each top-level or namespace-level statement, in the order
+     * the file writes them, so a `use` applies only from its own position on. The statement
+     * holding $node is found by file position. Null when the node carries no position.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function importsAt(Node $node, array $ast): ?NameContext
+    {
+        $root = $ast[0] ?? null;
+        $position = $node->getStartFilePos();
+
+        if ($root === null || $position < 0) {
+            return null;
+        }
+
+        $cache = $this->importScopes ??= new \WeakMap;
+
+        if (! isset($cache[$root])) {
+            $this->startTrackingImports();
+            $built = [];
+            $this->collectImportScopes($ast, $built);
+            $cache[$root] = $built;
+        }
+
+        $scopes = $cache[$root];
+        $low = 0;
+        $high = count($scopes) - 1;
+
+        while ($low <= $high) {
+            $middle = intdiv($low + $high, 2);
+            [$start, $end, $imports] = $scopes[$middle];
+
+            if ($position < $start) {
+                $high = $middle - 1;
+            } elseif ($position > $end) {
+                $low = $middle + 1;
+            } else {
+                return $imports;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  array<Node>  $stmts
+     * @param  list<array{int, int, NameContext}>  $scopes
+     */
+    private function collectImportScopes(array $stmts, array &$scopes): void
+    {
+        foreach ($stmts as $stmt) {
+            $this->trackImports($stmt);
+
+            if ($stmt instanceof Node\Stmt\Namespace_) {
+                $this->collectImportScopes($stmt->stmts, $scopes);
+
+                continue;
+            }
+
+            $scopes[] = [$stmt->getStartFilePos(), $stmt->getEndFilePos(), clone $this->importedNames];
+        }
+    }
+
+    /**
+     * The model class of an expression known to hold a model instance: a variable whose
+     * enclosing function declares it as a parameter typed with the class, or the
+     * authenticated user. No other inference is attempted.
+     *
+     * @param  array<Node>  $ast
+     * @return list<string>|null
+     */
+    private function instanceModels(Node\Expr $expr, array $ast): ?array
+    {
+        if ($expr instanceof Node\Expr\Variable) {
+            $type = $this->parameterTypeFqn($expr, $ast);
+
+            return $type === null ? null : $this->typedModels($type);
+        }
+
+        return $this->authenticatedUserModels($expr, $ast);
+    }
+
+    /**
+     * The models `$request->user()`, `request()->user()`, `auth()->user()`, `Auth::user()` or
+     * their guard forms may return: the model of the named guard's user provider in
+     * config/auth.php, or, with no guard named, the models of every guard's provider, since
+     * the auth middleware makes whichever guard it authenticated with the default.
+     *
+     * @param  array<Node>  $ast
+     * @return list<string>|null
+     */
+    private function authenticatedUserModels(Node\Expr $expr, array $ast): ?array
+    {
+        if ($expr instanceof Node\Expr\StaticCall) {
+            return $expr->name instanceof Node\Identifier
+                && $expr->name->name === 'user'
+                && $expr->args === []
+                && $this->isAuthFacade($expr->class, $ast)
+                    ? $this->authModelsFor(null)
+                    : null;
+        }
+
+        if (! $expr instanceof Node\Expr\MethodCall
+            || ! $expr->name instanceof Node\Identifier
+            || $expr->name->name !== 'user') {
+            return null;
+        }
+
+        $source = $expr->var;
+
+        // $request->user() and request()->user(), with an optional guard argument.
+        if ($this->isRequestExpression($source, $ast)) {
+            $guard = $this->guardArgument($expr->args);
+
+            return $guard === false ? null : $this->authModelsFor($guard);
+        }
+
+        if ($expr->args !== []) {
+            return null;
+        }
+
+        // auth()->user() and auth('admin')->user()
+        if ($source instanceof Node\Expr\FuncCall && $this->isFunctionNamed($source, 'auth')) {
+            $guard = $this->guardArgument($source->args);
+
+            return $guard === false ? null : $this->authModelsFor($guard);
+        }
+
+        // auth()->guard('admin')->user() and Auth::guard('admin')->user()
+        $guarded = ($source instanceof Node\Expr\MethodCall
+                && $source->var instanceof Node\Expr\FuncCall
+                && $this->isFunctionNamed($source->var, 'auth')
+                && $source->var->args === [])
+            || ($source instanceof Node\Expr\StaticCall && $this->isAuthFacade($source->class, $ast));
+
+        if ($guarded
+            && ($source instanceof Node\Expr\MethodCall || $source instanceof Node\Expr\StaticCall)
+            && $source->name instanceof Node\Identifier
+            && $source->name->name === 'guard') {
+            $guard = $this->guardArgument($source->args);
+
+            return $guard === false ? null : $this->authModelsFor($guard);
+        }
+
+        return null;
+    }
+
+    /**
+     * The guard a call names: null for none, the name for one string literal, false for
+     * anything else.
+     *
+     * @param  array<Node>  $args  Raw argument list; only plain Args carry a value.
+     */
+    private function guardArgument(array $args): string|false|null
+    {
+        if ($args === []) {
+            return null;
+        }
+
+        $first = $args[0] ?? null;
+
+        if (count($args) === 1 && $first instanceof Node\Arg && ! $first->unpack && $first->value instanceof Node\Scalar\String_) {
+            return $first->value->value;
+        }
+
+        return false;
+    }
+
+    private function isFunctionNamed(Node\Expr\FuncCall $call, string $name): bool
+    {
+        return $call->name instanceof Node\Name && $call->name->toLowerString() === $name;
+    }
+
+    /**
+     * @param  array<Node>  $ast
+     */
+    private function isAuthFacade(Node\Expr|Node\Name $class, array $ast): bool
+    {
+        if (! $class instanceof Node\Name) {
+            return false;
+        }
+
+        return in_array($this->classModel($class, $ast), ['Illuminate\\Support\\Facades\\Auth', 'Auth'], true);
+    }
+
+    /**
+     * An expression holding the HTTP request: request(), a variable named $request, or a
+     * parameter typed as Illuminate\Http\Request or a form request class.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function isRequestExpression(Node\Expr $expr, array $ast): bool
+    {
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $this->isFunctionNamed($expr, 'request') && $expr->args === [];
+        }
+
+        if (! $expr instanceof Node\Expr\Variable || ! is_string($expr->name)) {
+            return false;
+        }
+
+        if ($expr->name === 'request') {
+            return true;
+        }
+
+        $type = $this->parameterTypeFqn($expr, $ast);
+
+        return $type !== null && str_ends_with($type, 'Request');
+    }
+
+    /**
+     * The class a variable's enclosing function types it as, when the variable is that
+     * function's parameter, or a closure's captured or an arrow function's inherited copy of
+     * one, and nothing in the declaring function assigns to it again.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function parameterTypeFqn(Node\Expr\Variable $variable, array $ast): ?string
+    {
+        $name = $variable->name;
+        if (! is_string($name)) {
+            return null;
+        }
+
+        $scope = $this->enclosingFunction($variable, $ast);
+
+        while ($scope !== null) {
+            foreach ($scope->getParams() as $param) {
+                if (! $param->var instanceof Node\Expr\Variable || $param->var->name !== $name) {
+                    continue;
+                }
+
+                $type = $param->type instanceof Node\NullableType ? $param->type->type : $param->type;
+
+                if ($param->variadic || $param->byRef || ! $type instanceof Node\Name || $this->assignsVariable($scope, $name)) {
+                    return null;
+                }
+
+                return $this->classModel($type, $ast);
+            }
+
+            if ($scope instanceof Node\Expr\ArrowFunction || ($scope instanceof Node\Expr\Closure && $this->capturesByValue($scope, $name))) {
+                if ($this->assignsVariable($scope, $name)) {
+                    return null;
+                }
+
+                $scope = $this->enclosingFunction($scope, $ast);
+
+                continue;
+            }
+
+            return null;
+        }
+
+        return null;
+    }
+
+    private function capturesByValue(Node\Expr\Closure $closure, string $name): bool
+    {
+        foreach ($closure->uses as $use) {
+            if ($use->var->name === $name) {
+                return ! $use->byRef;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether anything in a function, nested closures included, may give the variable another
+     * value: an assignment, a foreach or catch binding, a by-reference capture, or a global
+     * or static declaration.
+     */
+    private function assignsVariable(Node\FunctionLike $scope, string $name): bool
+    {
+        $key = spl_object_id($scope).':'.$name;
+
+        return $this->rebindings[$key] ??= $this->findsRebinding($scope, $name);
+    }
+
+    private function findsRebinding(Node\FunctionLike $scope, string $name): bool
+    {
+        $writes = (new NodeFinder)->findFirst($scope->getStmts() ?? [], function (Node $node) use ($name): bool {
+            if ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignRef || $node instanceof Node\Expr\AssignOp) {
+                return $this->bindsVariable($node->var, $name);
+            }
+
+            if ($node instanceof Node\Stmt\Foreach_) {
+                return $this->bindsVariable($node->valueVar, $name)
+                    || ($node->keyVar !== null && $this->bindsVariable($node->keyVar, $name));
+            }
+
+            if ($node instanceof Node\Stmt\Catch_) {
+                return $node->var !== null && $node->var->name === $name;
+            }
+
+            if ($node instanceof Node\ClosureUse) {
+                return $node->byRef && $node->var->name === $name;
+            }
+
+            if ($node instanceof Node\Stmt\Global_) {
+                foreach ($node->vars as $var) {
+                    if ($this->bindsVariable($var, $name)) {
+                        return true;
+                    }
+                }
+            }
+
+            if ($node instanceof Node\StaticVar) {
+                return $node->var->name === $name;
+            }
+
+            return false;
+        });
+
+        return $writes !== null;
+    }
+
+    /**
+     * Whether an assignment target binds the variable itself, directly or as an element of a
+     * destructuring list. Writing to its property or offset leaves the variable bound to the
+     * same value.
+     */
+    private function bindsVariable(Node $target, string $name): bool
+    {
+        if ($target instanceof Node\Expr\Variable) {
+            return $target->name === $name;
+        }
+
+        if ($target instanceof Node\Expr\List_ || $target instanceof Node\Expr\Array_) {
+            foreach ($target->items as $item) {
+                if ($item instanceof Node\Expr\ArrayItem && $this->bindsVariable($item->value, $name)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The innermost function, method, closure or arrow function whose body holds $node.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function enclosingFunction(Node $node, array $ast): ?Node\FunctionLike
+    {
+        $root = $ast[0] ?? null;
+
+        if ($root !== $this->enclosingFunctionsRoot) {
+            $this->enclosingFunctionsRoot = $root;
+            $this->enclosingFunctions = [];
+            $this->rebindings = [];
+
+            // findNodes() lists an outer function before the functions inside it, so an inner
+            // function overwrites its outer one for the nodes they share.
+            /** @var array<Node\FunctionLike> $functions */
+            $functions = $this->parser->findNodes($ast, Node\FunctionLike::class);
+            $finder = new NodeFinder;
+
+            foreach ($functions as $function) {
+                foreach ($finder->find($function->getStmts() ?? [], static fn (): bool => true) as $inner) {
+                    $this->enclosingFunctions[spl_object_id($inner)] = $function;
+                }
+            }
+        }
+
+        return $this->enclosingFunctions[spl_object_id($node)] ?? null;
+    }
+
+    /**
+     * The models a guard authenticates, read from config/auth.php: the guard's provider must use
+     * the eloquent driver and name its model as a class constant, a string, or env() with one of
+     * those as the default. With no guard named, every guard is read, and one that cannot be
+     * read proves nothing. Without a published config/auth.php, Laravel's own applies, whose
+     * only guard, `web`, authenticates App\Models\User.
+     *
+     * @return list<string>|null
+     */
+    private function authModelsFor(?string $guard): ?array
+    {
+        $key = $guard ?? '';
+
+        if (! array_key_exists($key, $this->authModels)) {
+            $this->authModels[$key] = $this->readAuthModels($guard);
+        }
+
+        return $this->authModels[$key];
+    }
+
+    /**
+     * The configured models, plus, when the app requires Sanctum and no guard is named,
+     * whatever Sanctum's own guard authenticates, since `auth:sanctum` makes it the default.
+     * Sanctum registers a `sanctum` guard at runtime when config/auth.php declares none, so
+     * that name is read as Sanctum's guard too.
+     *
+     * @return list<string>|null
+     */
+    private function readAuthModels(?string $guard): ?array
+    {
+        if (! $this->usesSanctum()) {
+            return $this->configuredAuthModels($guard);
+        }
+
+        if ($guard === 'sanctum' && ! $this->declaresGuard('sanctum')) {
+            return $this->sanctumGuardModels(null, true);
+        }
+
+        $models = $this->configuredAuthModels($guard);
+
+        if ($guard !== null) {
+            return $models;
+        }
+
+        $sanctum = $this->sanctumGuardModels(null, true);
+
+        if ($models === null || $sanctum === null) {
+            return null;
+        }
+
+        return array_values(array_unique([...$models, ...$sanctum]));
+    }
+
+    private function declaresGuard(string $guard): bool
+    {
+        $config = $this->authConfig();
+
+        return $config !== false && array_key_exists($guard, $this->guardEntries($config[0]) ?? []);
+    }
+
+    /**
+     * The models a guard on Sanctum's driver may return. It first tries the stateful guards
+     * config/sanctum.php names, `web` by default, then authenticates a token's owner, any
+     * project class using Laravel\Sanctum\HasApiTokens, through the guard's provider's model
+     * when it names one.
+     *
+     * @return list<string>|null
+     */
+    private function sanctumGuardModels(?string $provider, bool $withStatefulGuards): ?array
+    {
+        $models = $this->projectDescendants('Laravel\\Sanctum\\HasApiTokens');
+        if ($models === null) {
+            return null;
+        }
+
+        if ($withStatefulGuards) {
+            $stateful = $this->sanctumStatefulGuards();
+            if ($stateful === null) {
+                return null;
+            }
+
+            foreach ($stateful as $guard) {
+                $guardModels = $this->configuredAuthModels($guard, false);
+                if ($guardModels === null) {
+                    return null;
+                }
+
+                $models = [...$models, ...$guardModels];
+            }
+        }
+
+        if ($provider !== null) {
+            $config = $this->authConfig();
+            $model = $config === false ? null : $this->providerModel($provider, $config);
+
+            if ($model === null) {
+                return null;
+            }
+
+            $models[] = $model;
+        }
+
+        return array_values(array_unique($models));
+    }
+
+    /**
+     * The guards config/sanctum.php's `guard` key names, `web` when the file or the key is
+     * absent, as Sanctum's own default. Null when the value cannot be read.
+     *
+     * @return list<string>|null
+     */
+    private function sanctumStatefulGuards(): ?array
+    {
+        $configPath = ConfigFileHelper::getConfigPath(
+            $this->getBasePath(),
+            'sanctum.php',
+            fn ($file) => function_exists('config_path') ? config_path($file) : null
+        );
+
+        if (! file_exists($configPath)) {
+            return ['web'];
+        }
+
+        $config = null;
+        foreach ($this->parser->parseFile($configPath) as $stmt) {
+            if ($stmt instanceof Node\Stmt\Return_ && $stmt->expr instanceof Node\Expr\Array_) {
+                $config = $stmt->expr;
+            }
+        }
+
+        $keys = $this->configKeys($config);
+        if ($keys === null) {
+            return null;
+        }
+
+        if (! in_array('guard', $keys, true)) {
+            return ['web'];
+        }
+
+        $value = $this->configItem($config, 'guard');
+        $single = $this->configString($value);
+
+        if ($single !== null) {
+            return [$single];
+        }
+
+        if (! $value instanceof Node\Expr\Array_) {
+            return null;
+        }
+
+        $guards = [];
+
+        foreach ($value->items as $item) {
+            if (! $item instanceof Node\Expr\ArrayItem) {
+                continue;
+            }
+
+            $guard = $item->unpack || $item->key !== null ? null : $this->configString($item->value);
+            if ($guard === null) {
+                return null;
+            }
+
+            $guards[] = $guard;
+        }
+
+        return $guards;
+    }
+
+    /**
+     * The models the given guard, or every guard, authenticates per config/auth.php. A guard
+     * on Sanctum's driver contributes what sanctumGuardModels() reads, its stateful guards
+     * included unless this is already the lookup of one.
+     *
+     * @return list<string>|null
+     */
+    private function configuredAuthModels(?string $guard, bool $withStatefulGuards = true): ?array
+    {
+        $config = $this->authConfig();
+
+        if ($config === false) {
+            return $guard === null || $guard === 'web' ? [self::DEFAULT_AUTH_MODEL] : null;
+        }
+
+        $guards = $this->guardEntries($config[0]);
+        if ($guards === null) {
+            return null;
+        }
+
+        if ($guard !== null) {
+            if (! array_key_exists($guard, $guards)) {
+                return null;
+            }
+
+            $guards = [$guard => $guards[$guard]];
+        }
+
+        $models = [];
+
+        foreach ($guards as ['driver' => $driver, 'provider' => $provider]) {
+            if ($provider === false) {
+                return null;
+            }
+
+            if ($driver === 'sanctum') {
+                $sanctum = $this->sanctumGuardModels($provider, $withStatefulGuards);
+                if ($sanctum === null) {
+                    return null;
+                }
+
+                $models = [...$models, ...$sanctum];
+
+                continue;
+            }
+
+            $model = $provider === null ? null : $this->providerModel($provider, $config);
+            if ($model === null) {
+                return null;
+            }
+
+            $models[] = $model;
+        }
+
+        return $models === [] ? null : array_values(array_unique($models));
+    }
+
+    /**
+     * The driver and provider of each guard in config/auth.php. A provider is false when it
+     * cannot be read and null when the guard names none. Laravel 11 and later merge the
+     * framework's own guards into the published ones, so `web` on the `users` provider is
+     * added when the file leaves it out, guards key and all. Null when the guards cannot be
+     * listed.
+     *
+     * @return array<string, array{driver: string|null, provider: string|false|null}>|null
+     */
+    private function guardEntries(?Node\Expr\Array_ $config): ?array
+    {
+        $keys = $this->configKeys($config);
+        if ($keys === null) {
+            return null;
+        }
+
+        $entries = [];
+
+        if (in_array('guards', $keys, true)) {
+            $guards = $this->configItem($config, 'guards');
+            if (! $guards instanceof Node\Expr\Array_) {
+                return null;
+            }
+
+            foreach ($guards->items as $item) {
+                if (! $item instanceof Node\Expr\ArrayItem) {
+                    continue;
+                }
+
+                if ($item->unpack || ! $item->key instanceof Node\Scalar\String_) {
+                    return null;
+                }
+
+                $entries[$item->key->value] = [
+                    'driver' => $this->configString($this->configItem($item->value, 'driver')),
+                    'provider' => $this->guardProvider($item->value),
+                ];
+            }
+        } elseif (! $this->isLaravel11OrNewer()) {
+            return null;
+        }
+
+        if ($this->isLaravel11OrNewer() && ! array_key_exists('web', $entries)) {
+            $entries['web'] = ['driver' => 'session', 'provider' => 'users'];
+        }
+
+        return $entries;
+    }
+
+    /**
+     * The provider a guard's config names: null for none, written as null or left out, and
+     * false for one that cannot be read.
+     */
+    private function guardProvider(Node\Expr $guard): string|false|null
+    {
+        $keys = $this->configKeys($guard);
+        if ($keys === null) {
+            return false;
+        }
+
+        if (! in_array('provider', $keys, true)) {
+            return null;
+        }
+
+        $provider = $this->configItem($guard, 'provider');
+
+        if ($provider instanceof Node\Expr\ConstFetch && $provider->name->toLowerString() === 'null') {
+            return null;
+        }
+
+        return $this->configString($provider) ?? false;
+    }
+
+    /**
+     * The model an eloquent user provider in config/auth.php names. Laravel 11 and later merge
+     * the framework's `users` provider, on App\Models\User, in when the file leaves it out,
+     * or leaves out the providers key altogether.
+     *
+     * @param  array{Node\Expr\Array_|null, array<Node>}  $config
+     */
+    private function providerModel(string $provider, array $config): ?string
+    {
+        $keys = $this->configKeys($config[0]);
+        if ($keys === null) {
+            return null;
+        }
+
+        $providers = $this->configItem($config[0], 'providers');
+
+        // Laravel 11 and later merge the framework's providers in, key and all.
+        $declared = in_array('providers', $keys, true)
+            ? $this->configKeys($providers)
+            : ($this->isLaravel11OrNewer() ? [] : null);
+
+        if ($declared === null) {
+            return null;
+        }
+
+        if (! in_array($provider, $declared, true)) {
+            return $provider === 'users' && $this->isLaravel11OrNewer() ? self::DEFAULT_AUTH_MODEL : null;
+        }
+
+        $providerConfig = $this->configItem($providers, $provider);
+
+        if ($this->configString($this->configItem($providerConfig, 'driver')) !== 'eloquent') {
+            return null;
+        }
+
+        return $this->configClass($this->configItem($providerConfig, 'model'), $config[1]);
+    }
+
+    /**
+     * config/auth.php's returned array and its AST, or false when the app has not published
+     * the file.
+     *
+     * @return array{Node\Expr\Array_|null, array<Node>}|false
+     */
+    private function authConfig(): array|false
+    {
+        if ($this->authConfig !== null) {
+            return $this->authConfig;
+        }
+
+        $configPath = ConfigFileHelper::getConfigPath(
+            $this->getBasePath(),
+            'auth.php',
+            fn ($file) => function_exists('config_path') ? config_path($file) : null
+        );
+
+        if (! file_exists($configPath)) {
+            return $this->authConfig = false;
+        }
+
+        $ast = $this->parser->parseFile($configPath);
+        $config = null;
+
+        foreach ($ast as $stmt) {
+            if ($stmt instanceof Node\Stmt\Return_ && $stmt->expr instanceof Node\Expr\Array_) {
+                $config = $stmt->expr;
+            }
+        }
+
+        return $this->authConfig = [$config, $ast];
+    }
+
+    /**
+     * The keys a config array literal declares, or null when it is not an array literal or has
+     * an entry that could add a key unseen, a spread or a computed key.
+     *
+     * @return list<string>|null
+     */
+    private function configKeys(?Node\Expr $array): ?array
+    {
+        if (! $array instanceof Node\Expr\Array_) {
+            return null;
+        }
+
+        $keys = [];
+
+        foreach ($array->items as $item) {
+            if (! $item instanceof Node\Expr\ArrayItem) {
+                continue;
+            }
+
+            if ($item->unpack || ! $item->key instanceof Node\Scalar\String_) {
+                return null;
+            }
+
+            $keys[] = $item->key->value;
+        }
+
+        return $keys;
+    }
+
+    /**
+     * The value a config array literal gives a key. Null when the array has an entry that
+     * could supply the key unseen, a spread or a computed key.
+     */
+    private function configItem(?Node\Expr $array, ?string $key): ?Node\Expr
+    {
+        if (! $array instanceof Node\Expr\Array_ || $key === null) {
+            return null;
+        }
+
+        $value = null;
+
+        foreach ($array->items as $item) {
+            if (! $item instanceof Node\Expr\ArrayItem) {
+                continue;
+            }
+
+            if ($item->unpack || ($item->key !== null && ! $item->key instanceof Node\Scalar\String_)) {
+                return null;
+            }
+
+            if ($item->key !== null && $item->key->value === $key) {
+                $value = $item->value;
+            }
+        }
+
+        return $value;
+    }
+
+    /**
+     * A config string written as a literal or as env() with a literal default.
+     */
+    private function configString(?Node\Expr $expr): ?string
+    {
+        if ($expr instanceof Node\Scalar\String_) {
+            return $expr->value;
+        }
+
+        $default = $this->envDefault($expr);
+
+        return $default instanceof Node\Scalar\String_ ? $default->value : null;
+    }
+
+    /**
+     * A config class name written as `Foo::class`, a string, or env() with either as the
+     * default.
+     *
+     * @param  array<Node>  $ast  AST of the config file
+     */
+    private function configClass(?Node\Expr $expr, array $ast): ?string
+    {
+        $expr = $this->envDefault($expr) ?? $expr;
+
+        if ($expr instanceof Node\Scalar\String_) {
+            return ltrim($expr->value, '\\');
+        }
+
+        if ($expr instanceof Node\Expr\ClassConstFetch
+            && $expr->class instanceof Node\Name
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->toLowerString() === 'class') {
+            return $this->classModel($expr->class, $ast);
+        }
+
+        return null;
+    }
+
+    /**
+     * The default of an `env('KEY', default)` call, or null for any other expression.
+     */
+    private function envDefault(?Node\Expr $expr): ?Node\Expr
+    {
+        if (! $expr instanceof Node\Expr\FuncCall || ! $this->isFunctionNamed($expr, 'env') || count($expr->args) !== 2) {
+            return null;
+        }
+
+        $default = $expr->args[1] ?? null;
+
+        return $default instanceof Node\Arg && ! $default->unpack ? $default->value : null;
     }
 
     /**

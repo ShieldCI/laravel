@@ -9984,6 +9984,8 @@ PHP)],
     #[DataProvider('castingWriteProvider')]
     public function test_ignores_raw_password_a_casting_write_hands_to_a_hashed_model(string $writer): void
     {
+        $this->skipUnlessInstalledLaravelHashes(['app/Models/User.php' => self::HASHED_METHOD_MODEL]);
+
         $this->assertSame(0, $this->plainTextPasswordIssueCount([
             'app/Models/User.php' => self::HASHED_METHOD_MODEL,
             'config/auth.php' => self::AUTH_CONFIG,
@@ -10050,6 +10052,8 @@ PHP;
     #[DataProvider('starterKitModelProvider')]
     public function test_ignores_a_starter_kit_force_fill_reset_on_a_hashed_model(string $model): void
     {
+        $this->skipUnlessInstalledLaravelHashes(['app/Models/User.php' => $model]);
+
         $this->assertSame(0, $this->plainTextPasswordIssueCount([
             'app/Models/User.php' => $model,
             'app/Actions/Accounts/ResetAccountSecret.php' => self::RESET_ACCOUNT_SECRET_ACTION,
@@ -10219,6 +10223,8 @@ PHP;
     #[DataProvider('hashedThisWriteProvider')]
     public function test_ignores_raw_password_written_through_this_on_a_hashed_model(array $files): void
     {
+        $this->skipUnlessInstalledLaravelHashes($files);
+
         $this->assertSame(0, $this->plainTextPasswordIssueCount($files));
     }
 
@@ -10389,6 +10395,8 @@ PHP,
     #[DataProvider('hashedResetCallbackProvider')]
     public function test_ignores_raw_password_a_reset_callback_writes_to_the_hashed_broker_model(array $files): void
     {
+        $this->skipUnlessInstalledLaravelHashes($files);
+
         $this->assertSame(0, $this->plainTextPasswordIssueCount($files));
     }
 
@@ -10823,6 +10831,10 @@ PHP,
     #[DataProvider('traitThisWriteProvider')]
     public function test_resolves_this_in_a_trait_to_the_classes_using_it(array $files, int $expected): void
     {
+        if ($expected === 0) {
+            $this->skipUnlessInstalledLaravelHashes($files);
+        }
+
         $this->assertSame($expected, $this->plainTextPasswordIssueCount($files));
     }
 
@@ -11243,6 +11255,10 @@ PHP),
     #[DataProvider('mutatorRuleProvider')]
     public function test_follows_the_mutator_laravel_runs_for_the_password(array $files, int $expected): void
     {
+        if ($expected === 0) {
+            $this->skipUnlessInstalledLaravelHashes($files);
+        }
+
         $this->assertSame($expected, $this->plainTextPasswordIssueCount([
             ...$files,
             'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
@@ -11421,6 +11437,8 @@ PHP,
 
     public function test_reads_files_afresh_on_a_second_run(): void
     {
+        $this->skipUnlessInstalledLaravelHashes(['app/Models/User.php' => self::HASHED_METHOD_MODEL]);
+
         $dir = $this->createTempDirectory([
             'app/Models/User.php' => self::HASHED_METHOD_MODEL,
             'app/Legacy/Archive.php' => "<?php\n\nnamespace App\\Legacy;\n\nclass Archive\n{\n}\n",
@@ -11509,6 +11527,10 @@ PHP;
     #[DataProvider('attributeUnionProvider')]
     public function test_reads_a_nullable_attribute_union_as_a_mutator(string $mutator, string $cast, int $expected): void
     {
+        if ($expected === 0) {
+            $this->skipUnlessInstalledLaravelHashes(['app/Models/User.php' => self::mutatorModel($mutator, $cast)]);
+        }
+
         $this->assertSame($expected, $this->plainTextPasswordIssueCount([
             'app/Models/User.php' => self::mutatorModel($mutator, $cast),
             'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
@@ -11689,6 +11711,10 @@ PHP, 4],
     #[DataProvider('outsideTraitProvider')]
     public function test_reads_a_trait_outside_the_project_without_loading_it(string $trait, int $expected): void
     {
+        if ($expected === 0) {
+            $this->skipUnlessInstalledLaravelHashes(['app/Models/User.php' => self::mutatorModel('', 'hashed')]);
+        }
+
         $library = $this->createTempDirectory(['src/SecretHelpers.php' => $trait]);
         $loader = new ClassLoader;
         $loader->addPsr4('Fixture\\Outside\\', $library.'/src');
@@ -11869,6 +11895,15 @@ PHP);
             'a raw set mutator in a trait declared in the model file' => [[
                 'app/Models/User.php' => self::finalHashedUser("trait HasUuid\n{\n    public function setPasswordAttribute(\$value): void\n    {\n        \$this->attributes['password'] = \$value;\n    }\n}", '    use HasUuid;'),
             ], 1],
+            'two traits supplying different password methods' => [[
+                'app/Models/Concerns/MasksPassword.php' => self::passwordTrait('MasksPassword', "    public function password(): string\n    {\n        return '********';\n    }"),
+                'app/Models/Concerns/HintsPassword.php' => self::passwordTrait('HintsPassword', "    public function password(): string\n    {\n        return 'hint';\n    }"),
+                'app/Models/User.php' => self::finalHashedUser('', '    use \App\Models\Concerns\MasksPassword, \App\Models\Concerns\HintsPassword;'),
+            ], 1],
+            'a set mutator aliased from a trait that cannot be read' => [[
+                'app/Models/Concerns/HashesPassword.php' => self::passwordTrait('HashesPassword', "    public function setPasswordAttribute(\$value): void\n    {\n        \$this->attributes['password'] = Hash::make(\$value);\n    }"),
+                'app/Models/User.php' => self::finalHashedUser('', "    use \\App\\Models\\Concerns\\HashesPassword, \\Vendor\\Package\\SecretHelpers {\n        \\App\\Models\\Concerns\\HashesPassword::setPasswordAttribute insteadof \\Vendor\\Package\\SecretHelpers;\n        \\Vendor\\Package\\SecretHelpers::storeSecret as setPasswordAttribute;\n    }"),
+            ], 1],
         ];
     }
 
@@ -11880,6 +11915,10 @@ PHP);
     #[DataProvider('traitLookupProvider')]
     public function test_looks_up_trait_methods_as_php_resolves_them(array $files, int $expected): void
     {
+        if ($expected === 0) {
+            $this->skipUnlessInstalledLaravelHashes($files);
+        }
+
         $this->assertSame($expected, $this->plainTextPasswordIssueCount([
             ...$files,
             'app/Http/Controllers/Admin/MemberPasswordController.php' => self::TYPED_UPDATE_CONTROLLER,

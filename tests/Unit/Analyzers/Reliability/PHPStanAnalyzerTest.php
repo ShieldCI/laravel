@@ -2559,6 +2559,7 @@ PHP;
         /** @var MockInterface&AnalyzerManager $manager */
         $manager = Mockery::mock(AnalyzerManager::class);
         $manager->shouldReceive('getAnalyzers')->andReturn(collect([$analyzer]));
+        $manager->shouldReceive('getRegisteredAnalyzerIds')->andReturn(['phpstan']);
         $manager->shouldReceive('getByCategory')->andReturn(collect());
         $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
         $manager->shouldReceive('run')->with('phpstan')->andReturn($result);
@@ -2571,7 +2572,12 @@ PHP;
         $this->assertNotNull($app);
         $app->instance(AnalyzerManager::class, $manager);
 
-        return Artisan::call('shield:analyze', ['--format' => 'json']);
+        $exitCode = Artisan::call('shield:analyze', ['--format' => 'json']);
+
+        // An exception inside the command also exits 1, which would pass for a graded failure.
+        $this->assertStringNotContainsString('Analysis failed with error', Artisan::output());
+
+        return $exitCode;
     }
 
     /**

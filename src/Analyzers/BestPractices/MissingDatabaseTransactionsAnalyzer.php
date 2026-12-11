@@ -79,12 +79,13 @@ class MissingDatabaseTransactionsAnalyzer extends AbstractFileAnalyzer
         // want different things of that mark. What a declaration inherits is a property of
         // the language rather than of where its parent was written, so the walk outwards
         // reads every file; skipping any would withdraw a client from production code that
-        // merely extends a parent whose filename reads as a fixture, `PaymentGatewayFactory`
-        // among them. The walk inwards lets one file decide whether another is reported, so
-        // there a declaration the pass refuses to judge must not speak: otherwise a test
-        // double or a seeder settles a finding against the production class it extends, and
-        // adding or renaming one moves findings no production edit touched. So the mark
-        // narrows descendantsOf() and nothing else; ancestorsOf() answers over every file.
+        // extends a parent declared in a skipped directory, such as an abstract gateway
+        // under database/factories/. The walk inwards lets one file decide whether another
+        // is reported, so there a declaration the pass refuses to judge must not speak:
+        // otherwise a test double or a seeder settles a finding against the production
+        // class it extends, and adding or renaming one moves findings no production edit
+        // touched. So the mark narrows descendantsOf() and nothing else; ancestorsOf()
+        // answers over every file.
         $classScanner = new PropertyTypeScanner;
         foreach ($phpFiles as $file) {
             $classScanner->indexing(judged: ! $this->isTestFile($file) && ! $this->isDevelopmentFile($file));

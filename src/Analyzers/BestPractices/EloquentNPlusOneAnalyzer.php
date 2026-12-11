@@ -94,7 +94,7 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
         foreach ($allFiles as $file) {
             // N+1 is a request-path concern. One-time DB scaffolding (seeders, migrations,
             // factories) idiomatically loops upserts/lookups where query count is irrelevant.
-            if ($this->shouldSkipFile($file)) {
+            if ($this->isDevelopmentFile($file)) {
                 continue;
             }
 
@@ -172,25 +172,6 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Skip one-time database scaffolding directories.
-     *
-     * Seeders, migrations, and factories run off the request path, so query count
-     * inside their loops is irrelevant: looping upserts/lookups there is idiomatic.
-     */
-    private function shouldSkipFile(string $file): bool
-    {
-        $normalized = strtolower(str_replace('\\', '/', $file));
-
-        foreach (['/database/migrations/', '/database/seeders/', '/database/factories/'] as $dir) {
-            if (str_contains($normalized, $dir)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
      * Whether the file is an Artisan command that already batches its rows or eager-loads.
      *
      * Bounded per-entity work in a batch command is not a request-path N+1: it runs off the
@@ -250,8 +231,7 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
      */
     private function analyzeBladeFile(string $file, ViewBindingRegistry $bindingRegistry, ModelScanResult $scanResult, array &$issues): void
     {
-        $normalized = strtolower(str_replace('\\', '/', $file));
-        if (str_contains($normalized, '/vendor/')) {
+        if (str_contains(strtolower($this->projectPath($file)), '/vendor/')) {
             return;
         }
 

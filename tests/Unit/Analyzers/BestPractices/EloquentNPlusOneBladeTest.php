@@ -1463,4 +1463,56 @@ class EloquentNPlusOneBladeTest extends AnalyzerTestCase
         $this->assertCount(1, $issues);
         $this->assertSame(Severity::High, $issues[0]->severity);
     }
+
+    /**
+     * The vendor check reads the project-relative path, so a checkout under a directory named
+     * vendor still has its own views analyzed (#732).
+     *
+     * @dataProvider vendorAncestorProvider
+     */
+    #[DataProvider('vendorAncestorProvider')]
+    public function test_a_vendor_directory_above_the_base_path_does_not_skip_the_views(string $ancestor): void
+    {
+        $result = $this->analyzeCityViewIn($ancestor, 'cities.index', 'resources/views/cities/index.blade.php');
+
+        $this->assertCount(1, $this->airportIssues($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function vendorAncestorProvider(): array
+    {
+        return [
+            'vendor' => ['srv/vendor/storefront'],
+            'Vendor' => ['srv/Vendor/storefront'],
+        ];
+    }
+
+    public function test_a_published_vendor_view_inside_the_project_is_still_skipped(): void
+    {
+        $result = $this->analyzeCityViewIn('srv/storefront', 'vendor.pkg.x', 'resources/views/vendor/pkg/x.blade.php');
+
+        $this->assertSame([], $this->airportIssues($result));
+    }
+
+    /**
+     * A controller rendering $view with cities whose airports are not eager-loaded, and the
+     * view at $viewPath, inside a project whose base path is $base below the temp directory.
+     */
+    private function analyzeCityViewIn(string $base, string $view, string $viewPath): ResultInterface
+    {
+        $dir = $this->createTempDirectory([
+            "{$base}/app/Models/City.php" => self::CITY_MODEL,
+            "{$base}/app/Models/Airport.php" => self::AIRPORT_MODEL,
+            "{$base}/app/Http/Controllers/CityController.php" => "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Models\\City;\nclass CityController { public function index(){ \$cities = City::all(); return view('{$view}', compact('cities')); } }",
+            "{$base}/{$viewPath}" => "@foreach(\$cities as \$city)\n  {{ \$city->airports->count() }}\n@endforeach",
+        ]);
+
+        $analyzer = new EloquentNPlusOneAnalyzer(new AstParser);
+        $analyzer->setBasePath($dir.'/'.$base);
+        $analyzer->setPaths(['app', 'resources/views']);
+
+        return $analyzer->analyze();
+    }
 }

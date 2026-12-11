@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\CodeQuality;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use ShieldCI\Analyzers\CodeQuality\MissingDocBlockAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
@@ -3084,5 +3085,202 @@ PHP;
         $this->assertWarning($result);
         $this->assertIssueCount(1, $result);
         $this->assertHasIssueContaining("'normalize'", $result);
+    }
+
+    /**
+     * Files are classified by their path inside the project, so a checkout under a directory
+     * named like a controller, command, job, listener, middleware or seeder folder is still
+     * documented (#732).
+     *
+     * @dataProvider ancestorDirectoryProvider
+     */
+    #[DataProvider('ancestorDirectoryProvider')]
+    public function test_directories_above_the_base_path_do_not_classify_the_project(string $ancestor): void
+    {
+        $result = $this->analyzeImporterIn($ancestor, 'app/Services/Importer.php');
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining("'handle'", $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function ancestorDirectoryProvider(): array
+    {
+        return [
+            'controllers' => ['srv/Http/Controllers/storefront'],
+            'console commands' => ['srv/build/Console/Commands/storefront'],
+            'seeders' => ['srv/database/seeders/storefront'],
+            'migrations' => ['srv/database/migrations/storefront'],
+            'factories' => ['srv/database/factories/storefront'],
+            'jobs' => ['srv/Jobs/storefront'],
+            'listeners' => ['srv/Listeners/storefront'],
+            'middleware' => ['srv/Http/Middleware/storefront'],
+        ];
+    }
+
+    /**
+     * The undocumented handle() is not reported in either kind of classified directory: a
+     * database or controller directory skips the whole file, and in a jobs, listeners,
+     * middleware or console-commands directory handle() is a framework contract method.
+     *
+     * @dataProvider classifiedProjectDirectoryProvider
+     */
+    #[DataProvider('classifiedProjectDirectoryProvider')]
+    public function test_handle_in_a_classified_directory_inside_the_project_is_not_reported(string $path): void
+    {
+        $this->assertPassed($this->analyzeImporterIn('srv/storefront', $path));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function classifiedProjectDirectoryProvider(): array
+    {
+        return [
+            'controllers' => ['app/Http/Controllers/Admin/Importer.php'],
+            'console commands' => ['app/Console/Commands/Importer.php'],
+            'seeders' => ['database/seeders/Importer.php'],
+            'migrations' => ['database/migrations/Importer.php'],
+            'factories' => ['database/factories/Importer.php'],
+            'jobs' => ['app/Jobs/Importer.php'],
+            'listeners' => ['app/Listeners/Importer.php'],
+            'middleware' => ['app/Http/Middleware/Importer.php'],
+            'pre-Laravel 8 seeds' => ['database/seeds/Importer.php'],
+            'module seeder' => ['Modules/Blog/Database/Seeders/BlogSeeder.php'],
+            'module factory' => ['Modules/Blog/Database/Factories/BlogFactory.php'],
+            'module migration' => ['Modules/Blog/Database/Migrations/2024_01_01_000000_create_posts.php'],
+            'package migration' => ['packages/acme/blog/database/migrations/2024_01_01_000000_create_posts.php'],
+            'database migrations under app' => ['app/Database/Migrations/Runner.php'],
+            'database factories under app' => ['app/Support/Database/Factories/ConnectionResolver.php'],
+            'database seeds under app' => ['app/Domain/Database/Seeds/Runner.php'],
+            'database seeders under a module app' => ['Modules/Blog/app/Database/Seeders/Runner.php'],
+            'migrations in an app module' => ['app/Modules/Shop/Database/Migrations/2024_01_01_000000_backfill_carts.php'],
+            'lower-case migrations in an app module' => ['app/Modules/Shop/database/migrations/2024_01_01_000000_create_carts.php'],
+        ];
+    }
+
+    /**
+     * A class extending Laravel's Factory, Seeder or Migration, or a base factory or seeder
+     * named like one, is a development file wherever it sits, with the parent read through
+     * the file's imports, an alias or a fully qualified name.
+     *
+     * @dataProvider developmentParentProvider
+     */
+    #[DataProvider('developmentParentProvider')]
+    public function test_a_class_extending_laravel_scaffolding_is_a_development_file(string $path, string $imports, string $extends): void
+    {
+        $this->assertPassed($this->analyzeImporterIn('srv/storefront', $path, $imports, $extends));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function developmentParentProvider(): array
+    {
+        return [
+            'imported factory' => ['app/Domain/Blog/Factories/PostFactory.php', 'use Illuminate\Database\Eloquent\Factories\Factory;', 'extends Factory'],
+            'aliased seeder' => ['app/Domain/Catalog/CatalogSeeder.php', 'use Illuminate\Database\Seeder as BaseSeeder;', 'extends BaseSeeder'],
+            'fully qualified seeder' => ['Modules/Blog/app/Seeding/BlogSeeder.php', '', 'extends \Illuminate\Database\Seeder'],
+            'factory extending a base factory' => ['app/Domain/Blog/PostFactory.php', '', 'extends BaseFactory'],
+            'seeder extending a base seeder' => ['app/Domain/Catalog/CatalogSeeder.php', 'use App\Support\Seeding\CatalogBaseSeeder;', 'extends CatalogBaseSeeder'],
+            'migration outside a migrations directory' => ['packages/acme/billing/src/migrations/2024_01_01_000000_create_invoices.php', 'use Illuminate\Database\Migrations\Migration;', 'extends Migration'],
+        ];
+    }
+
+    /**
+     * Only Laravel's own Factory, Seeder and Migration, or a base named like a factory or
+     * seeder, count: a parent of the same bare short name from another namespace, a parent
+     * named like neither, or a Migration parent in a file not named like a migration leaves
+     * the class application code.
+     *
+     * @dataProvider unrelatedParentProvider
+     */
+    #[DataProvider('unrelatedParentProvider')]
+    public function test_a_class_extending_another_parent_is_application_code(string $path, string $imports, string $extends): void
+    {
+        $result = $this->analyzeImporterIn('srv/storefront', $path, $imports, $extends);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining("'handle'", $result);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function unrelatedParentProvider(): array
+    {
+        return [
+            'factory imported from another namespace' => ['app/Services/ClientFactory.php', 'use App\Support\Factory;', 'extends Factory'],
+            'factory resolved against the own namespace' => ['app/Services/ClientFactory.php', '', 'extends Factory'],
+            'seeder imported from another namespace' => ['app/Services/CatalogSeeder.php', 'use Acme\Seeding\Seeder;', 'extends Seeder'],
+            'factory extending a class not named like a factory' => ['app/Services/ClientFactory.php', '', 'extends Client'],
+            'seeder extending a class not named like a seeder' => ['app/Services/CatalogSeeder.php', '', 'extends Something'],
+            'migration-named file extending another class' => ['packages/acme/billing/src/migrations/2024_01_01_000000_create_invoices.php', 'use App\Support\Runner;', 'extends Runner'],
+            'migration parent in a file not named like a migration' => ['packages/acme/billing/src/InvoiceTable.php', 'use Illuminate\Database\Migrations\Migration;', 'extends Migration'],
+        ];
+    }
+
+    /**
+     * A class named like a factory, test or seeder is application code unless it sits in a
+     * database directory or, for a factory or seeder, extends Laravel's Factory or Seeder
+     * or a base named like one.
+     *
+     * @dataProvider fixtureNamedApplicationFileProvider
+     */
+    #[DataProvider('fixtureNamedApplicationFileProvider')]
+    public function test_a_class_named_like_a_fixture_outside_its_directory_is_application_code(string $path): void
+    {
+        $result = $this->analyzeImporterIn('srv/storefront', $path);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining("'handle'", $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function fixtureNamedApplicationFileProvider(): array
+    {
+        return [
+            'factory suffix' => ['app/Services/InvoiceFactory.php'],
+            'test suffix' => ['app/Services/RetryTest.php'],
+            'seeder suffix' => ['app/Services/CatalogSeeder.php'],
+        ];
+    }
+
+    /**
+     * An undocumented public handle() with parameters, at $path inside a project whose base
+     * path is $base below the temp directory.
+     * $imports, when given, is written above the class and $extends onto its declaration.
+     */
+    private function analyzeImporterIn(string $base, string $path, string $imports = '', string $extends = ''): ResultInterface
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class Importer
+{
+    public function handle($rows, $mode)
+    {
+        return null;
+    }
+}
+PHP;
+
+        $code = str_replace("\nclass Importer\n", "\n".($imports === '' ? '' : $imports."\n\n").'class Importer'.($extends === '' ? '' : ' '.$extends)."\n", $code);
+
+        $tempDir = $this->createTempDirectory([
+            "{$base}/{$path}" => $code,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+        $analyzer->setPaths(['.']);
+
+        return $analyzer->analyze();
     }
 }

@@ -255,11 +255,13 @@ class MissingDocBlockAnalyzer extends AbstractFileAnalyzer
 
         // Path-based gating (independent of AST): many jobs/listeners are detectable by
         // location even when they extend no base class.
-        if (str_contains($file, '/Jobs/') || str_contains($file, '/Listeners/')) {
+        $projectPath = $this->projectPath($file);
+
+        if (str_contains($projectPath, '/Jobs/') || str_contains($projectPath, '/Listeners/')) {
             $methods = array_merge($methods, self::QUEUE_METHODS);
         }
 
-        if (str_contains($file, '/Http/Middleware/')) {
+        if (str_contains($projectPath, '/Http/Middleware/')) {
             $methods = array_merge($methods, self::MIDDLEWARE_METHODS);
         }
 
@@ -454,7 +456,7 @@ class MissingDocBlockAnalyzer extends AbstractFileAnalyzer
      */
     private function isControllerFile(string $file): bool
     {
-        return str_contains($file, '/Http/Controllers/') || str_ends_with($file, 'Controller.php');
+        return str_contains($this->projectPath($file), '/Http/Controllers/') || str_ends_with($file, 'Controller.php');
     }
 
     /**

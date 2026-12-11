@@ -6,8 +6,11 @@ namespace ShieldCI\Tests\Unit\Analyzers\BestPractices;
 
 use Illuminate\Config\Repository;
 use PhpParser\Node;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\BestPractices\MissingDatabaseTransactionsAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
+use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
+use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\Tests\AnalyzerTestCase;
 
 class MissingDatabaseTransactionsAnalyzerTest extends AnalyzerTestCase
@@ -6343,17 +6346,17 @@ PHP,
     }
 
     /**
-     * isDevelopmentFile() matches on a filename suffix as well as a directory, so a class
-     * written in the factory pattern trips it. What a class inherits does not depend on
-     * where its parent was written, so the walk outwards has to read the file anyway.
+     * A parent declared under database/factories/ sits in a directory the analysis pass
+     * skips. What a class inherits does not depend on where its parent was written, so the
+     * walk outwards has to read the file anyway.
      */
-    public function test_a_parent_in_a_file_named_like_a_factory_still_supplies_its_client(): void
+    public function test_a_parent_in_a_skipped_directory_still_supplies_its_client(): void
     {
         $tempDir = $this->createTempDirectory([
-            'app/Support/GatewayFactory.php' => <<<'PHP'
+            'database/factories/GatewayFactory.php' => <<<'PHP'
 <?php
 
-namespace App\Support;
+namespace Database\Factories;
 
 use Illuminate\Contracts\Cache\Repository;
 
@@ -6367,7 +6370,7 @@ PHP,
 
 namespace App\Services;
 
-use App\Support\GatewayFactory;
+use Database\Factories\GatewayFactory;
 
 class StripeGateway extends GatewayFactory
 {
@@ -6388,15 +6391,16 @@ PHP,
     }
 
     /**
-     * The same, through a trait, in a file whose name ends the way a seeder's does.
+     * The same, through a trait declared under database/seeders/, another directory the
+     * analysis pass skips.
      */
-    public function test_a_trait_in_a_file_named_like_a_seeder_still_supplies_its_client(): void
+    public function test_a_trait_in_a_skipped_directory_still_supplies_its_client(): void
     {
         $tempDir = $this->createTempDirectory([
-            'app/Jobs/ImportSeeder.php' => <<<'PHP'
+            'database/seeders/HoldsCache.php' => <<<'PHP'
 <?php
 
-namespace App\Jobs;
+namespace Database\Seeders;
 
 use Illuminate\Contracts\Cache\Repository;
 
@@ -6410,7 +6414,7 @@ PHP,
 
 namespace App\Services;
 
-use App\Jobs\HoldsCache;
+use Database\Seeders\HoldsCache;
 
 class Importer
 {
@@ -6869,5 +6873,214 @@ PHP,
         $analyzer->setPaths(['Services']);
 
         $this->assertFailed($analyzer->analyze());
+    }
+
+    /**
+     * Files are classified by their path inside the project, so a checkout under a directory
+     * named like a tests or seeder folder is still analyzed (#732).
+     *
+     * @dataProvider ancestorDirectoryProvider
+     */
+    #[DataProvider('ancestorDirectoryProvider')]
+    public function test_directories_above_the_base_path_do_not_classify_the_project(string $ancestor): void
+    {
+        $this->assertFailed($this->analyzeAccountServiceIn($ancestor, 'app/Services/AccountService.php'));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function ancestorDirectoryProvider(): array
+    {
+        return [
+            'tests' => ['srv/tests/storefront'],
+            'Tests' => ['srv/Tests/storefront'],
+            'seeders' => ['srv/database/seeders/storefront'],
+            'migrations' => ['srv/database/migrations/storefront'],
+            'factories' => ['srv/database/factories/storefront'],
+        ];
+    }
+
+    /**
+     * @dataProvider skippedProjectDirectoryProvider
+     */
+    #[DataProvider('skippedProjectDirectoryProvider')]
+    public function test_a_test_or_database_directory_inside_the_project_is_still_skipped(string $path): void
+    {
+        $this->assertPassed($this->analyzeAccountServiceIn('srv/storefront', $path));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function skippedProjectDirectoryProvider(): array
+    {
+        return [
+            'tests' => ['tests/Support/AccountService.php'],
+            'seeders' => ['database/seeders/AccountService.php'],
+            'migrations' => ['database/migrations/AccountService.php'],
+            'factories' => ['database/factories/AccountService.php'],
+            'pre-Laravel 8 seeds' => ['database/seeds/AccountService.php'],
+            'module seeder' => ['Modules/Blog/Database/Seeders/BlogSeeder.php'],
+            'module factory' => ['Modules/Blog/Database/Factories/BlogFactory.php'],
+            'module migration' => ['Modules/Blog/Database/Migrations/2024_01_01_000000_create_posts.php'],
+            'module tests' => ['Modules/Blog/Tests/Unit/BlogTest.php'],
+            'test case' => ['tests/Unit/BlogTest.php'],
+            'package migration' => ['packages/acme/blog/database/migrations/2024_01_01_000000_create_posts.php'],
+            'app-modules tests' => ['app-modules/blog/tests/Unit/Blog.php'],
+            'package tests' => ['packages/acme/blog/tests/Blog.php'],
+            'upper-case tests under app' => ['app/Services/TESTS/Runner.php'],
+            'tests under controllers' => ['app/Http/Controllers/Tests/ResultController.php'],
+            'tests under a module app' => ['Modules/Blog/app/Tests/Runner.php'],
+            'tests in an app module' => ['app/Modules/Shop/Tests/Feature/CartTest.php'],
+            'database migrations under app' => ['app/Database/Migrations/Runner.php'],
+            'database factories under app' => ['app/Support/Database/Factories/ConnectionResolver.php'],
+            'database seeds under app' => ['app/Domain/Database/Seeds/Runner.php'],
+            'database seeders under a module app' => ['Modules/Blog/app/Database/Seeders/Runner.php'],
+            'migrations in an app module' => ['app/Modules/Shop/Database/Migrations/2024_01_01_000000_backfill_carts.php'],
+            'lower-case migrations in an app module' => ['app/Modules/Shop/database/migrations/2024_01_01_000000_create_carts.php'],
+        ];
+    }
+
+    /**
+     * A class extending Laravel's Factory, Seeder or Migration, or a base factory or seeder
+     * named like one, is a development file wherever it sits, with the parent read through
+     * the file's imports, an alias or a fully qualified name.
+     *
+     * @dataProvider developmentParentProvider
+     */
+    #[DataProvider('developmentParentProvider')]
+    public function test_a_class_extending_laravel_scaffolding_is_a_development_file(string $path, string $imports, string $extends): void
+    {
+        $this->assertPassed($this->analyzeAccountServiceIn('srv/storefront', $path, $imports, $extends));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function developmentParentProvider(): array
+    {
+        return [
+            'imported factory' => ['app/Domain/Blog/Factories/PostFactory.php', 'use Illuminate\Database\Eloquent\Factories\Factory;', 'extends Factory'],
+            'aliased seeder' => ['app/Domain/Catalog/CatalogSeeder.php', 'use Illuminate\Database\Seeder as BaseSeeder;', 'extends BaseSeeder'],
+            'fully qualified seeder' => ['Modules/Blog/app/Seeding/BlogSeeder.php', '', 'extends \Illuminate\Database\Seeder'],
+            'factory extending a base factory' => ['app/Domain/Blog/PostFactory.php', '', 'extends BaseFactory'],
+            'seeder extending a base seeder' => ['app/Domain/Catalog/CatalogSeeder.php', 'use App\Support\Seeding\CatalogBaseSeeder;', 'extends CatalogBaseSeeder'],
+            'migration outside a migrations directory' => ['packages/acme/billing/src/migrations/2024_01_01_000000_create_invoices.php', 'use Illuminate\Database\Migrations\Migration;', 'extends Migration'],
+        ];
+    }
+
+    /**
+     * Only Laravel's own Factory, Seeder and Migration, or a base named like a factory or
+     * seeder, count: a parent of the same bare short name from another namespace, a parent
+     * named like neither, or a Migration parent in a file not named like a migration leaves
+     * the class application code.
+     *
+     * @dataProvider unrelatedParentProvider
+     */
+    #[DataProvider('unrelatedParentProvider')]
+    public function test_a_class_extending_another_parent_is_application_code(string $path, string $imports, string $extends): void
+    {
+        $result = $this->analyzeAccountServiceIn('srv/storefront', $path, $imports, $extends);
+
+        $this->assertFailed($result);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function unrelatedParentProvider(): array
+    {
+        return [
+            'factory imported from another namespace' => ['app/Services/ClientFactory.php', 'use App\Support\Factory;', 'extends Factory'],
+            'factory resolved against the own namespace' => ['app/Services/ClientFactory.php', '', 'extends Factory'],
+            'seeder imported from another namespace' => ['app/Services/CatalogSeeder.php', 'use Acme\Seeding\Seeder;', 'extends Seeder'],
+            'factory extending a class not named like a factory' => ['app/Services/ClientFactory.php', '', 'extends Client'],
+            'seeder extending a class not named like a seeder' => ['app/Services/CatalogSeeder.php', '', 'extends Something'],
+            'migration-named file extending another class' => ['packages/acme/billing/src/migrations/2024_01_01_000000_create_invoices.php', 'use App\Support\Runner;', 'extends Runner'],
+            'migration parent in a file not named like a migration' => ['packages/acme/billing/src/InvoiceTable.php', 'use Illuminate\Database\Migrations\Migration;', 'extends Migration'],
+        ];
+    }
+
+    /**
+     * A class named like a factory, test or seeder is application code unless it sits in a
+     * tests or database directory or, for a factory or seeder, extends Laravel's Factory or
+     * Seeder or a base named like one.
+     *
+     * @dataProvider fixtureNamedApplicationFileProvider
+     */
+    #[DataProvider('fixtureNamedApplicationFileProvider')]
+    public function test_a_class_named_like_a_fixture_outside_its_directory_is_application_code(string $path): void
+    {
+        $this->assertFailed($this->analyzeAccountServiceIn('srv/storefront', $path));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function fixtureNamedApplicationFileProvider(): array
+    {
+        return [
+            'factory suffix' => ['app/Services/InvoiceFactory.php'],
+            'test suffix' => ['app/Services/RetryTest.php'],
+            'seeder suffix' => ['app/Services/CatalogSeeder.php'],
+        ];
+    }
+
+    /**
+     * Two writes outside a transaction, at $path inside a project whose base path is $base
+     * below the temp directory.
+     * $imports, when given, is written above the class and $extends onto its declaration.
+     */
+    private function analyzeAccountServiceIn(string $base, string $path, string $imports = '', string $extends = ''): ResultInterface
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+use App\Models\Account;
+use App\Models\Ledger;
+
+class AccountService
+{
+    public function open(array $data)
+    {
+        $account = Account::create($data);
+        Ledger::create(['account_id' => $account->id]);
+    }
+}
+PHP;
+
+        $code = str_replace("\nclass AccountService\n", "\n".($imports === '' ? '' : $imports."\n\n").'class AccountService'.($extends === '' ? '' : ' '.$extends)."\n", $code);
+
+        $tempDir = $this->createTempDirectory([
+            "{$base}/{$path}" => $code,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+        $analyzer->setPaths(['.']);
+
+        return $analyzer->analyze();
+    }
+
+    /**
+     * Classifying a file named like a factory, seeder or migration parses it, and a parser
+     * that throws there has to leave the file to the per-file handling rather than end the
+     * whole run in an error.
+     */
+    public function test_a_parser_that_throws_while_classifying_a_file_does_not_error_the_run(): void
+    {
+        $parser = \Mockery::mock(ParserInterface::class);
+        $parser->shouldReceive('parseFile')->andThrow(new \RuntimeException('parser failure'));
+
+        $tempDir = $this->createTempDirectory(['app/Services/LedgerFactory.php' => "<?php\nclass LedgerFactory {}\n"]);
+
+        $analyzer = new MissingDatabaseTransactionsAnalyzer($parser, new Repository([]));
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $this->assertPassed($analyzer->analyze());
     }
 }

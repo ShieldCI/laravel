@@ -9172,4 +9172,179 @@ PHP;
 
         return $analyzer->analyze();
     }
+
+    /**
+     * Files are classified by their path inside the project, so a checkout under a directory
+     * named like a command or seeder folder is graded as the project it is (#732).
+     *
+     * @dataProvider ancestorDirectoryProvider
+     */
+    #[DataProvider('ancestorDirectoryProvider')]
+    public function test_directories_above_the_base_path_do_not_classify_the_project(string $ancestor): void
+    {
+        $result = $this->analyzeArticleLoopIn($ancestor, 'app/Http/Controllers/ArticleController.php');
+
+        $this->assertFailed($result);
+        $this->assertCount(1, $result->getIssues());
+        $this->assertSame(Severity::High, $result->getIssues()[0]->severity);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function ancestorDirectoryProvider(): array
+    {
+        return [
+            'console commands' => ['srv/build/Console/Commands/storefront'],
+            'seeders' => ['srv/database/seeders/storefront'],
+            'migrations' => ['srv/database/migrations/storefront'],
+            'factories' => ['srv/database/factories/storefront'],
+        ];
+    }
+
+    public function test_a_command_inside_the_project_is_still_a_batch_command(): void
+    {
+        $result = $this->analyzeArticleLoopIn('srv/storefront', 'app/Console/Commands/ArticleDigest.php');
+
+        $this->assertWarning($result);
+        $this->assertCount(1, $result->getIssues());
+        $this->assertSame(Severity::Medium, $result->getIssues()[0]->severity);
+    }
+
+    /**
+     * @dataProvider skippedProjectDirectoryProvider
+     */
+    #[DataProvider('skippedProjectDirectoryProvider')]
+    public function test_a_database_directory_inside_the_project_is_still_skipped(string $path): void
+    {
+        $this->assertPassed($this->analyzeArticleLoopIn('srv/storefront', $path));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function skippedProjectDirectoryProvider(): array
+    {
+        return [
+            'seeders' => ['database/seeders/Articles.php'],
+            'migrations' => ['database/migrations/2024_01_01_000000_articles.php'],
+            'factories' => ['database/factories/Articles.php'],
+            'pre-Laravel 8 seeds' => ['database/seeds/ArticlesTableSeeder.php'],
+            'module seeder' => ['Modules/Blog/Database/Seeders/ArticlesSeeder.php'],
+            'module factory' => ['Modules/Blog/Database/Factories/ArticleFactory.php'],
+            'module migration' => ['Modules/Blog/Database/Migrations/2024_01_01_000000_articles.php'],
+            'package migration' => ['packages/acme/blog/database/migrations/2024_01_01_000000_create_posts.php'],
+            'database migrations under app' => ['app/Database/Migrations/Runner.php'],
+            'database factories under app' => ['app/Support/Database/Factories/ConnectionResolver.php'],
+            'database seeds under app' => ['app/Domain/Database/Seeds/Runner.php'],
+            'database seeders under a module app' => ['Modules/Blog/app/Database/Seeders/Runner.php'],
+            'migrations in an app module' => ['app/Modules/Shop/Database/Migrations/2024_01_01_000000_backfill_carts.php'],
+            'lower-case migrations in an app module' => ['app/Modules/Shop/database/migrations/2024_01_01_000000_create_carts.php'],
+        ];
+    }
+
+    /**
+     * A class extending Laravel's Factory, Seeder or Migration, or a base factory or seeder
+     * named like one, is a development file wherever it sits, with the parent read through
+     * the file's imports, an alias or a fully qualified name.
+     *
+     * @dataProvider developmentParentProvider
+     */
+    #[DataProvider('developmentParentProvider')]
+    public function test_a_class_extending_laravel_scaffolding_is_a_development_file(string $path, string $imports, string $extends): void
+    {
+        $this->assertPassed($this->analyzeArticleLoopIn('srv/storefront', $path, $imports, $extends));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function developmentParentProvider(): array
+    {
+        return [
+            'imported factory' => ['app/Domain/Blog/Factories/PostFactory.php', 'use Illuminate\Database\Eloquent\Factories\Factory;', 'extends Factory'],
+            'aliased seeder' => ['app/Domain/Catalog/CatalogSeeder.php', 'use Illuminate\Database\Seeder as BaseSeeder;', 'extends BaseSeeder'],
+            'fully qualified seeder' => ['Modules/Blog/app/Seeding/BlogSeeder.php', '', 'extends \Illuminate\Database\Seeder'],
+            'factory extending a base factory' => ['app/Domain/Blog/PostFactory.php', '', 'extends BaseFactory'],
+            'seeder extending a base seeder' => ['app/Domain/Catalog/CatalogSeeder.php', 'use App\Support\Seeding\CatalogBaseSeeder;', 'extends CatalogBaseSeeder'],
+            'migration outside a migrations directory' => ['packages/acme/billing/src/migrations/2024_01_01_000000_create_invoices.php', 'use Illuminate\Database\Migrations\Migration;', 'extends Migration'],
+        ];
+    }
+
+    /**
+     * Only Laravel's own Factory, Seeder and Migration, or a base named like a factory or
+     * seeder, count: a parent of the same bare short name from another namespace, a parent
+     * named like neither, or a Migration parent in a file not named like a migration leaves
+     * the class application code.
+     *
+     * @dataProvider unrelatedParentProvider
+     */
+    #[DataProvider('unrelatedParentProvider')]
+    public function test_a_class_extending_another_parent_is_application_code(string $path, string $imports, string $extends): void
+    {
+        $result = $this->analyzeArticleLoopIn('srv/storefront', $path, $imports, $extends);
+
+        $this->assertFailed($result);
+        $this->assertCount(1, $result->getIssues());
+        $this->assertSame(Severity::High, $result->getIssues()[0]->severity);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function unrelatedParentProvider(): array
+    {
+        return [
+            'factory imported from another namespace' => ['app/Services/ClientFactory.php', 'use App\Support\Factory;', 'extends Factory'],
+            'factory resolved against the own namespace' => ['app/Services/ClientFactory.php', '', 'extends Factory'],
+            'seeder imported from another namespace' => ['app/Services/CatalogSeeder.php', 'use Acme\Seeding\Seeder;', 'extends Seeder'],
+            'factory extending a class not named like a factory' => ['app/Services/ClientFactory.php', '', 'extends Client'],
+            'seeder extending a class not named like a seeder' => ['app/Services/CatalogSeeder.php', '', 'extends Something'],
+            'migration-named file extending another class' => ['packages/acme/billing/src/migrations/2024_01_01_000000_create_invoices.php', 'use App\Support\Runner;', 'extends Runner'],
+            'migration parent in a file not named like a migration' => ['packages/acme/billing/src/InvoiceTable.php', 'use Illuminate\Database\Migrations\Migration;', 'extends Migration'],
+        ];
+    }
+
+    /**
+     * A relationship read per post in a loop, in a file that also chunks, at $path inside a
+     * project whose base path is $base below the temp directory.
+     * $imports, when given, is written above the class and $extends onto its declaration.
+     */
+    private function analyzeArticleLoopIn(string $base, string $path, string $imports = '', string $extends = ''): ResultInterface
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Fixture;
+
+use App\Models\Post;
+
+class Articles
+{
+    public function index(): void
+    {
+        Post::query()->chunk(100, fn ($posts) => null);
+
+        $posts = Post::all();
+
+        foreach ($posts as $post) {
+            echo $post->author->name;
+        }
+    }
+}
+PHP;
+
+        $code = str_replace("\nclass Articles\n", "\n".($imports === '' ? '' : $imports."\n\n").'class Articles'.($extends === '' ? '' : ' '.$extends)."\n", $code);
+
+        $tempDir = $this->createTempDirectory([
+            "{$base}/app/Models/Post.php" => self::POST_WITH_AUTHOR_MODEL,
+            "{$base}/{$path}" => $code,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+        $analyzer->setPaths(['.']);
+
+        return $analyzer->analyze();
+    }
 }

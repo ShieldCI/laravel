@@ -1394,6 +1394,19 @@ class SessionForm extends Component
     }
 }
 PHP],
+            'closure outside a class in a file calling no Volt function' => [<<<'PHP'
+<?php
+
+use App\Models\Member;
+use function App\Support\audit;
+
+$register = function () {
+    audit('register');
+    $validated = $this->validate();
+    $validated['password'] = $this->password; // reported
+    Member::create($validated); // reported
+};
+PHP],
             'Volt functional component validated array, then persisted' => [<<<'PHP'
 <?php
 

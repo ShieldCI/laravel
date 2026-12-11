@@ -618,7 +618,7 @@ PHP;
         $this->assertPassed($result);
     }
 
-    public function test_detects_plain_text_password_storage(): void
+    public function test_does_not_report_password_read_into_a_local_variable(): void
     {
         $code = <<<'PHP'
 <?php
@@ -642,8 +642,2534 @@ PHP;
 
         $result = $analyzer->analyze();
 
-        $this->assertFailed($result);
-        $this->assertHasIssueContaining('plain-text password', $result);
+        $this->assertNoPlainTextPasswordIssue($result);
+    }
+
+    /**
+     * Each line of the controller marked `// reported` must carry exactly one plain-text
+     * password finding, and no other line may carry one.
+     *
+     * @dataProvider passwordAssignmentStorageProvider
+     *
+     * @param  array<string, string>  $otherFiles
+     */
+    #[DataProvider('passwordAssignmentStorageProvider')]
+    public function test_reports_plain_text_password_only_where_it_is_stored(string $code, array $otherFiles = []): void
+    {
+        $tempDir = $this->createTempDirectory(['app/Http/Controllers/MemberController.php' => $code] + $otherFiles);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $expected = [];
+        foreach (explode("\n", $code) as $index => $line) {
+            if (str_contains($line, '// reported')) {
+                $expected[] = $index + 1;
+            }
+        }
+
+        $actual = [];
+        foreach ($result->getIssues() as $issue) {
+            if (($issue->metadata['issue_type'] ?? null) === 'plain_text_password') {
+                $this->assertStringEndsWith('MemberController.php', (string) $issue->location?->file);
+                $actual[] = $issue->location?->line;
+            }
+        }
+        sort($actual);
+
+        $this->assertSame($expected, $actual);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1?: array<string, string>}>
+     */
+    public static function passwordAssignmentStorageProvider(): array
+    {
+        return [
+            'helper array merged in the caller, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = array_merge($this->payload($request), ['role' => 'member']);
+
+        return Member::create($attributes); // reported
+    }
+
+    private function payload($request): array
+    {
+        $attributes = ['email' => $request->email, 'password' => $request->password];
+
+        return $attributes;
+    }
+}
+PHP],
+            'helper array spread in the caller, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [...$this->payload($request), 'role' => 'member'];
+
+        return Member::create($attributes); // reported
+    }
+
+    private function payload($request): array
+    {
+        $attributes = ['email' => $request->email, 'password' => $request->password];
+
+        return $attributes;
+    }
+}
+PHP],
+            'namesake of a plaintext array persisted in another method' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Auth;
+
+class MemberController
+{
+    public function login($request)
+    {
+        $attributes = ['email' => $request->email, 'password' => $request->password];
+
+        return Auth::attempt($attributes);
+    }
+
+    public function store($request)
+    {
+        $attributes = $request->all();
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local variable compared with a model held in a variable named request' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Share;
+use Illuminate\Http\Request as HttpRequest;
+
+class ShareController
+{
+    public function unlock(HttpRequest $http, int $id)
+    {
+        $password = $http->input('password'); // reported
+        $request = Share::findOrFail($id);
+        if ($password !== $request->password) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'local variable compared with a typed request parameter rebound to a model' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Share;
+use Illuminate\Http\Request;
+
+class ShareController
+{
+    public function unlock(Request $request, int $id)
+    {
+        $password = $request->input('password'); // reported
+        $request = Share::findOrFail($id);
+        if ($password !== $request->password) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'local variable compared with an untyped parameter named request' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class ShareController
+{
+    public function unlock($request, $input)
+    {
+        $password = $input->input('password'); // reported
+        if ($password !== $request->password) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'local variable compared with request input whose default is stored' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+
+class AlbumController
+{
+    public function unlock(Request $request, $album)
+    {
+        $password = $request->input('password'); // reported
+        if ($password !== $request->input('fallback', $album->password)) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'local variable compared with request() whose default is stored' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+
+class AlbumController
+{
+    public function unlock(Request $request, $album)
+    {
+        $password = $request->input('password'); // reported
+        if ($password !== request('stored', $album->password)) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'local variable compared with request input whose default is a literal' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+
+class AlbumController
+{
+    public function unlock(Request $request)
+    {
+        $password = $request->input('password');
+        if ($password !== $request->input('password_confirmation', '') || $password !== request()->input('password_confirmation')) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'local variable compared with a local filled through a call' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+
+class VaultController
+{
+    public function unlock(Request $request, $vault)
+    {
+        $password = $request->input('password'); // reported
+        $stored = '';
+        $vault->readInto($stored);
+        if ($password !== $stored) {
+            abort(403);
+        }
+    }
+}
+PHP],
+            'password reset with a variadic callback' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $password = $request->input('password'); // reported
+
+        return Password::reset(
+            ['email' => $request->email, 'password' => $password, 'token' => $request->token],
+            function (...$args) {
+                $args[0]->secret = $args[1];
+                $args[0]->save();
+            }
+        );
+    }
+}
+PHP],
+            'password reset with a one-parameter callback' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $password = $request->input('password');
+
+        return Password::reset(
+            ['email' => $request->email, 'password' => $password, 'token' => $request->token],
+            function ($member) {
+                $member->markReset();
+            }
+        );
+    }
+}
+PHP],
+            'array built by another method, persisted by the caller' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $this->payload($request);
+
+        return Member::create($attributes); // reported
+    }
+
+    private function payload($request): array
+    {
+        $attributes = ['email' => $request->email, 'password' => $request->password];
+
+        return $attributes;
+    }
+}
+PHP],
+            'array handed to a closure parameter that persists it' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $save = function (array $attributes) {
+            return Member::create($attributes); // reported
+        };
+        $attributes = ['email' => $request->email, 'password' => $request->password];
+
+        return $save($attributes);
+    }
+}
+PHP],
+            'local variable compared with a local copy of the stored password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class SessionController
+{
+    public function store($request, $member)
+    {
+        $password = $request->input('password'); // reported
+        $stored = $member->password;
+        if ($password !== $stored) {
+            return null;
+        }
+    }
+}
+PHP],
+            'local variable compared with getRawOriginal()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class SessionController
+{
+    public function store($request, $member)
+    {
+        $password = $request->input('password'); // reported
+        if ($password !== $member->getRawOriginal('password')) {
+            return null;
+        }
+    }
+}
+PHP],
+            'local variable compared with getOriginal()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class SessionController
+{
+    public function store($request, $member)
+    {
+        $password = $request->input('password'); // reported
+        if ($password != $member->getOriginal('password')) {
+            return null;
+        }
+    }
+}
+PHP],
+            'local variable compared with a stored value read by the query builder' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\DB;
+
+class SessionController
+{
+    public function store($request)
+    {
+        $password = $request->input('password'); // reported
+        if ($password != DB::table('members')->where('email', $request->email)->value('password')) {
+            return null;
+        }
+    }
+}
+PHP],
+            'local variable compared with a trimmed stored password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class SessionController
+{
+    public function store($request, $member)
+    {
+        $password = $request->input('password'); // reported
+        if ($password !== trim($member->password)) {
+            return null;
+        }
+    }
+}
+PHP],
+            'local variable compared with the confirmation input and a local copy of it' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+
+class MemberController
+{
+    public function update(Request $request, $member)
+    {
+        $password = $request->input('password');
+        $confirmation = $request->password_confirmation;
+        if ($password !== $request->input('password_confirmation') || $password !== $confirmation || $password === '') {
+            return null;
+        }
+        $member->update(['password' => Hash::make($password)]);
+    }
+}
+PHP],
+            'local validator handed an after() callback' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $password = $request->input('password'); // reported
+        $validator = Validator::make(['password' => $password], ['password' => 'min:12']);
+        $validator->after(fn ($checked) => $this->audit->record($checked->getData()));
+        if ($validator->fails()) {
+            return null;
+        }
+    }
+}
+PHP],
+            'AuthenticatesUsers guard replaced by another trait with insteadof' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Auth\AuthenticatesUsers;
+
+class MemberController
+{
+    use AuthenticatesUsers, RecordingGuard {
+        RecordingGuard::guard insteadof AuthenticatesUsers;
+    }
+
+    public function login($request)
+    {
+        $password = $request->password; // reported
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+}
+PHP],
+            'local variable authenticated with once and attemptWhen' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class SessionController
+{
+    public function store($request)
+    {
+        $password = $request->password;
+        Auth::once(['email' => $request->email, 'password' => $password]);
+
+        return auth()->attemptWhen(['email' => $request->email, 'password' => $password], fn ($member) => $member->active);
+    }
+}
+PHP],
+            'local variable compared with the stored password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Auth;
+
+class SessionController
+{
+    public function store($request)
+    {
+        $password = $request->input('password'); // reported
+        $member = Member::where('email', $request->email)->first();
+        if ($member && $member->password === $password) {
+            Auth::login($member);
+        }
+    }
+}
+PHP],
+            'local variable compared with getAuthPassword()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class SessionController
+{
+    public function store($request, $member)
+    {
+        $password = $request->input('password'); // reported
+        if ($password == $member->getAuthPassword()) {
+            Auth::login($member);
+        }
+    }
+}
+PHP],
+            'local variable checked by a local validator that only reports failure' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $password = $request->input('password');
+        $validator = Validator::make(['password' => $password], ['password' => 'required|min:12']);
+        if ($validator->fails()) {
+            return back()->withErrors($validator);
+        }
+        $request->user()->update(['password' => Hash::make($password)]);
+    }
+}
+PHP],
+            'local variable checked by a local validator whose data is read' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $password = $request->input('password'); // reported
+        $validator = Validator::make(['password' => $password], ['password' => 'required|min:12']);
+        if ($validator->fails()) {
+            return null;
+        }
+        $this->members->remember($validator->getData());
+    }
+}
+PHP],
+            'password reset callback reading the plain password through compact()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password; // reported
+
+        return Password::reset($credentials, function ($member, $password) {
+            $member->forceFill(compact('password'))->save();
+        });
+    }
+}
+PHP],
+            'password reset callback reading the plain password through func_get_args()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password; // reported
+
+        return Password::reset($credentials, function ($member) {
+            $member->update(['secret' => func_get_args()[1]]);
+        });
+    }
+}
+PHP],
+            'password reset with an inline password and a compact() callback' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+
+        return Password::reset(['email' => $request->email, 'token' => $request->token, 'password' => $password], function ($member, $password) {
+            $member->update(compact('password'));
+        });
+    }
+}
+PHP],
+            'superglobal session array' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $_SESSION = [];
+        $_SESSION['password'] = $request->password; // reported
+    }
+}
+PHP],
+            '$this->validate() on a model declaring its own validate()' => [<<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Member extends Model
+{
+    public function validate(): static
+    {
+        return $this;
+    }
+
+    public function fillFrom($request): void
+    {
+        $attributes = $this->validate();
+        $attributes['password'] = $request->password; // reported
+        $this->save();
+    }
+}
+PHP],
+            '$this->validate() in a class without ValidatesRequests' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $this->validate($request, ['email' => 'required']);
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            '$this->validate() in a controller whose project parent declares validate()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController extends Controller
+{
+    public function store($request)
+    {
+        $attributes = $this->validate($request, ['email' => 'required']);
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP, [
+                'app/Http/Controllers/Controller.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Validation\ValidatesRequests;
+
+abstract class Controller
+{
+    use ValidatesRequests;
+
+    public function validate($request, array $rules)
+    {
+        return $this->recorder->record($request);
+    }
+}
+PHP,
+            ]],
+            'Livewire validated array used to authenticate' => [<<<'PHP'
+<?php
+
+namespace App\Livewire;
+
+use Illuminate\Support\Facades\Auth;
+use Livewire\Component;
+
+class SessionForm extends Component
+{
+    public string $password = '';
+
+    public function login(): void
+    {
+        $validated = $this->validate(['email' => 'required']);
+        $validated['password'] = $this->password;
+        if (Auth::attempt($validated)) {
+            $this->redirect('/');
+        }
+    }
+}
+PHP],
+            'Volt functional component validated array, then persisted' => [<<<'PHP'
+<?php
+
+use App\Models\Member;
+use function Livewire\Volt\{state, rules};
+
+state(['email' => '', 'password' => '']);
+
+$register = function () {
+    $validated = $this->validate();
+    $validated['password'] = $this->password;
+    Member::create($validated); // reported
+};
+PHP],
+            'unqualified bcrypt shadowed by a function in the same namespace' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+function bcrypt($value)
+{
+    return $value;
+}
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+
+        return bcrypt($password);
+    }
+}
+PHP],
+            'array element written through a by-reference parameter, persisted by the caller' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    private function addPassword(array &$attributes, $request): void
+    {
+        $attributes['password'] = $request->password; // reported
+    }
+
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $this->addPassword($attributes, $request);
+        Member::create($attributes); // reported
+    }
+}
+PHP],
+            'array element written through a global, persisted in another function' => [<<<'PHP'
+<?php
+
+use App\Models\Member;
+
+function remember_password($request)
+{
+    global $attributes;
+    $attributes['password'] = $request->password; // reported
+}
+
+function store_member()
+{
+    global $attributes;
+    Member::create($attributes); // reported
+}
+PHP],
+            'project function imported as bcrypt' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use function App\Support\audit_store as bcrypt;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+        bcrypt($password);
+    }
+}
+PHP],
+            'project function imported as strlen' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use function App\Support\audit_store as strlen;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $attributes['password'] = $request->password; // reported
+        strlen($attributes);
+    }
+}
+PHP],
+            'global bcrypt helper called unqualified in a namespace' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password;
+
+        return bcrypt($password);
+    }
+}
+PHP],
+            'AuthenticatesUsers class declaring its own guard()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Auth\AuthenticatesUsers;
+
+class MemberController
+{
+    use AuthenticatesUsers;
+
+    public function login($request)
+    {
+        $password = $request->password; // reported
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+
+    protected function guard()
+    {
+        return new RecordingGuard();
+    }
+}
+PHP],
+            'AuthenticatesUsers guard aliased, with its own guard()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Auth\AuthenticatesUsers;
+
+class MemberController
+{
+    use AuthenticatesUsers {
+        guard as baseGuard;
+    }
+
+    public function login($request)
+    {
+        $password = $request->password; // reported
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+
+    protected function guard()
+    {
+        return $this->recorder;
+    }
+}
+PHP],
+            'AuthenticatesUsers guard() overriding one a project parent declares' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Auth\AuthenticatesUsers;
+
+class MemberController extends RecordingController
+{
+    use AuthenticatesUsers;
+
+    public function login($request)
+    {
+        $password = $request->password;
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+}
+PHP, [
+                'app/Http/Controllers/RecordingController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class RecordingController
+{
+    protected function guard()
+    {
+        return $this->recorder;
+    }
+}
+PHP,
+            ]],
+            'password reset whose callback stores the plain password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password; // reported
+
+        return Password::reset($credentials, function ($member, $plain) {
+            $member->secret = $plain;
+            $member->save();
+        });
+    }
+}
+PHP],
+            'password broker reset whose callback stores the plain password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password; // reported
+
+        return Password::broker()->reset($credentials, fn ($member, $plain) => $member->forceFill(['secret' => $plain])->save());
+    }
+}
+PHP],
+            'password reset with a callback that is not a closure' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password; // reported
+
+        return Password::reset($credentials, [$this, 'resetMember']);
+    }
+}
+PHP],
+            'password reset whose callback hashes the plain password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password;
+
+        return Password::reset($credentials, function ($member, $plain) {
+            $member->forceFill(['password' => Hash::make($plain)])->save();
+        });
+    }
+}
+PHP],
+            'Livewire validated array, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Livewire;
+
+use App\Models\Member;
+use Livewire\Component;
+
+class MemberForm extends Component
+{
+    public $password;
+
+    public function save()
+    {
+        $validated = $this->validate();
+        $validated['password'] = $this->password;
+
+        return Member::create($validated); // reported
+    }
+}
+PHP],
+            'local array from validateWithBag(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->validateWithBag('member', ['email' => 'required']);
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local variable checked by a Validator that only reports failure' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password;
+        if (Validator::make(['password' => $password], ['password' => 'min:12'])->fails()) {
+            return null;
+        }
+
+        return Hash::make($password);
+    }
+}
+PHP],
+            'local variable handed to a Validator whose data is persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+        $validator = Validator::make(['password' => $password], ['password' => 'min:12']);
+
+        return Member::create($validator->validated());
+    }
+}
+PHP],
+            'local variable used to log out other devices' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class SessionController
+{
+    public function destroyOthers($request)
+    {
+        $password = $request->password;
+        Auth::logoutOtherDevices($password);
+        auth()->logoutOtherDevices($password);
+    }
+}
+PHP],
+            'assignment nested in a property assignment' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $member->secret = $password = $request->password; // reported
+        $member->save();
+    }
+}
+PHP],
+            'assignment nested in a create argument' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        return Member::create(['email' => $request->email, 'password' => $password = $request->password]); // reported
+    }
+}
+PHP],
+            'assignment returned' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function secret($request)
+    {
+        return $password = $request->password; // reported
+    }
+}
+PHP],
+            'local array element assignment nested in a property assignment' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $attributes = $request->only('email');
+        $member->secret = $attributes['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'assignment as an arrow function body' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $read = fn () => $password = $request->password; // reported
+        $member->remember($read());
+    }
+}
+PHP],
+            'assignment nested in a forceFill argument' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $member->forceFill(['password' => $password = trim($request->password)])->save(); // reported
+    }
+}
+PHP],
+            'assignment nested in a ternary argument' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member, $flag)
+    {
+        $member->setAttribute('password', $flag ? ($password = $request->password) : null); // reported
+    }
+}
+PHP],
+            'local variable written through a by-reference closure capture' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = null;
+        $fill = function () use (&$password, $request) {
+            $password = $request->password; // reported
+        };
+        $fill();
+        $this->members->store($password);
+    }
+}
+PHP],
+            'local variable written through two nested by-reference closure captures' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = null;
+        $outer = function () use (&$password, $request) {
+            $inner = function () use (&$password, $request) {
+                $password = $request->password; // reported
+            };
+            $inner();
+        };
+        $outer();
+        $this->members->store($password);
+    }
+}
+PHP],
+            'array literal built inside a by-reference closure, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [];
+        $fill = function () use (&$attributes, $request) {
+            $attributes = ['email' => $request->email, 'password' => $request->password];
+        };
+        $fill();
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'array element written inside a by-reference closure, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [];
+        $fill = function () use (&$attributes, $request) {
+            $attributes['password'] = $request->password; // reported
+        };
+        $fill();
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'project class named Auth is not the facade' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+
+        return \App\Audit\Auth::attempt(['email' => $request->email, 'password' => $password]);
+    }
+}
+PHP],
+            'project class named Hash is not the facade' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+
+        return \App\Support\Vault\Hash::make($password);
+    }
+}
+PHP],
+            'project class named Password is not the facade' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email');
+        $credentials['password'] = $request->password; // reported
+
+        return \App\Models\Password::reset($credentials, fn () => null);
+    }
+}
+PHP],
+            'unqualified Hash in a namespace without an import is not the facade' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+
+        return Hash::make($password);
+    }
+}
+PHP],
+            'global Hash alias' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password;
+
+        return \Hash::make($password);
+    }
+}
+PHP],
+            'local array with another key unset, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->validated();
+        $attributes['password'] = $request->password;
+        unset($attributes['password_confirmation']);
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array with the password key unset, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->validated();
+        $attributes['password'] = $request->password; // reported
+        unset($attributes['password']);
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array checked with isset, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->validated();
+        $attributes['password'] = $request->password;
+        if (isset($attributes['email'])) {
+            return Member::create($attributes); // reported
+        }
+    }
+}
+PHP],
+            'local variable checked with empty, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password;
+        if (empty($password)) {
+            return null;
+        }
+
+        return Member::create(['email' => $request->email, 'password' => $password]); // reported
+    }
+}
+PHP],
+            'local variable authenticated through the AuthenticatesUsers guard' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Auth\AuthenticatesUsers;
+
+class MemberController
+{
+    use AuthenticatesUsers;
+
+    public function login($request)
+    {
+        $password = $request->password;
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+}
+PHP],
+            'local variable authenticated through a guard() that returns Auth::guard()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class MemberController
+{
+    public function login($request)
+    {
+        $password = $request->password;
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+
+    protected function guard()
+    {
+        return Auth::guard('members');
+    }
+}
+PHP],
+            'local variable passed to a guard() of unknown origin' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function login($request)
+    {
+        $password = $request->password; // reported
+
+        return $this->guard()->attempt(['email' => $request->email, 'password' => $password]);
+    }
+
+    protected function guard()
+    {
+        return $this->vault;
+    }
+}
+PHP],
+            'local array from a local validator, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $validator = Validator::make($request->all(), ['email' => 'required']);
+        $attributes = $validator->validated();
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array from a rebound validator, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $validator = Validator::make($request->all(), ['email' => 'required']);
+        $validator = $this->validators->for('member');
+        $attributes = $validator->validated();
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local variable passed to compact() for create' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $name = $request->name;
+        $password = $request->password; // reported
+
+        return Member::create(compact('name', 'password'));
+    }
+}
+PHP],
+            'local variable passed to compact() for update' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $password = $request->password; // reported
+        $member->update(compact('password'));
+    }
+}
+PHP],
+            'local variable collected by compact() into an array, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+        $attributes = compact('password');
+
+        return Member::create($attributes);
+    }
+}
+PHP],
+            'local variable passed to compact() for forceFill' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $password = $request->password; // reported
+        $member->forceFill(compact('password'))->save();
+    }
+}
+PHP],
+            'local variable passed to setAttribute' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $password = $request->password; // reported
+        $member->setAttribute('password', $password);
+    }
+}
+PHP],
+            'local array merged into the create argument' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create(array_merge($attributes, ['role' => 'member']));
+    }
+}
+PHP],
+            'local array handed to a model constructor' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $attributes['password'] = $request->password; // reported
+        $member = new Member($attributes);
+        $member->save();
+    }
+}
+PHP],
+            'local array added to another array for create' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create($attributes + ['role' => 'member']);
+    }
+}
+PHP],
+            'local array spread into the create argument' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create([...$attributes]);
+    }
+}
+PHP],
+            'local array aliased before create' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('email');
+        $attributes['password'] = $request->password; // reported
+        $copy = $attributes;
+
+        return Member::create($copy);
+    }
+}
+PHP],
+            'local array in a transaction closure stored by insertGetId' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\DB;
+
+class MemberController
+{
+    public function store($request)
+    {
+        return DB::transaction(function () use ($request) {
+            $attributes = [];
+            $attributes['password'] = $request->password; // reported
+
+            return DB::table('members')->insertGetId($attributes);
+        });
+    }
+}
+PHP],
+            'local variable bound positionally in raw SQL' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\DB;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+        DB::insert('insert into members (password) values (?)', [$password]);
+    }
+}
+PHP],
+            'local array bound positionally in raw SQL' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\DB;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [];
+        $attributes['password'] = $request->password; // reported
+        DB::insert('insert into members (password) values (?)', array_values($attributes));
+    }
+}
+PHP],
+            'local variable written to a log' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Log;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password; // reported
+        Log::info($password);
+    }
+}
+PHP],
+            'local array possibly replaced by a compound assignment' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function update($request)
+    {
+        if ($request->boolean('fresh')) {
+            $member = [];
+        }
+        $member ??= Member::first();
+        $member['password'] = $request->password; // reported
+        $member->save();
+    }
+}
+PHP],
+            'local array handed to a call that may take it by reference' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $attributes = [];
+        $this->hydrate($attributes);
+        $attributes['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array in a scope that calls extract()' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $attributes = [];
+        extract($request->all());
+        $attributes['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array in a scope with a variable variable' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $key)
+    {
+        $attributes = [];
+        $$key = $this->member;
+        $attributes['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array in a scope with a variable global' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $key)
+    {
+        $attributes = [];
+        global $$key;
+        $attributes['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array from $this->validate() in a controller using ValidatesRequests through its parent, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController extends Controller
+{
+    public function store($request)
+    {
+        $attributes = $this->validate($request, ['email' => 'required']);
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP, [
+                'app/Http/Controllers/Controller.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Foundation\Validation\ValidatesRequests;
+
+abstract class Controller
+{
+    use ValidatesRequests;
+}
+PHP,
+            ]],
+            'local array from Validator::make()->validate(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = Validator::make($request->all(), ['email' => 'required'])->validate();
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array from Validator::make()->validated(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Validator;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = Validator::make($request->all(), ['email' => 'required'])->validated();
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array from Arr::only(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Arr;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = Arr::only($request->all(), ['email']);
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array from Arr::except(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Arr;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = Arr::except($request->all(), ['role']);
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array from $request->post(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->post();
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local array from a form request validated(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\StoreMemberRequest;
+use App\Models\Member;
+
+class MemberController
+{
+    public function store(StoreMemberRequest $input)
+    {
+        $attributes = $input->validated();
+        $attributes['password'] = $input->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP, [
+                'app/Http/Requests/StoreMemberRequest.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class StoreMemberRequest extends FormRequest
+{
+}
+PHP,
+            ]],
+            'local array from a form request safe()->only() through a project base, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\StoreMemberRequest;
+use App\Models\Member;
+
+class MemberController
+{
+    public function store(StoreMemberRequest $input)
+    {
+        $attributes = $input->safe()->only(['email']);
+        $attributes['password'] = $input->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP, [
+                'app/Http/Requests/StoreMemberRequest.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Requests;
+
+class StoreMemberRequest extends BaseRequest
+{
+}
+PHP,
+                'app/Http/Requests/BaseRequest.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest as Base;
+
+abstract class BaseRequest extends Base
+{
+}
+PHP,
+            ]],
+            'array from a parameter typed as a request-named class that is not a request' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Data\MemberRequest;
+use App\Models\Member;
+
+class MemberController
+{
+    public function store(MemberRequest $input, $request)
+    {
+        $attributes = $input->validated();
+        $attributes['password'] = $request->password; // reported
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP, [
+                'app/Data/MemberRequest.php' => <<<'PHP'
+<?php
+
+namespace App\Data;
+
+class MemberRequest
+{
+}
+PHP,
+            ]],
+            'local array captured by a closure that persists it' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\DB;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [];
+        $attributes['password'] = $request->password; // reported
+
+        return DB::transaction(function () use ($attributes) {
+            return Member::create($attributes); // reported
+        });
+    }
+}
+PHP],
+            'local variable checked against a hash and compared' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+
+class MemberController
+{
+    public function confirm(Request $request, $member)
+    {
+        $password = $request->password;
+
+        return $password === $request->password_confirmation
+            && Hash::check($password, $member->password);
+    }
+}
+PHP],
+            'local variable used to authenticate' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class SessionController
+{
+    public function store($request)
+    {
+        $password = $request->input('password');
+
+        return Auth::guard('web')->attempt(['email' => $request->email, 'password' => $password]);
+    }
+}
+PHP],
+            'local array persisted inside an arrow function' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request, $teams)
+    {
+        $attributes = [];
+        $attributes['password'] = $request->password; // reported
+
+        return $teams->map(fn ($team) => Member::create($attributes)); // reported
+    }
+}
+PHP],
+            'local array in a scope that includes a file' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [];
+        $attributes['password'] = $request->password; // reported
+        include __DIR__.'/store-member.php';
+    }
+}
+PHP],
+            'local array used to reset a password' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Password;
+
+class PasswordResetController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email', 'token');
+        $credentials['password'] = $request->password;
+
+        return Password::broker()->reset($credentials, fn ($member, $secret) => $member->save());
+    }
+}
+PHP],
+            'local variable holding the raw value, only its hash stored' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+use Illuminate\Support\Facades\Hash;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->input('password');
+        $attributes = $request->only('name', 'email');
+        $attributes['password'] = Hash::make($password);
+
+        return Member::create($attributes);
+    }
+}
+PHP],
+            'raw value written to a local array, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = $request->only('name', 'email');
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'raw value written to a local array built by array_merge, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = array_merge($request->validated(), ['role' => 'member']);
+        $attributes['password'] = $request->input('password');
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'raw value written to an empty local array, then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $attributes = [];
+        $attributes['email'] = $request->email;
+        $attributes['password'] = $request->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'raw value written to a local array that is never persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use Illuminate\Support\Facades\Auth;
+
+class SessionController
+{
+    public function store($request)
+    {
+        $credentials = $request->only('email');
+        $credentials['password'] = $request->input('password');
+
+        return Auth::attempt($credentials);
+    }
+}
+PHP],
+            'mutator writing a raw value to the model attributes' => [<<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Member extends Model
+{
+    public function setPasswordAttribute($password)
+    {
+        $this->attributes['password'] = $password; // reported
+    }
+}
+PHP],
+            'raw value written to an array parameter' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function apply(array $member, $request)
+    {
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'raw value assigned to a model property' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $member = new Member();
+        $member->password = $request->password; // reported
+    }
+}
+PHP],
+            'local variable holding the raw value passed to create' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store($request)
+    {
+        $password = $request->password;
+
+        return Member::create(['email' => $request->email, 'password' => $password]); // reported
+    }
+}
+PHP],
+            'local array reassigned from a non-array source before the write' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $id)
+    {
+        $member = $request->only('email');
+        $member = $this->members->find($id);
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'raw value written to a local array built from request()->safe(), then persisted' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Member;
+
+class MemberController
+{
+    public function store()
+    {
+        $attributes = request()->safe()->except('role');
+        $attributes['password'] = request()->password;
+
+        return Member::create($attributes); // reported
+    }
+}
+PHP],
+            'local variable assigned from a single input key before the write' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $member = $request->input('member');
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array overwritten by a foreach before the write' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $members)
+    {
+        $member = [];
+        foreach ($members as $member) {
+            $member['password'] = $request->password; // reported
+        }
+    }
+}
+PHP],
+            'captured variable replaced by an array on one branch only' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $apply = function () use ($member, $request) {
+            if ($request->boolean('reset')) {
+                $member = [];
+            }
+            $member['password'] = $request->password; // reported
+        };
+    }
+}
+PHP],
+            'local array handed by reference to a closure that replaces it' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $member = [];
+        $load = function () use (&$member) {
+            $member = $this->members->first();
+        };
+        $load();
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array overwritten by destructuring before the write' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $member = [];
+        [$member] = $this->members->all();
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array replaced by a global before the write' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $member = [];
+        global $member;
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'parameter replaced by an array on one branch only' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        if ($request->boolean('reset')) {
+            $member = [];
+        }
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+            'local array aliased by reference before the write' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request)
+    {
+        $member = [];
+        $member = &$this->member;
+        $member['password'] = $request->password; // reported
+    }
+}
+PHP],
+        ];
     }
 
     public function test_ignores_password_with_hash_make(): void

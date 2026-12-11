@@ -23,6 +23,7 @@ use ShieldCI\Concerns\DetectsLaravelVersion;
 use ShieldCI\Concerns\TracksImportedNames;
 use ShieldCI\Support\ClassHierarchyIndex;
 use ShieldCI\Support\EloquentModelDetector;
+use ShieldCI\Support\FunctionScopeIndex;
 use ShieldCI\Support\ModelCastResolver;
 
 /**
@@ -144,6 +145,104 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
     private array $enclosingFunctions = [];
 
     private ?Node $enclosingFunctionsRoot = null;
+
+    /**
+     * Functions that always return a new array, so a variable assigned from one is a plain local array.
+     */
+    private const ARRAY_RETURNING_FUNCTIONS = [
+        'array_chunk', 'array_column', 'array_combine', 'array_diff', 'array_diff_assoc',
+        'array_diff_key', 'array_fill', 'array_fill_keys', 'array_filter', 'array_flip',
+        'array_intersect', 'array_intersect_assoc', 'array_intersect_key', 'array_keys',
+        'array_map', 'array_merge', 'array_merge_recursive', 'array_pad', 'array_replace',
+        'array_replace_recursive', 'array_reverse', 'array_slice', 'array_unique',
+        'array_values', 'compact',
+    ];
+
+    /**
+     * Request methods that return an array whatever their arguments.
+     */
+    private const REQUEST_ARRAY_METHODS = ['only', 'except', 'validate', 'validateWithBag'];
+
+    /**
+     * Request methods that return an array when called without a key.
+     */
+    private const REQUEST_ARRAY_METHODS_WITHOUT_KEY = ['all', 'validated', 'input', 'post'];
+
+    /**
+     * Classes a request parameter may be typed as, or extend, for its arrays to count as local.
+     */
+    private const REQUEST_CLASSES = [
+        'illuminate\\http\\request',
+        'illuminate\\foundation\\http\\formrequest',
+    ];
+
+    /**
+     * Functions that read a variable in place without letting it escape: hashing, verifying
+     * and measuring a password.
+     */
+    private const PASSWORD_SAFE_FUNCTIONS = ['bcrypt', 'password_hash', 'password_verify', 'strlen', 'mb_strlen'];
+
+    /**
+     * Functions that read or write the local variables they are not handed, so variable flow
+     * through a scope that calls one cannot be followed.
+     */
+    private const SCOPE_OPAQUE_FUNCTIONS = ['compact', 'extract', 'get_defined_vars', 'parse_str', 'func_get_args', 'func_get_arg'];
+
+    /**
+     * Variables PHP shares across every scope, so they are never a function's own array.
+     */
+    private const SUPERGLOBALS = ['_SESSION', '_COOKIE', '_GET', '_POST', '_REQUEST', '_SERVER', '_ENV', '_FILES', 'GLOBALS'];
+
+    /**
+     * Validator methods that report the outcome of validation without handing back its data.
+     * after() and sometimes() are not among them: their callbacks receive the validator or
+     * its data.
+     */
+    private const VALIDATOR_OUTCOME_METHODS = ['fails', 'passes', 'errors', 'messages'];
+
+    /**
+     * Classes whose `$this->validate()` is Laravel's, returning the validated array.
+     */
+    private const VALIDATE_PROVIDERS = [
+        'illuminate\\foundation\\validation\\validatesrequests',
+        'livewire\\component',
+        'livewire\\volt\\component',
+    ];
+
+    private const HASH_FACADE = 'Illuminate\\Support\\Facades\\Hash';
+
+    private const AUTH_FACADE = 'Illuminate\\Support\\Facades\\Auth';
+
+    private const PASSWORD_FACADE = 'Illuminate\\Support\\Facades\\Password';
+
+    private const VALIDATOR_FACADE = 'Illuminate\\Support\\Facades\\Validator';
+
+    private const ARR_CLASS = 'Illuminate\\Support\\Arr';
+
+    /**
+     * Auth guard methods that check or rehash a password without storing it raw.
+     */
+    private const AUTH_GUARD_METHODS = ['attempt', 'attemptWhen', 'once', 'validate', 'logoutOtherDevices'];
+
+    private const AUTHENTICATES_USERS = 'Illuminate\\Foundation\\Auth\\AuthenticatesUsers';
+
+    /** @var array<string, bool> base path and class => whether it is a request class */
+    private array $requestClassCache = [];
+
+    /**
+     * Per-file memo of scope scans, keyed by scope id and variable name. Scope ids are object
+     * ids, which PHP reuses once a file's index is freed, so it is cleared for every file.
+     *
+     * @var array<string, mixed>
+     */
+    private array $scopeScanCache = [];
+
+    /**
+     * Per-file memo of the names each scope writes indirectly, cleared with the scan cache.
+     *
+     * @var array<int, array<string, true>>
+     */
+    private array $indirectlyWrittenCache = [];
 
     public function __construct(
         private ParserInterface $parser
@@ -397,7 +496,15 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
-            $this->detectPlainTextPasswordStorage($file, $ast, $issues);
+            // Built only once a file holds a password write that needs it: most files do not.
+            $this->scopeScanCache = [];
+            $this->indirectlyWrittenCache = [];
+            $index = null;
+            $scopes = static function () use (&$index, $ast): FunctionScopeIndex {
+                return $index ??= new FunctionScopeIndex($ast);
+            };
+
+            $this->detectPlainTextPasswordStorage($file, $ast, $scopes, $issues);
             $this->detectPlainTextPasswordInMethodCalls($file, $ast, $issues);
         }
     }
@@ -712,15 +819,17 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
 
     /**
      * @param  array<Node>  $ast
+     * @param  \Closure(): FunctionScopeIndex  $scopes
      * @param  array<int, Issue>  $issues
      */
-    private function detectPlainTextPasswordStorage(string $file, array $ast, array &$issues): void
+    private function detectPlainTextPasswordStorage(string $file, array $ast, \Closure $scopes, array &$issues): void
     {
         /** @var array<Node\Expr\Assign> $assignments */
         $assignments = $this->parser->findNodes($ast, Node\Expr\Assign::class);
 
         $hasherVars = $this->findHasherVariables($assignments);
         $taintedVars = $this->findTaintedPasswordVariables($assignments, $hasherVars);
+        $plaintextVars = array_values(array_unique($this->findPlaintextPasswordArrayVariables($assignments, $hasherVars, $taintedVars)));
 
         foreach ($assignments as $assign) {
             if (! $assign instanceof Node\Expr\Assign) {
@@ -741,6 +850,10 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
 
             if ($assign->var instanceof Node\Expr\PropertyFetch
                 && $this->modelsHashPassword($this->instanceModels($assign->var->var, $ast))) {
+                continue;
+            }
+
+            if ($this->isLocalPasswordWriteNotStoredHere($assign, $scopes(), $plaintextVars)) {
                 continue;
             }
 
@@ -765,7 +878,7 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         $assignments = $this->parser->findNodes($ast, Node\Expr\Assign::class);
         $hasherVars = $this->findHasherVariables($assignments);
         $taintedVars = $this->findTaintedPasswordVariables($assignments, $hasherVars);
-        $plaintextVars = $this->findPlaintextPasswordArrayVariables($assignments, $hasherVars, $taintedVars);
+        $plaintextVars = array_values(array_unique($this->findPlaintextPasswordArrayVariables($assignments, $hasherVars, $taintedVars)));
 
         /** @var array<Node\Expr\MethodCall> $methodCalls */
         $methodCalls = $this->parser->findNodes($ast, Node\Expr\MethodCall::class);
@@ -2190,6 +2303,1198 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         }
 
         return false;
+    }
+
+    /**
+     * Whether a raw password written to a local variable (`$password = ...`) or to a local
+     * array (`$data['password'] = ...`) is provably not stored by this assignment, so the
+     * assignment line need not be reported.
+     *
+     * The variable must not be visible to anything that could store it: the scope must be
+     * readable (no compact(), extract(), variable variables, include or eval), and every read
+     * of the variable in its function must be one of
+     * - a direct argument of a persistence call that the method-call check reports, so the
+     *   report moves to that call rather than disappearing: `$data` itself for the array, or
+     *   the value under `'password'` in an inline array literal for `$password`;
+     * - an argument of a consumer that only hashes, verifies or measures it, or authenticates
+     *   with it (Hash::make(), password_verify(), Auth::attempt(), Password::reset(), ...),
+     *   directly or inside an inline array literal;
+     * - an operand of a comparison.
+     * Any other read (another call, a return, an alias, a closure `use`, an arrow function,
+     * a by-reference or compound assignment) keeps the report. A local array must also be
+     * provably a plain local array (see isProvenLocalArray()).
+     *
+     * @param  array<int, string>  $plaintextVars  Plaintext-password array names, matched across the file as the call check matches them
+     */
+    private function isLocalPasswordWriteNotStoredHere(Node\Expr\Assign $assign, FunctionScopeIndex $scopes, array $plaintextVars): bool
+    {
+        $target = $assign->var;
+
+        if ($target instanceof Node\Expr\Variable && is_string($target->name)) {
+            $name = $target->name;
+            $arrayForm = false;
+        } elseif ($target instanceof Node\Expr\ArrayDimFetch
+            && $target->var instanceof Node\Expr\Variable
+            && is_string($target->var->name)) {
+            $name = $target->var->name;
+            $arrayForm = true;
+        } else {
+            return false;
+        }
+
+        // An assignment used as an expression hands its value on to whatever contains it.
+        if (! $scopes->parentOf($assign) instanceof Node\Stmt\Expression) {
+            return false;
+        }
+
+        $scope = $scopes->scopeOf($assign);
+
+        if ($scope === null || $scopes->functionOf($scope) === null) {
+            return false;
+        }
+
+        if ($arrayForm && ! $this->isProvenLocalArray($name, $assign, $scope, $scopes)) {
+            return false;
+        }
+
+        // Everything below depends only on the scope and the variable, so a method writing the
+        // same variable many times scans its body once.
+        $cacheKey = 'reads:'.$scope.':'.$name.':'.($arrayForm ? 'array' : 'bare');
+        $verdict = $this->scopeScanCache[$cacheKey]
+            ??= $this->scopeKeepsVariableLocal($name, $arrayForm, $scope, $scopes, $plaintextVars);
+
+        return $verdict === true;
+    }
+
+    /**
+     * The scope-wide half of isLocalPasswordWriteNotStoredHere().
+     *
+     * @param  array<int, string>  $plaintextVars  Plaintext-password array names, matched across the file as the call check matches them
+     */
+    private function scopeKeepsVariableLocal(string $name, bool $arrayForm, int $scope, FunctionScopeIndex $scopes, array $plaintextVars): bool
+    {
+        if ($this->isScopeOpaque($scope, $scopes)) {
+            return false;
+        }
+
+        // A closure importing the variable by reference writes the enclosing scope's variable,
+        // whose reads are out of sight here.
+        if (count($this->scopesSharingVariable($scope, $name, $scopes)) > 1) {
+            return false;
+        }
+
+        if ($this->isReadByArrowFunction($name, $scope, $scopes)) {
+            return false;
+        }
+
+        foreach ($scopes->variablesNamed($scope, $name) as $variable) {
+            if ($this->isVariableWrite($variable, $scopes)) {
+                continue;
+            }
+
+            if (! $this->isReadThatKeepsPasswordLocal($variable, $name, $arrayForm, $scopes, $plaintextVars)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether code in a scope can reach its local variables without naming them.
+     */
+    private function isScopeOpaque(int $scope, FunctionScopeIndex $scopes): bool
+    {
+        $opaque = $this->scopeScanCache['opaque:'.$scope] ??= $this->scanScopeOpaque($scope, $scopes);
+
+        return $opaque === true;
+    }
+
+    private function scanScopeOpaque(int $scope, FunctionScopeIndex $scopes): bool
+    {
+        foreach ([$scope, ...$scopes->arrowFunctionScopesWithin($scope)] as $checked) {
+            foreach ($scopes->nodesIn($checked) as $node) {
+                if ($node instanceof Node\Expr\Variable && ! is_string($node->name)) {
+                    return true;
+                }
+
+                if ($node instanceof Node\Expr\Include_ || $node instanceof Node\Expr\Eval_) {
+                    return true;
+                }
+
+                if ($this->callsFunction($node, self::SCOPE_OPAQUE_FUNCTIONS, $scopes)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a variable occurrence is written rather than read: `$var = ...` or
+     * `$var[...] = ...`, at any depth of offsets.
+     */
+    private function isVariableWrite(Node\Expr\Variable $variable, FunctionScopeIndex $scopes): bool
+    {
+        $child = $variable;
+        $parent = $scopes->parentOf($variable);
+
+        while ($parent instanceof Node\Expr\ArrayDimFetch && $parent->var === $child) {
+            $child = $parent;
+            $parent = $scopes->parentOf($parent);
+        }
+
+        return $parent instanceof Node\Expr\Assign && $parent->var === $child;
+    }
+
+    /**
+     * @param  array<int, string>  $plaintextVars  Plaintext-password array names, matched across the file as the call check matches them
+     */
+    private function isReadThatKeepsPasswordLocal(
+        Node\Expr\Variable $read,
+        string $name,
+        bool $arrayForm,
+        FunctionScopeIndex $scopes,
+        array $plaintextVars,
+    ): bool {
+        if ($this->isPresenceCheckOrOtherKeyUnset($read, $scopes)) {
+            return true;
+        }
+
+        $parent = $scopes->parentOf($read);
+
+        // A comparison reads nothing out when the other side is provably not a stored value:
+        // checking the plain password against what is stored means the store holds it raw.
+        if ($parent instanceof Node\Expr\BinaryOp\Identical
+            || $parent instanceof Node\Expr\BinaryOp\NotIdentical
+            || $parent instanceof Node\Expr\BinaryOp\Equal
+            || $parent instanceof Node\Expr\BinaryOp\NotEqual) {
+            return $this->isUnstoredValue($parent->left === $read ? $parent->right : $parent->left, $scopes->scopeOf($read) ?? 0, $scopes, true);
+        }
+
+        $argument = $read;
+
+        if ($parent instanceof Node\Expr\ArrayItem) {
+            if ($parent->value !== $read || $parent->byRef || $parent->unpack) {
+                return false;
+            }
+
+            $array = $scopes->parentOf($parent);
+
+            if (! $array instanceof Node\Expr\Array_) {
+                return false;
+            }
+
+            $argument = $array;
+            $parent = $scopes->parentOf($array);
+        }
+
+        if (! $parent instanceof Node\Arg || $parent->value !== $argument || $parent->unpack || $parent->byRef) {
+            return false;
+        }
+
+        $call = $scopes->parentOf($parent);
+
+        if ($this->isPersistenceCall($call)) {
+            // The method-call check reports `$data` itself when it holds a plaintext password,
+            // and an inline `'password' => $password`, so the report moves to the call.
+            if ($arrayForm) {
+                return $argument === $read
+                    && $call !== null
+                    && in_array($name, $plaintextVars, true);
+            }
+
+            return $argument !== $read && $this->passwordKeyHolds($read, $scopes);
+        }
+
+        return $this->isPasswordSafeConsumer($call, $scopes);
+    }
+
+    /**
+     * Whether an expression is provably not a stored value: a literal; a request input such
+     * as `$request->password_confirmation`, `$request->input('password_confirmation')` or
+     * `request('password_confirmation')`, read from a provable request (see
+     * isProvableRequest()) with no default or a literal one; or, when `$followLocal`, a local
+     * assigned only from those and never handed to a call, which could fill it by reference.
+     */
+    private function isUnstoredValue(Node\Expr $expr, int $scope, FunctionScopeIndex $scopes, bool $followLocal): bool
+    {
+        if ($this->isLiteral($expr)) {
+            return true;
+        }
+
+        if ($expr instanceof Node\Expr\PropertyFetch) {
+            return $expr->name instanceof Node\Identifier && $this->isProvableRequest($expr->var, $scope, $scopes);
+        }
+
+        if ($expr instanceof Node\Expr\MethodCall) {
+            return $expr->name instanceof Node\Identifier
+                && in_array($expr->name->name, ['input', 'get', 'post', 'query', 'json'], true)
+                && $this->hasNoStoredDefault($expr->args)
+                && $this->isProvableRequest($expr->var, $scope, $scopes);
+        }
+
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $expr->args !== []
+                && $this->hasNoStoredDefault($expr->args)
+                && $this->callsFunction($expr, ['request'], $scopes);
+        }
+
+        if (! $followLocal || ! $expr instanceof Node\Expr\Variable || ! is_string($expr->name)) {
+            return false;
+        }
+
+        $name = $expr->name;
+        $function = $scopes->functionOf($scope);
+
+        if ($function === null
+            || $this->isParameterOrCapture($name, $function)
+            || isset($this->indirectlyWrittenNames($scope, $scopes)[$name])) {
+            return false;
+        }
+
+        $assigned = false;
+
+        foreach ($scopes->variablesNamed($scope, $name) as $variable) {
+            $parent = $scopes->parentOf($variable);
+
+            if ($parent instanceof Node\Arg) {
+                return false;
+            }
+
+            if (! $parent instanceof Node\Expr\Assign || $parent->var !== $variable) {
+                continue;
+            }
+
+            if (! $this->isUnstoredValue($parent->expr, $scope, $scopes, false)) {
+                return false;
+            }
+
+            $assigned = true;
+        }
+
+        return $assigned;
+    }
+
+    private function isLiteral(Node\Expr $expr): bool
+    {
+        return $expr instanceof Node\Scalar\String_
+            || $expr instanceof Node\Scalar\Int_
+            || $expr instanceof Node\Scalar\Float_
+            || $expr instanceof Node\Expr\ConstFetch;
+    }
+
+    /**
+     * Whether a request read takes a key alone, or a key and a literal default.
+     *
+     * @param  array<Node>  $args  Raw argument list; a placeholder is not a plain read
+     */
+    private function hasNoStoredDefault(array $args): bool
+    {
+        if (count($args) === 1) {
+            return $args[0] instanceof Node\Arg && ! $args[0]->unpack;
+        }
+
+        return count($args) === 2
+            && $args[0] instanceof Node\Arg
+            && $args[1] instanceof Node\Arg
+            && $this->isLiteral($args[1]->value);
+    }
+
+    /**
+     * Whether an expression is provably the current request: `request()`, `$this` in a class
+     * provably extending Illuminate's Request or FormRequest, or a parameter typed as one of
+     * those (or a provable FormRequest subclass) that the function never rebinds. A variable
+     * that is merely named `$request` is not enough.
+     */
+    private function isProvableRequest(Node\Expr $expr, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $expr->args === [] && $this->callsFunction($expr, ['request'], $scopes);
+        }
+
+        if (! $expr instanceof Node\Expr\Variable || ! is_string($expr->name) || ! $this->parser instanceof AstParser) {
+            return false;
+        }
+
+        if ($expr->name === 'this') {
+            $class = $scopes->parentOf($expr);
+
+            while ($class !== null && ! $class instanceof Node\Stmt\Class_) {
+                $class = $scopes->parentOf($class);
+            }
+
+            $parent = $class?->extends === null ? null : $scopes->resolvedClassName($class->extends);
+
+            return $parent !== null && $this->isRequestClass($this->parser, $parent, 0);
+        }
+
+        $function = $scopes->functionOf($scope);
+
+        if ($function === null || isset($this->indirectlyWrittenNames($scope, $scopes)[$expr->name])) {
+            return false;
+        }
+
+        foreach ($scopes->variablesNamed($scope, $expr->name) as $variable) {
+            $assign = $scopes->parentOf($variable);
+
+            if ($assign instanceof Node\Expr\Assign && $assign->var === $variable) {
+                return false;
+            }
+        }
+
+        foreach ($function->getParams() as $param) {
+            if (! $param->var instanceof Node\Expr\Variable || $param->var->name !== $expr->name) {
+                continue;
+            }
+
+            $type = $param->type instanceof Node\NullableType ? $param->type->type : $param->type;
+            $fqn = $type instanceof Node\Name ? $scopes->resolvedClassName($type) : null;
+
+            return $fqn !== null && $this->isRequestClass($this->parser, $fqn, 0);
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a read takes nothing out of the variable: `isset(...)` or `empty(...)` of it or
+     * of an offset of it, or `unset($var['key'])` of a key other than 'password'.
+     */
+    private function isPresenceCheckOrOtherKeyUnset(Node\Expr\Variable $read, FunctionScopeIndex $scopes): bool
+    {
+        $node = $read;
+        $parent = $scopes->parentOf($read);
+
+        while ($parent instanceof Node\Expr\ArrayDimFetch && $parent->var === $node) {
+            $node = $parent;
+            $parent = $scopes->parentOf($parent);
+        }
+
+        if ($parent instanceof Node\Expr\Isset_ || ($parent instanceof Node\Expr\Empty_ && $parent->expr === $node)) {
+            return true;
+        }
+
+        if (! $parent instanceof Node\Stmt\Unset_ || ! $node instanceof Node\Expr\ArrayDimFetch) {
+            return false;
+        }
+
+        $offset = $scopes->parentOf($read);
+
+        return $offset instanceof Node\Expr\ArrayDimFetch
+            && $offset->dim instanceof Node\Scalar\String_
+            && $offset->dim->value !== 'password';
+    }
+
+    /**
+     * Whether a class name, resolved through the file's namespace and imports, is `$fqn` or
+     * the global alias of its short name (`\Hash`, or `Hash` in the global namespace).
+     */
+    private function namesClass(Node\Name $name, string $fqn, FunctionScopeIndex $scopes): bool
+    {
+        $resolved = $scopes->resolvedClassName($name);
+
+        if ($resolved === null) {
+            return false;
+        }
+
+        $resolved = strtolower($resolved);
+        $shortName = substr($fqn, (int) strrpos($fqn, '\\') + 1);
+
+        return $resolved === strtolower($fqn) || $resolved === strtolower($shortName);
+    }
+
+    /**
+     * Whether an expression is a call to one of the global functions `$functions`, after
+     * `use function` imports.
+     *
+     * @param  array<int, string>  $functions  Lowercase global function names
+     */
+    private function callsFunction(Node $expr, array $functions, FunctionScopeIndex $scopes): bool
+    {
+        return $expr instanceof Node\Expr\FuncCall
+            && $expr->name instanceof Node\Name
+            && in_array($scopes->resolvedFunctionName($expr->name), $functions, true);
+    }
+
+    /**
+     * Whether an expression is a static call `$method` on the class `$fqn`.
+     */
+    private function isStaticCallOn(Node\Expr $expr, string $fqn, string $method, FunctionScopeIndex $scopes): bool
+    {
+        return $expr instanceof Node\Expr\StaticCall
+            && $expr->class instanceof Node\Name
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->name === $method
+            && $this->namesClass($expr->class, $fqn, $scopes);
+    }
+
+    /**
+     * Whether a variable is a scope's own result of Validator::make(): every assignment to it
+     * is from Validator::make(), and it is not a parameter, a captured variable or written any
+     * other way.
+     */
+    private function isLocalValidator(string $name, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        $function = $scopes->functionOf($scope);
+
+        if ($function === null || $this->isParameterOrCapture($name, $function)) {
+            return false;
+        }
+
+        if (isset($this->indirectlyWrittenNames($scope, $scopes)[$name])) {
+            return false;
+        }
+
+        $assigned = false;
+
+        foreach ($scopes->variablesNamed($scope, $name) as $variable) {
+            $assign = $scopes->parentOf($variable);
+
+            if (! $assign instanceof Node\Expr\Assign || $assign->var !== $variable) {
+                continue;
+            }
+
+            if (! $this->isStaticCallOn($assign->expr, self::VALIDATOR_FACADE, 'make', $scopes)) {
+                return false;
+            }
+
+            $assigned = true;
+        }
+
+        return $assigned;
+    }
+
+    private function isParameterOrCapture(string $name, Node\FunctionLike $function): bool
+    {
+        foreach ($function->getParams() as $param) {
+            if ($param->var instanceof Node\Expr\Variable && $param->var->name === $name) {
+                return true;
+            }
+        }
+
+        if ($function instanceof Node\Expr\Closure) {
+            foreach ($function->uses as $use) {
+                if ($use->var->name === $name) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The scope a variable is written in, followed by each enclosing scope that shares it
+     * because the closure in between imports it by reference.
+     *
+     * @return non-empty-list<int>
+     */
+    private function scopesSharingVariable(int $scope, string $name, FunctionScopeIndex $scopes): array
+    {
+        $shared = [$scope];
+
+        while (($function = $scopes->functionOf($scope)) instanceof Node\Expr\Closure
+            && ($outer = $scopes->outerOf($scope)) !== null) {
+            $byReference = false;
+
+            foreach ($function->uses as $use) {
+                $byReference = $byReference || ($use->byRef && $use->var->name === $name);
+            }
+
+            if (! $byReference) {
+                break;
+            }
+
+            $shared[] = $scope = $outer;
+        }
+
+        return $shared;
+    }
+
+    /**
+     * Whether a variable is the value of a `'password' => ...` array item.
+     */
+    private function passwordKeyHolds(Node\Expr\Variable $read, FunctionScopeIndex $scopes): bool
+    {
+        $item = $scopes->parentOf($read);
+
+        return $item instanceof Node\Expr\ArrayItem
+            && $item->key instanceof Node\Scalar\String_
+            && $item->key->value === 'password';
+    }
+
+    private function isPersistenceCall(?Node $call): bool
+    {
+        return ($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\StaticCall)
+            && $call->name instanceof Node\Identifier
+            && in_array($call->name->name, self::PASSWORD_PERSISTENCE_METHODS, true);
+    }
+
+    /**
+     * A call that hashes, verifies or measures a password, validates it without handing the
+     * data back, or authenticates with it, without storing it.
+     */
+    private function isPasswordSafeConsumer(?Node $call, FunctionScopeIndex $scopes): bool
+    {
+        if ($call instanceof Node\Expr\FuncCall) {
+            return $this->callsFunction($call, self::PASSWORD_SAFE_FUNCTIONS, $scopes);
+        }
+
+        if ($call instanceof Node\Expr\StaticCall) {
+            if (! $call->class instanceof Node\Name || ! $call->name instanceof Node\Identifier) {
+                return false;
+            }
+
+            $method = $call->name->name;
+
+            if ($method === 'make' && $this->namesClass($call->class, self::VALIDATOR_FACADE, $scopes)) {
+                return $this->validatorOnlyReportsOutcome($call, $scopes);
+            }
+
+            if (in_array($method, ['reset', 'sendResetLink'], true) && $this->namesClass($call->class, self::PASSWORD_FACADE, $scopes)) {
+                return $method === 'sendResetLink' || $this->resetCallbackKeepsPasswordHashed($call, $scopes);
+            }
+
+            return (in_array($method, ['make', 'check'], true) && $this->namesClass($call->class, self::HASH_FACADE, $scopes))
+                || (in_array($method, self::AUTH_GUARD_METHODS, true) && $this->namesClass($call->class, self::AUTH_FACADE, $scopes));
+        }
+
+        if (! $call instanceof Node\Expr\MethodCall || ! $call->name instanceof Node\Identifier) {
+            return false;
+        }
+
+        if (in_array($call->name->name, self::AUTH_GUARD_METHODS, true)) {
+            return $this->isAuthGuard($call->var, $scopes, true);
+        }
+
+        if (! $this->isStaticCallOn($call->var, self::PASSWORD_FACADE, 'broker', $scopes)) {
+            return false;
+        }
+
+        return $call->name->name === 'sendResetLink'
+            || ($call->name->name === 'reset' && $this->resetCallbackKeepsPasswordHashed($call, $scopes));
+    }
+
+    /**
+     * Whether a Validator::make() call is used only for its verdict, directly or through a
+     * local `$validator` assigned from it (see localValidatorOnlyReportsOutcome()).
+     */
+    private function validatorOnlyReportsOutcome(Node\Expr\StaticCall $make, FunctionScopeIndex $scopes): bool
+    {
+        $use = $scopes->parentOf($make);
+
+        if ($use instanceof Node\Expr\Assign
+            && $use->expr === $make
+            && $use->var instanceof Node\Expr\Variable
+            && is_string($use->var->name)
+            && $scopes->parentOf($use) instanceof Node\Stmt\Expression) {
+            return $this->localValidatorOnlyReportsOutcome($use->var->name, $make, $scopes);
+        }
+
+        return $use instanceof Node\Expr\MethodCall
+            && $use->var === $make
+            && $this->isValidatorOutcomeCall($use, $scopes);
+    }
+
+    /**
+     * `->fails()`, `->passes()`, `->errors()`, `->messages()`, `->after(...)`,
+     * `->sometimes(...)`, or a `->validate()` whose returned data is discarded.
+     */
+    private function isValidatorOutcomeCall(Node\Expr\MethodCall $call, FunctionScopeIndex $scopes): bool
+    {
+        if (! $call->name instanceof Node\Identifier) {
+            return false;
+        }
+
+        return in_array($call->name->name, self::VALIDATOR_OUTCOME_METHODS, true)
+            || ($call->name->name === 'validate' && $scopes->parentOf($call) instanceof Node\Stmt\Expression);
+    }
+
+    /**
+     * Whether a local `$validator`, assigned once from `$make` and not otherwise written,
+     * captured or reachable without its name, is used only through outcome calls or handed
+     * to `->withErrors()`.
+     */
+    private function localValidatorOnlyReportsOutcome(string $name, Node\Expr\StaticCall $make, FunctionScopeIndex $scopes): bool
+    {
+        $scope = $scopes->scopeOf($make);
+
+        if ($scope === null) {
+            return false;
+        }
+
+        // Keyed without $make: a validator assigned from more than one call fails either way.
+        $verdict = $this->scopeScanCache['validator:'.$scope.':'.$name]
+            ??= $this->scanLocalValidator($name, $make, $scope, $scopes);
+
+        return $verdict === true;
+    }
+
+    private function scanLocalValidator(string $name, Node\Expr\StaticCall $make, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        $function = $scopes->functionOf($scope);
+
+        if ($function === null
+            || $this->isParameterOrCapture($name, $function)
+            || $this->isScopeOpaque($scope, $scopes)
+            || isset($this->indirectlyWrittenNames($scope, $scopes)[$name])
+            || count($this->scopesSharingVariable($scope, $name, $scopes)) > 1
+            || $this->isReadByArrowFunction($name, $scope, $scopes)) {
+            return false;
+        }
+
+        foreach ($scopes->variablesNamed($scope, $name) as $node) {
+            $parent = $scopes->parentOf($node);
+
+            if ($parent instanceof Node\Expr\Assign && $parent->var === $node) {
+                if ($parent->expr !== $make) {
+                    return false;
+                }
+
+                continue;
+            }
+
+            if ($parent instanceof Node\Expr\MethodCall && $parent->var === $node && $this->isValidatorOutcomeCall($parent, $scopes)) {
+                continue;
+            }
+
+            $call = $parent instanceof Node\Arg && $parent->value === $node ? $scopes->parentOf($parent) : null;
+
+            if ($call instanceof Node\Expr\MethodCall
+                && $call->name instanceof Node\Identifier
+                && $call->name->name === 'withErrors') {
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether a password reset's callback keeps the new password hashed: it is a closure
+     * whose second parameter, the plain password, is read only as an argument of
+     * Hash::make(), bcrypt() or password_hash(). A callback reading the credentials
+     * variable itself captures it, which the caller already counts as a read that keeps
+     * the report.
+     */
+    private function resetCallbackKeepsPasswordHashed(Node\Expr\StaticCall|Node\Expr\MethodCall $reset, FunctionScopeIndex $scopes): bool
+    {
+        $callbackArg = $reset->args[1] ?? null;
+        $callback = $callbackArg instanceof Node\Arg ? $callbackArg->value : null;
+
+        if (! $callback instanceof Node\Expr\Closure && ! $callback instanceof Node\Expr\ArrowFunction) {
+            return false;
+        }
+
+        // compact(), func_get_args() and the like read the plain password without naming it.
+        if ($this->isScopeOpaque(spl_object_id($callback), $scopes)) {
+            return false;
+        }
+
+        // A variadic parameter receives the plain password without naming it.
+        foreach ($callback->params as $param) {
+            if ($param->variadic) {
+                return false;
+            }
+        }
+
+        $plain = $callback->params[1]->var ?? null;
+        $plainName = $plain instanceof Node\Expr\Variable && is_string($plain->name) ? $plain->name : null;
+
+        /** @var array<Node\Expr\Variable> $variables */
+        $variables = $this->parser->findNodes([$callback], Node\Expr\Variable::class);
+
+        foreach ($variables as $variable) {
+            if (! $variable instanceof Node\Expr\Variable || $variable === $plain) {
+                continue;
+            }
+
+            if ($plainName !== null && $variable->name === $plainName && ! $this->isHashingArgument($variable, $scopes)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether an expression is passed directly to Hash::make(), bcrypt() or password_hash().
+     */
+    private function isHashingArgument(Node\Expr $expr, FunctionScopeIndex $scopes): bool
+    {
+        $arg = $scopes->parentOf($expr);
+
+        if (! $arg instanceof Node\Arg || $arg->value !== $expr) {
+            return false;
+        }
+
+        $call = $scopes->parentOf($arg);
+
+        return $call instanceof Node\Expr
+            && ($this->callsFunction($call, ['bcrypt', 'password_hash'], $scopes)
+                || $this->isStaticCallOn($call, self::HASH_FACADE, 'make', $scopes));
+    }
+
+    /**
+     * `auth()`, `Auth::guard(...)`, `auth()->guard(...)`, or, when `$allowOwnGuard`, a
+     * `$this->guard()` that the enclosing class provably resolves to an auth guard.
+     */
+    private function isAuthGuard(Node\Expr $expr, FunctionScopeIndex $scopes, bool $allowOwnGuard): bool
+    {
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $this->callsFunction($expr, ['auth'], $scopes);
+        }
+
+        if ($expr instanceof Node\Expr\StaticCall) {
+            return $this->isStaticCallOn($expr, self::AUTH_FACADE, 'guard', $scopes);
+        }
+
+        if (! $expr instanceof Node\Expr\MethodCall
+            || ! $expr->name instanceof Node\Identifier
+            || $expr->name->name !== 'guard') {
+            return false;
+        }
+
+        if ($expr->var instanceof Node\Expr\FuncCall) {
+            return $this->callsFunction($expr->var, ['auth'], $scopes);
+        }
+
+        return $allowOwnGuard
+            && $expr->var instanceof Node\Expr\Variable
+            && $expr->var->name === 'this'
+            && $this->classGuardIsAuthGuard($expr, $scopes);
+    }
+
+    /**
+     * Whether the `$this->guard()` of the class around a call is an auth guard: the class
+     * declares a guard() whose every return is one, or, declaring none, it takes Laravel's
+     * AuthenticatesUsers guard() (see usesAuthenticatesUsersGuard()).
+     */
+    private function classGuardIsAuthGuard(Node $call, FunctionScopeIndex $scopes): bool
+    {
+        $class = $scopes->parentOf($call);
+
+        while ($class !== null && ! $class instanceof Node\Stmt\Class_) {
+            $class = $scopes->parentOf($class);
+        }
+
+        if ($class === null) {
+            return false;
+        }
+
+        $guard = $class->getMethod('guard');
+
+        if ($guard === null) {
+            return $this->usesAuthenticatesUsersGuard($class, $scopes);
+        }
+
+        if ($guard->stmts === null) {
+            return false;
+        }
+
+        /** @var array<Node\Stmt\Return_> $returns */
+        $returns = $this->parser->findNodes($guard->stmts, Node\Stmt\Return_::class);
+
+        if ($returns === []) {
+            return false;
+        }
+
+        foreach ($returns as $return) {
+            if (! $return instanceof Node\Stmt\Return_
+                || $return->expr === null
+                || ! $this->isAuthGuard($return->expr, $scopes, false)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Whether a class without a guard() of its own gets AuthenticatesUsers' guard(): it uses
+     * the trait and no `insteadof` or `as` adaptation names guard.
+     *
+     * A trait method overrides an inherited one, so a parent's guard() does not matter. Nor
+     * does another trait declaring guard() without an adaptation: two traits supplying one
+     * method is a fatal collision unless an adaptation resolves it, and that is rejected here.
+     */
+    private function usesAuthenticatesUsersGuard(Node\Stmt\Class_ $class, FunctionScopeIndex $scopes): bool
+    {
+        $uses = false;
+
+        foreach ($class->getTraitUses() as $traitUse) {
+            foreach ($traitUse->adaptations as $adaptation) {
+                if ($adaptation->method->toLowerString() === 'guard') {
+                    return false;
+                }
+            }
+
+            foreach ($traitUse->traits as $trait) {
+                $uses = $uses || $this->namesClass($trait, self::AUTHENTICATES_USERS, $scopes);
+            }
+        }
+
+        return $uses;
+    }
+
+    /**
+     * Whether `$name`, written to at `$write`, is provably a plain local array there.
+     *
+     * Within the enclosing function it must not be a parameter or a captured variable, every
+     * assignment to it must produce an array (a literal, a request or validator method that
+     * returns one, or an array-returning function), at least one such assignment must precede
+     * the write, and nothing else may write to it (by reference, compound assignment,
+     * destructuring, foreach or global).
+     */
+    private function isProvenLocalArray(string $name, Node\Expr\Assign $write, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        $first = $this->scopeScanCache['array:'.$scope.':'.$name]
+            ??= ($this->firstLocalArrayAssignment($name, $scope, $scopes) ?? false);
+
+        return $first instanceof Node\Expr\Assign && $this->startsBefore($first, $write);
+    }
+
+    /**
+     * The first assignment making `$name` a plain local array in a scope, or null when it is
+     * not provably one there (see isProvenLocalArray()).
+     */
+    private function firstLocalArrayAssignment(string $name, int $scope, FunctionScopeIndex $scopes): ?Node\Expr\Assign
+    {
+        $function = $scopes->functionOf($scope);
+
+        if ($function === null
+            || in_array($name, self::SUPERGLOBALS, true)
+            || $this->isParameterOrCapture($name, $function)) {
+            return null;
+        }
+
+        if (isset($this->indirectlyWrittenNames($scope, $scopes)[$name])) {
+            return null;
+        }
+
+        $first = null;
+
+        foreach ($scopes->variablesNamed($scope, $name) as $variable) {
+            $assign = $scopes->parentOf($variable);
+
+            if (! $assign instanceof Node\Expr\Assign || $assign->var !== $variable) {
+                continue;
+            }
+
+            if (! $this->isLocalArrayExpression($assign->expr, $scope, $scopes)) {
+                return null;
+            }
+
+            if ($first === null || $this->startsBefore($assign, $first)) {
+                $first = $assign;
+            }
+        }
+
+        return $first;
+    }
+
+    /**
+     * The names a scope writes other than through a plain `$var = expr` (see
+     * variablesWrittenIndirectly()), memoised per scope.
+     *
+     * @return array<string, true>
+     */
+    private function indirectlyWrittenNames(int $scope, FunctionScopeIndex $scopes): array
+    {
+        if (isset($this->indirectlyWrittenCache[$scope])) {
+            return $this->indirectlyWrittenCache[$scope];
+        }
+
+        $names = [];
+
+        foreach ($scopes->nodesIn($scope) as $node) {
+            foreach ($this->variablesWrittenIndirectly($node) as $name) {
+                $names[$name] = true;
+            }
+        }
+
+        return $this->indirectlyWrittenCache[$scope] = $names;
+    }
+
+    /**
+     * Whether `$name` occurs in an arrow function nested in a scope, which captures it.
+     */
+    private function isReadByArrowFunction(string $name, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        foreach ($scopes->arrowFunctionScopesWithin($scope) as $arrowScope) {
+            if ($scopes->variablesNamed($arrowScope, $name) !== []) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Names of the variables a node writes other than through a plain `$var = expr`.
+     *
+     * @return array<int, string>
+     */
+    private function variablesWrittenIndirectly(Node $node): array
+    {
+        $targets = [];
+
+        if ($node instanceof Node\Expr\AssignRef) {
+            $targets = [$node->var, $node->expr];
+        } elseif ($node instanceof Node\Expr\AssignOp) {
+            $targets = [$node->var];
+        } elseif ($node instanceof Node\Expr\Assign
+            && ($node->var instanceof Node\Expr\List_ || $node->var instanceof Node\Expr\Array_)) {
+            $targets = [$node->var];
+        } elseif ($node instanceof Node\Stmt\Foreach_) {
+            $targets = array_filter([$node->keyVar, $node->valueVar]);
+        } elseif ($node instanceof Node\Stmt\Global_) {
+            $targets = $node->vars;
+        } elseif ($node instanceof Node\Expr\Closure) {
+            foreach ($node->uses as $use) {
+                if ($use->byRef) {
+                    $targets[] = $use->var;
+                }
+            }
+        }
+
+        $names = [];
+
+        foreach ($targets as $target) {
+            if ($target instanceof Node\Expr\Variable && is_string($target->name)) {
+                $names[] = $target->name;
+
+                continue;
+            }
+
+            /** @var array<Node\Expr\Variable> $variables */
+            $variables = $this->parser->findNodes([$target], Node\Expr\Variable::class);
+
+            foreach ($variables as $variable) {
+                if ($variable instanceof Node\Expr\Variable && is_string($variable->name)) {
+                    $names[] = $variable->name;
+                }
+            }
+        }
+
+        return $names;
+    }
+
+    /**
+     * Whether an expression always produces a plain array.
+     */
+    private function isLocalArrayExpression(Node\Expr $expr, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        if ($expr instanceof Node\Expr\Array_) {
+            return true;
+        }
+
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $this->callsFunction($expr, self::ARRAY_RETURNING_FUNCTIONS, $scopes);
+        }
+
+        // Arr::only($input, [...]), Arr::except($input, [...])
+        if ($expr instanceof Node\Expr\StaticCall) {
+            return $this->isStaticCallOn($expr, self::ARR_CLASS, 'only', $scopes)
+                || $this->isStaticCallOn($expr, self::ARR_CLASS, 'except', $scopes);
+        }
+
+        if (! $expr instanceof Node\Expr\MethodCall || ! $expr->name instanceof Node\Identifier) {
+            return false;
+        }
+
+        $method = $expr->name->name;
+
+        // $this->validate($request, [...]) in a controller using ValidatesRequests, or
+        // $this->validate() in a Livewire or Volt component: both return the validated array
+        if ($method === 'validate'
+            && $expr->var instanceof Node\Expr\Variable
+            && $expr->var->name === 'this') {
+            return $this->thisValidateIsLaravels($expr, $scopes);
+        }
+
+        // Validator::make(...)->validate() or ->validated(), directly or through a local validator
+        if (in_array($method, ['validate', 'validated'], true) && $expr->args === []) {
+            if ($this->isStaticCallOn($expr->var, self::VALIDATOR_FACADE, 'make', $scopes)) {
+                return true;
+            }
+
+            if ($expr->var instanceof Node\Expr\Variable
+                && is_string($expr->var->name)
+                && $this->isLocalValidator($expr->var->name, $scope, $scopes)) {
+                return true;
+            }
+        }
+
+        if (! $this->isRequestReceiver($expr->var, $scope, $scopes)) {
+            return false;
+        }
+
+        if (in_array($method, self::REQUEST_ARRAY_METHODS, true)) {
+            return true;
+        }
+
+        return in_array($method, self::REQUEST_ARRAY_METHODS_WITHOUT_KEY, true)
+            && $expr->args === [];
+    }
+
+    /**
+     * Whether `$this->validate()` at `$call` is Laravel's: the enclosing class, or a project
+     * parent, uses ValidatesRequests or extends a Livewire or Volt component, and neither it
+     * nor a parent below that point declares a validate() of its own. Outside any class it is
+     * accepted only in a file that calls a Volt function (a functional Volt component).
+     */
+    private function thisValidateIsLaravels(Node $call, FunctionScopeIndex $scopes): bool
+    {
+        $class = $scopes->parentOf($call);
+
+        while ($class !== null && ! $class instanceof Node\Stmt\Class_) {
+            $class = $scopes->parentOf($class);
+        }
+
+        if ($class === null) {
+            return $scopes->callsImportedFunctionIn('livewire\\volt\\');
+        }
+
+        $resolve = static fn (Node\Name $name): ?string => $scopes->resolvedClassName($name);
+
+        for ($depth = 0; $depth < 10; $depth++) {
+            if ($class->getMethod('validate') !== null) {
+                return false;
+            }
+
+            foreach ($class->getTraitUses() as $traitUse) {
+                foreach ($traitUse->traits as $trait) {
+                    if (in_array(strtolower(ltrim((string) $resolve($trait), '\\')), self::VALIDATE_PROVIDERS, true)) {
+                        return true;
+                    }
+                }
+            }
+
+            $parent = $class->extends === null ? null : $resolve($class->extends);
+
+            if ($parent === null) {
+                return false;
+            }
+
+            if (in_array(strtolower(ltrim($parent, '\\')), self::VALIDATE_PROVIDERS, true)) {
+                return true;
+            }
+
+            if (! $this->parser instanceof AstParser) {
+                return false;
+            }
+
+            $this->modelDetector ??= new EloquentModelDetector($this->parser);
+            $declaration = $this->modelDetector->findProjectClass($parent, $this->getBasePath());
+
+            if ($declaration === null) {
+                return false;
+            }
+
+            [$class, $fileAst] = $declaration;
+            $parser = $this->parser;
+            $resolve = static fn (Node\Name $name): ?string => $parser->resolveClassName($fileAst, $name);
+        }
+
+        return false;
+    }
+
+    /**
+     * `$request`, a parameter typed as a request class, `request()`, or `->safe()` on any.
+     */
+    private function isRequestReceiver(Node\Expr $expr, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        if ($expr instanceof Node\Expr\Variable) {
+            return $expr->name === 'request' || $this->isRequestTypedParameter($expr, $scope, $scopes);
+        }
+
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $this->callsFunction($expr, ['request'], $scopes) && $expr->args === [];
+        }
+
+        return $expr instanceof Node\Expr\MethodCall
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->name === 'safe'
+            && $expr->args === []
+            && $this->isRequestReceiver($expr->var, $scope, $scopes);
+    }
+
+    /**
+     * Whether a variable is a parameter of the enclosing function typed as a class whose name
+     * ends in Request and that is, or provably extends, Illuminate's Request or FormRequest.
+     */
+    private function isRequestTypedParameter(Node\Expr\Variable $variable, int $scope, FunctionScopeIndex $scopes): bool
+    {
+        $function = $scopes->functionOf($scope);
+
+        if ($function === null) {
+            return false;
+        }
+
+        foreach ($function->getParams() as $param) {
+            if (! $param->var instanceof Node\Expr\Variable || $param->var->name !== $variable->name) {
+                continue;
+            }
+
+            $type = $param->type instanceof Node\NullableType ? $param->type->type : $param->type;
+
+            if (! $type instanceof Node\Name || ! str_ends_with($type->getLast(), 'Request')) {
+                return false;
+            }
+
+            $fqn = $scopes->resolvedClassName($type);
+
+            return $fqn !== null && $this->parser instanceof AstParser && $this->isRequestClass($this->parser, $fqn, 0);
+        }
+
+        return false;
+    }
+
+    private function isRequestClass(AstParser $parser, string $fqn, int $depth): bool
+    {
+        $fqn = ltrim($fqn, '\\');
+        $cacheKey = $this->getBasePath().'::'.strtolower($fqn);
+
+        return $this->requestClassCache[$cacheKey] ??= $this->resolveRequestClass($parser, $fqn, $depth);
+    }
+
+    private function resolveRequestClass(AstParser $parser, string $fqn, int $depth): bool
+    {
+        if (in_array(strtolower($fqn), self::REQUEST_CLASSES, true)) {
+            return true;
+        }
+
+        if ($depth >= 10) {
+            return false;
+        }
+
+        $this->modelDetector ??= new EloquentModelDetector($parser);
+        $declaration = $this->modelDetector->findProjectClass($fqn, $this->getBasePath());
+
+        if ($declaration === null || $declaration[0]->extends === null) {
+            return false;
+        }
+
+        $parent = $parser->resolveClassName($declaration[1], $declaration[0]->extends);
+
+        return $parent !== null && $this->isRequestClass($parser, $parent, $depth + 1);
+    }
+
+    private function startsBefore(Node $first, Node $second): bool
+    {
+        $firstPos = $first->getStartFilePos();
+        $secondPos = $second->getStartFilePos();
+
+        if ($firstPos >= 0 && $secondPos >= 0) {
+            return $firstPos < $secondPos;
+        }
+
+        return $first->getStartLine() < $second->getStartLine();
     }
 
     /**

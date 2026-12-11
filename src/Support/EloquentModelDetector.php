@@ -241,6 +241,42 @@ final class EloquentModelDetector
     }
 
     /**
+     * The declaration of a project trait, found as findProjectClass() finds a class: an App\
+     * name is mapped to its file under app/ and the trait of that short name is read from it.
+     * Null when the name is outside App\, the file is absent or does not parse, or it declares
+     * no trait of that name.
+     *
+     * @return array{Stmt\Trait_, array<Node>}|null
+     */
+    public function findProjectTrait(string $fqn, string $basePath): ?array
+    {
+        $fqn = ltrim($fqn, '\\');
+        $path = $this->fqnToFilePath($fqn, $basePath);
+
+        return $path === null ? null : $this->findTraitInFile($path, $fqn);
+    }
+
+    /**
+     * The trait of $fqn's short name declared in a file, read without loading the file. Null
+     * when the file does not parse or declares no trait of that name.
+     *
+     * @return array{Stmt\Trait_, array<Node>}|null
+     */
+    public function findTraitInFile(string $path, string $fqn): ?array
+    {
+        $fqn = ltrim($fqn, '\\');
+        $fileAst = $this->parser->parseFile($path);
+
+        foreach ($this->parser->findNodes($fileAst, Stmt\Trait_::class) as $trait) {
+            if ($trait instanceof Stmt\Trait_ && $trait->name !== null && strcasecmp($trait->name->toString(), $this->shortName($fqn)) === 0) {
+                return [$trait, $fileAst];
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Three-valued verdict for one named class declared in a file, memoized by
      * path + short name.
      *

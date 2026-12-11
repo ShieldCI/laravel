@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\Security;
 
+use Composer\Autoload\ClassLoader;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\Security\PasswordSecurityAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
@@ -2292,8 +2293,36 @@ class MemberController
 {
     public function update($request, $member)
     {
+        $password = $request->password;
+        $member->setAttribute('password', $password); // reported
+    }
+}
+PHP],
+            'local variable passed to setAttribute under another key' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
         $password = $request->password; // reported
-        $member->setAttribute('password', $password);
+        $member->setAttribute('recovery_hint', $password);
+    }
+}
+PHP],
+            'local variable passed bare to fill' => [<<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+class MemberController
+{
+    public function update($request, $member)
+    {
+        $password = $request->password; // reported
+        $member->fill($password);
     }
 }
 PHP],
@@ -2401,9 +2430,9 @@ class MemberController
     {
         return DB::transaction(function () use ($request) {
             $attributes = [];
-            $attributes['password'] = $request->password; // reported
+            $attributes['password'] = $request->password;
 
-            return DB::table('members')->insertGetId($attributes);
+            return DB::table('members')->insertGetId($attributes); // reported
         });
     }
 }
@@ -9751,6 +9780,2889 @@ PHP,
     public function test_still_flags_raw_password_when_an_excluded_file_declares_an_unproven_model(array $files, array $excludes): void
     {
         $this->assertGreaterThan(0, $this->plainTextPasswordIssueCount($files, $excludes));
+    }
+
+    // ==================== Uninspected Password Writes ====================
+
+    /**
+     * A class body wrapped in a file that imports the model, the request and the DB facade.
+     */
+    private static function writer(string $body): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+
+class CredentialWriter
+{
+{$body}
+}
+PHP;
+    }
+
+    /**
+     * Writes Eloquent runs through setAttribute(), so a hashed cast on the model applies.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function castingWriteProvider(): array
+    {
+        return [
+            'forceFill on a typed model' => [self::writer(<<<'PHP'
+    public function reset(User $member, array $input): void
+    {
+        $member->forceFill(['password' => $input['password']])->save();
+    }
+PHP)],
+            'setAttribute on a typed model' => [self::writer(<<<'PHP'
+    public function reset(User $member, array $input): void
+    {
+        $member->setAttribute('password', $input['password']);
+        $member->save();
+    }
+PHP)],
+            'setAttribute of a local on a typed model' => [self::writer(<<<'PHP'
+    public function reset(User $member, Request $request): void
+    {
+        $password = $request->password;
+        $member->setAttribute('password', $password);
+        $member->save();
+    }
+PHP)],
+            'updateQuietly on a typed model' => [self::writer(<<<'PHP'
+    public function reset(User $member, array $input): void
+    {
+        $member->updateQuietly(['password' => $input['password']]);
+    }
+PHP)],
+            'createQuietly on the model class' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        User::createQuietly(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'forceCreateQuietly on the model class' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        User::forceCreateQuietly(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'nullsafe update on the authenticated user' => [self::writer(<<<'PHP'
+    public function change(Request $request): void
+    {
+        $request->user()?->update(['password' => $request->password]);
+    }
+PHP)],
+            'nullsafe forceFill on the authenticated user' => [self::writer(<<<'PHP'
+    public function change(Request $request): void
+    {
+        $request->user()?->forceFill(['password' => $request->password])->save();
+    }
+PHP)],
+            'string() accessor written by create' => [self::writer(<<<'PHP'
+    public function store(Request $request): void
+    {
+        User::create(['password' => $request->string('password')]);
+    }
+PHP)],
+            'str() accessor written by update' => [self::writer(<<<'PHP'
+    public function change(Request $request, User $member): void
+    {
+        $member->update(['password' => $request->str('password')]);
+    }
+PHP)],
+            'validated() accessor written by fill' => [self::writer(<<<'PHP'
+    public function change(Request $request, User $member): void
+    {
+        $member->fill(['password' => $request->validated('password')]);
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * Writes that go to the table as given, so no cast on the model applies.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function castBypassingWriteProvider(): array
+    {
+        return [
+            'insertGetId on a table' => [self::writer(<<<'PHP'
+    public function store(array $input): int
+    {
+        return DB::table('users')->insertGetId(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'updateOrInsert with the password in the values' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        DB::table('users')->updateOrInsert(['email' => $input['email']], ['password' => $input['password']]);
+    }
+PHP)],
+            'updateOrInsert with the password in the attributes' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        DB::table('users')->updateOrInsert(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'insertOrIgnore of one row' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        DB::table('users')->insertOrIgnore(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'insertOrIgnore of several rows' => [self::writer(<<<'PHP'
+    public function store(array $first, array $second): void
+    {
+        DB::table('users')->insertOrIgnore([
+            ['email' => $first['email'], 'password' => $first['password']],
+            ['email' => $second['email'], 'password' => $second['password']],
+        ]);
+    }
+PHP)],
+            'insert of several rows' => [self::writer(<<<'PHP'
+    public function store(array $first, array $second): void
+    {
+        DB::table('users')->insert([
+            ['email' => $first['email'], 'password' => $first['password']],
+            ['email' => $second['email'], 'password' => $second['password']],
+        ]);
+    }
+PHP)],
+            'upsert of several rows on the model class' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        User::upsert([['email' => $input['email'], 'password' => $input['password']]], ['email']);
+    }
+PHP)],
+            'insertOrIgnore on the model class' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        User::insertOrIgnore(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'insertGetId on a model query' => [self::writer(<<<'PHP'
+    public function store(array $input): int
+    {
+        return User::query()->insertGetId(['email' => $input['email'], 'password' => $input['password']]);
+    }
+PHP)],
+            'updateOrInsert on a constrained model query' => [self::writer(<<<'PHP'
+    public function store(array $input): void
+    {
+        User::where('email', $input['email'])->updateOrInsert(['email' => $input['email']], ['password' => $input['password']]);
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider castingWriteProvider
+     * @dataProvider castBypassingWriteProvider
+     */
+    #[DataProvider('castingWriteProvider')]
+    #[DataProvider('castBypassingWriteProvider')]
+    public function test_flags_raw_password_written_to_a_model_without_a_hashed_cast(string $writer): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'config/auth.php' => self::AUTH_CONFIG,
+            'app/Actions/Accounts/CredentialWriter.php' => $writer,
+        ]));
+    }
+
+    /**
+     * @dataProvider castingWriteProvider
+     */
+    #[DataProvider('castingWriteProvider')]
+    public function test_ignores_raw_password_a_casting_write_hands_to_a_hashed_model(string $writer): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+            'config/auth.php' => self::AUTH_CONFIG,
+            'app/Actions/Accounts/CredentialWriter.php' => $writer,
+        ]));
+    }
+
+    /**
+     * @dataProvider castBypassingWriteProvider
+     */
+    #[DataProvider('castBypassingWriteProvider')]
+    public function test_flags_raw_password_a_cast_bypassing_write_stores_even_on_a_hashed_model(string $writer): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+            'config/auth.php' => self::AUTH_CONFIG,
+            'app/Actions/Accounts/CredentialWriter.php' => $writer,
+        ]));
+    }
+
+    private const RESET_ACCOUNT_SECRET_ACTION = <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+use Illuminate\Support\Facades\Validator;
+
+class ResetAccountSecret
+{
+    /**
+     * @param  array<string, string>  $input
+     */
+    public function reset(User $member, array $input): void
+    {
+        Validator::make($input, [
+            'password' => ['required', 'string', 'confirmed'],
+        ])->validate();
+
+        $member->forceFill([
+            'password' => $input['password'],
+        ])->save();
+    }
+}
+PHP;
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function starterKitModelProvider(): array
+    {
+        return [
+            'casts() method' => [self::HASHED_METHOD_MODEL],
+            '$casts property' => [self::HASHED_PROPERTY_MODEL],
+        ];
+    }
+
+    /**
+     * A starter-kit password reset action writes the raw password through forceFill() on a
+     * typed user model that casts it to hashed.
+     *
+     * @dataProvider starterKitModelProvider
+     */
+    #[DataProvider('starterKitModelProvider')]
+    public function test_ignores_a_starter_kit_force_fill_reset_on_a_hashed_model(string $model): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => $model,
+            'app/Actions/Accounts/ResetAccountSecret.php' => self::RESET_ACCOUNT_SECRET_ACTION,
+        ]));
+    }
+
+    public function test_flags_a_starter_kit_force_fill_reset_on_a_model_without_the_cast(): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/ResetAccountSecret.php' => self::RESET_ACCOUNT_SECRET_ACTION,
+        ]));
+    }
+
+    public function test_ignores_set_attribute_of_another_attribute_or_a_hashed_value(): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(<<<'PHP'
+    public function reset(User $member, array $input): void
+    {
+        $member->setAttribute('password', Hash::make($input['password']));
+        $member->setAttribute('settings', ['password' => $input['password']]);
+        $member->setAttribute('password_hint', $input['password']);
+        $member->save();
+    }
+PHP),
+        ]));
+    }
+
+    public function test_ignores_hashed_passwords_in_several_rows(): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(<<<'PHP'
+    public function store(array $first, array $second): void
+    {
+        DB::table('users')->insert([
+            ['email' => $first['email'], 'password' => Hash::make($first['password'])],
+            ['email' => $second['email'], 'password' => bcrypt($second['password'])],
+        ]);
+    }
+PHP),
+        ]));
+    }
+
+    public function test_flags_weak_hash_of_a_string_accessor_password(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(<<<'PHP'
+    public function digest(Request $request): string
+    {
+        return md5($request->string('password'));
+    }
+PHP),
+        ]);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertHasIssueContaining('Weak hashing function md5() used for password', $result);
+    }
+
+    // ==================== Writes Through $this, Reset Callbacks and Stored Rows ====================
+
+    private static function memberModel(string $cast, string $methods, string $class = 'User', string $extends = 'Authenticatable'): string
+    {
+        $casts = $cast === '' ? '' : "'password' => '{$cast}', ";
+
+        return <<<PHP
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class {$class} extends {$extends}
+{
+    protected function casts(): array
+    {
+        return [{$casts}'email_verified_at' => 'datetime'];
+    }
+
+{$methods}
+}
+PHP;
+    }
+
+    private const THIS_FORCE_FILL = <<<'PHP'
+    public function rotateSecret(string $password): void
+    {
+        $this->forceFill(['password' => $password])->save();
+    }
+PHP;
+
+    private const THIS_SET_ATTRIBUTE = <<<'PHP'
+    public function rotateSecret(string $password): void
+    {
+        $this->setAttribute('password', $password);
+        $this->save();
+    }
+PHP;
+
+    private const THIS_UPDATE = <<<'PHP'
+    public function rotateSecret(string $password): void
+    {
+        $this->update(['password' => $password]);
+    }
+PHP;
+
+    private const THIS_IN_INNER_CLOSURE = <<<'PHP'
+    public function rotateLater(string $password): \Closure
+    {
+        return fn () => $this->forceFill(['password' => $password])->save();
+    }
+PHP;
+
+    private const PARENT_SET_ATTRIBUTE = <<<'PHP'
+    public function rotateSecret(string $password): void
+    {
+        parent::setAttribute('password', $password);
+        parent::forceFill(['password' => $password]);
+        static::update(['password' => $password]);
+    }
+PHP;
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function hashedThisWriteProvider(): array
+    {
+        $child = fn (string $methods): string => <<<PHP
+<?php
+
+namespace App\Models;
+
+class Account extends User
+{
+{$methods}
+}
+PHP;
+
+        return [
+            'forceFill on $this' => [['app/Models/User.php' => self::memberModel('hashed', self::THIS_FORCE_FILL)]],
+            'setAttribute on $this' => [['app/Models/User.php' => self::memberModel('hashed', self::THIS_SET_ATTRIBUTE)]],
+            'update on $this' => [['app/Models/User.php' => self::memberModel('hashed', self::THIS_UPDATE)]],
+            'arrow function inheriting $this' => [['app/Models/User.php' => self::memberModel('hashed', self::THIS_IN_INNER_CLOSURE)]],
+            'final model' => [['app/Models/User.php' => str_replace('class User', 'final class User', self::memberModel('hashed', self::THIS_FORCE_FILL))]],
+            '$this in a subclass of the hashed model' => [[
+                'app/Models/User.php' => self::memberModel('hashed', ''),
+                'app/Models/Account.php' => $child(self::THIS_FORCE_FILL),
+            ]],
+            'parent:: and static:: in a subclass of the hashed model' => [[
+                'app/Models/User.php' => self::memberModel('hashed', ''),
+                'app/Models/Account.php' => $child(self::PARENT_SET_ATTRIBUTE),
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider hashedThisWriteProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('hashedThisWriteProvider')]
+    public function test_ignores_raw_password_written_through_this_on_a_hashed_model(array $files): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount($files));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function unprovenThisWriteProvider(): array
+    {
+        return [
+            'forceFill on $this without the cast' => [['app/Models/User.php' => self::memberModel('', self::THIS_FORCE_FILL)], 1],
+            'setAttribute on $this without the cast' => [['app/Models/User.php' => self::memberModel('', self::THIS_SET_ATTRIBUTE)], 1],
+            'parent:: and static:: without the cast' => [['app/Models/User.php' => self::memberModel('', self::PARENT_SET_ATTRIBUTE)], 3],
+            'a subclass drops the cast' => [[
+                'app/Models/User.php' => self::memberModel('hashed', self::THIS_FORCE_FILL),
+                'app/Models/Account.php' => str_replace(
+                    'use Illuminate\Foundation\Auth\User as Authenticatable;',
+                    '',
+                    self::memberModel('string', '', 'Account', 'User'),
+                ),
+            ], 1],
+            'a static closure does not hold $this' => [['app/Models/User.php' => self::memberModel('hashed', <<<'PHP'
+    public function rotateLater(string $password): \Closure
+    {
+        return static function () use ($password) {
+            $this->forceFill(['password' => $password])->save();
+        };
+    }
+PHP)], 1],
+            'a closure the method rebinds' => [['app/Models/User.php' => self::memberModel('hashed', <<<'PHP'
+    public function rotateOn(object $other, string $password): void
+    {
+        \Closure::bind(function () use ($password) {
+            $this->forceFill(['password' => $password])->save();
+        }, $other)();
+    }
+PHP)], 1],
+            '$this in a class that is not a model' => [['app/Services/SecretStore.php' => <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class SecretStore
+{
+    public function rotateSecret(string $password): void
+    {
+        $this->update(['password' => $password]);
+    }
+
+    public function update(array $values): void
+    {
+    }
+}
+PHP], 1],
+        ];
+    }
+
+    /**
+     * @dataProvider unprovenThisWriteProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('unprovenThisWriteProvider')]
+    public function test_still_flags_raw_password_written_through_this_when_the_cast_is_unproven(array $files, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount($files));
+    }
+
+    private const RESET_CONTROLLER = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Auth;
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Password;
+
+class NewSecretController
+{
+    public function store(Request $request)
+    {
+        return Password::reset($request->only('email', 'password', 'token'), function ($member, $password) {
+            $member->forceFill(['password' => $password])->save();
+        });
+    }
+}
+PHP;
+
+    private const RESET_COMPONENT = <<<'PHP'
+<?php
+
+namespace App\Livewire\Auth;
+
+use Illuminate\Support\Facades\Password;
+
+class ChooseSecret
+{
+    public string $password = '';
+
+    public function resetSecret(): void
+    {
+        Password::broker('members')->reset(['email' => 'x'], function ($member) {
+            $member->forceFill(['password' => $this->password])->save();
+        });
+
+        app('auth.password')->broker()->reset(['email' => 'x'], fn ($member) => $member->update(['password' => $this->password]));
+    }
+}
+PHP;
+
+    private const BROKER_AUTH_CONFIG = <<<'PHP'
+<?php
+
+return [
+    'defaults' => ['guard' => 'web', 'passwords' => env('AUTH_PASSWORD_BROKER', 'members')],
+    'guards' => [
+        'web' => ['driver' => 'session', 'provider' => 'people'],
+    ],
+    'providers' => [
+        'people' => ['driver' => 'eloquent', 'model' => App\Models\User::class],
+        'vault' => ['driver' => 'database', 'table' => 'users'],
+    ],
+    'passwords' => [
+        'members' => ['provider' => 'people', 'table' => 'password_reset_tokens'],
+        'archived' => ['provider' => 'vault', 'table' => 'password_reset_tokens'],
+    ],
+];
+PHP;
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function hashedResetCallbackProvider(): array
+    {
+        return [
+            'Password::reset with the default broker' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => self::RESET_CONTROLLER,
+            ]],
+            'Password::reset with config/auth.php unpublished' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'app/Http/Controllers/Auth/NewSecretController.php' => self::RESET_CONTROLLER,
+            ]],
+            'Password::reset with no defaults or passwords key on Laravel 11+' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => <<<'PHP'
+<?php
+
+return [
+    'guards' => ['web' => ['driver' => 'session', 'provider' => 'users']],
+    'providers' => ['users' => ['driver' => 'eloquent', 'model' => App\Models\User::class]],
+];
+PHP,
+                'app/Http/Controllers/Auth/NewSecretController.php' => self::RESET_CONTROLLER,
+            ]],
+            'named and resolved brokers writing a component property' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Livewire/Auth/ChooseSecret.php' => self::RESET_COMPONENT,
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider hashedResetCallbackProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('hashedResetCallbackProvider')]
+    public function test_ignores_raw_password_a_reset_callback_writes_to_the_hashed_broker_model(array $files): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount($files));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function unprovenResetCallbackProvider(): array
+    {
+        return [
+            'broker model without the cast' => [[
+                'app/Models/User.php' => self::UNCAST_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => self::RESET_CONTROLLER,
+            ], 1],
+            'broker on a database provider' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => str_replace('Password::reset(', "Password::broker('archived')->reset(", self::RESET_CONTROLLER),
+            ], 1],
+            'defaults without a passwords broker' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => self::RESET_CONTROLLER,
+            ], 1],
+            'broker the config does not declare' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => str_replace('Password::reset(', "Password::broker('staff')->reset(", self::RESET_CONTROLLER),
+            ], 1],
+            'callback parameter reassigned' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => str_replace(
+                    '$member->forceFill(',
+                    '$member = $request->user(\'other\'); $member->forceFill(',
+                    self::RESET_CONTROLLER,
+                ),
+            ], 1],
+            'a password rule object, not the facade' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => str_replace(
+                    'use Illuminate\Support\Facades\Password;',
+                    'use Illuminate\Validation\Rules\Password;',
+                    self::RESET_CONTROLLER,
+                ),
+            ], 1],
+            'the second callback parameter' => [[
+                'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+                'config/auth.php' => self::BROKER_AUTH_CONFIG,
+                'app/Http/Controllers/Auth/NewSecretController.php' => str_replace(
+                    '$member->forceFill([',
+                    '$password->forceFill([',
+                    self::RESET_CONTROLLER,
+                ),
+            ], 1],
+        ];
+    }
+
+    /**
+     * @dataProvider unprovenResetCallbackProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('unprovenResetCallbackProvider')]
+    public function test_still_flags_raw_password_a_reset_callback_writes_when_the_broker_model_is_unproven(array $files, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount($files));
+    }
+
+    private static function migration(string $body): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\Console\Commands;
+
+use App\Models\LegacyMember;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class ImportMembers
+{
+{$body}
+}
+PHP;
+    }
+
+    private const LEGACY_MODEL = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class LegacyMember extends Model
+{
+}
+PHP;
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function storedHashCopyProvider(): array
+    {
+        return [
+            'foreach over a table query into updateOrInsert' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        foreach (DB::table('legacy_members')->get() as $legacy) {
+            DB::table('users')->updateOrInsert(['email' => $legacy->email], ['password' => $legacy->password]);
+        }
+    }
+PHP)],
+            'foreach over a query result variable into insert' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        $rows = DB::connection('legacy')->table('members')->where('active', true)->cursor();
+
+        foreach ($rows as $legacy) {
+            DB::table('users')->insert(['email' => $legacy->email, 'password' => $legacy->password]);
+        }
+    }
+PHP)],
+            'foreach over Model::all()' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        foreach (LegacyMember::all() as $legacy) {
+            DB::table('users')->insert(['email' => $legacy->email, 'password' => $legacy->password]);
+        }
+    }
+PHP)],
+            'chunk callback rows' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        LegacyMember::query()->chunk(100, function ($batch) {
+            foreach ($batch as $legacy) {
+                DB::table('users')->insertOrIgnore(['email' => $legacy->email, 'password' => $legacy->password]);
+            }
+        });
+    }
+PHP)],
+            'each callback on a lazy query' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        DB::table('legacy_members')->lazyById()->each(function ($legacy) {
+            DB::table('users')->insert(['email' => $legacy->email, 'password' => $legacy->password]);
+        });
+    }
+PHP)],
+            'a row read with first()' => [self::migration(<<<'PHP'
+    public function handle(string $email): void
+    {
+        $legacy = DB::table('legacy_members')->where('email', $email)->first();
+
+        DB::table('users')->insert(['email' => $email, 'password' => $legacy->password]);
+    }
+PHP)],
+            'a model read with findOrFail()' => [self::migration(<<<'PHP'
+    public function handle(int $id): void
+    {
+        $legacy = LegacyMember::findOrFail($id);
+
+        DB::table('users')->insertGetId(['email' => $legacy->email, 'password' => $legacy->password]);
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider storedHashCopyProvider
+     */
+    #[DataProvider('storedHashCopyProvider')]
+    public function test_ignores_a_stored_password_copied_from_another_row(string $importer): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unprovenStoredRowProvider(): array
+    {
+        return [
+            'a request property' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        DB::table('users')->insert(['email' => $request->email, 'password' => $request->password]);
+    }
+PHP)],
+            'an object parameter' => [self::migration(<<<'PHP'
+    public function handle(object $payload): void
+    {
+        DB::table('users')->insert(['email' => $payload->email, 'password' => $payload->password]);
+    }
+PHP)],
+            'a foreach value rebound later' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        foreach (DB::table('legacy_members')->get() as $legacy) {
+            $legacy = $request;
+            DB::table('users')->insert(['password' => $legacy->password]);
+        }
+    }
+PHP)],
+            'a foreach over an array that is not a query' => [self::migration(<<<'PHP'
+    public function handle(array $payloads): void
+    {
+        foreach ($payloads as $legacy) {
+            DB::table('users')->insert(['password' => $legacy->password]);
+        }
+    }
+PHP)],
+            'first() on a class that is not a model' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        $legacy = \App\Support\Inbox::first();
+
+        DB::table('users')->insert(['password' => $legacy->password]);
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider unprovenStoredRowProvider
+     */
+    #[DataProvider('unprovenStoredRowProvider')]
+    public function test_still_flags_a_password_property_of_an_unproven_row(string $importer): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    // ==================== Round 3: Mutated Rows, Query Roots, Traits, Request Helpers, Mutators ====================
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function unprovenStoredCopyProvider(): array
+    {
+        return [
+            'a model mass-filled before the copy' => [self::migration(<<<'PHP'
+    public function handle(Request $request, int $id): void
+    {
+        $account = LegacyMember::findOrFail($id);
+        $account->fill($request->all());
+
+        DB::table('password_history')->insert(['user_id' => $id, 'password' => $account->password]);
+    }
+PHP), 1],
+            'a row whose password is overwritten before the copy' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        foreach (DB::table('legacy_members')->get() as $legacy) {
+            $legacy->password = $request->password;
+            DB::table('users')->insert(['password' => $legacy->password]);
+        }
+    }
+PHP), 2],
+            'a row handed to another method before the copy' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        $legacy = DB::table('legacy_members')->first();
+        $this->scrub($legacy);
+
+        DB::table('users')->insert(['password' => $legacy->password]);
+    }
+PHP), 1],
+            'hydrated models are not stored rows' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        LegacyMember::hydrate($request->input('members'))->each(function ($member) {
+            DB::table('users')->insert(['email' => $member->email, 'password' => $member->password]);
+        });
+    }
+PHP), 1],
+            'hydrate on a model query' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        foreach (LegacyMember::query()->hydrate($request->input('members'))->all() as $member) {
+            DB::table('users')->insert(['password' => $member->password]);
+        }
+
+        LegacyMember::query()->hydrate($request->input('members'))->each(fn ($member) => DB::table('users')->insert(['password' => $member->password]));
+    }
+PHP), 2],
+            'a model built with make()' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $member = LegacyMember::make($request->all());
+
+        DB::table('users')->insert(['password' => $member->password]);
+    }
+PHP), 1],
+        ];
+    }
+
+    /**
+     * @dataProvider unprovenStoredCopyProvider
+     */
+    #[DataProvider('unprovenStoredCopyProvider')]
+    public function test_still_flags_a_password_property_of_a_row_that_may_not_be_stored(string $importer, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function storedCopyQueryRootProvider(): array
+    {
+        return [
+            'each on a constrained model query' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        LegacyMember::where('active', true)->each(function ($legacy) {
+            DB::table('users')->insert(['password' => $legacy->password]);
+        });
+    }
+PHP)],
+            'cursor on an ordered model query, reading the key' => [self::migration(<<<'PHP'
+    public function handle(): void
+    {
+        foreach (LegacyMember::query()->latest()->cursor() as $legacy) {
+            DB::table('users')->insert(['legacy_id' => $legacy->getKey(), 'password' => $legacy->password]);
+        }
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider storedCopyQueryRootProvider
+     */
+    #[DataProvider('storedCopyQueryRootProvider')]
+    public function test_ignores_a_stored_password_read_through_a_known_query_entry(string $importer): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    private const CHANGES_SECRET_TRAIT = <<<'PHP'
+<?php
+
+namespace App\Models\Concerns;
+
+trait ChangesSecret
+{
+    public function changeSecret(string $password): void
+    {
+        $this->forceFill(['password' => $password])->save();
+    }
+}
+PHP;
+
+    private static function traitUser(string $class, string $cast, string $trait = 'ChangesSecret'): string
+    {
+        $casts = $cast === '' ? '' : "'password' => '{$cast}'";
+
+        return <<<PHP
+<?php
+
+namespace App\Models;
+
+use App\Models\Concerns\\{$trait};
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+class {$class} extends Authenticatable
+{
+    use {$trait};
+
+    protected function casts(): array
+    {
+        return [{$casts}];
+    }
+}
+PHP;
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function traitThisWriteProvider(): array
+    {
+        return [
+            'used only by a hashed model' => [[
+                'app/Models/Concerns/ChangesSecret.php' => self::CHANGES_SECRET_TRAIT,
+                'app/Models/User.php' => self::traitUser('User', 'hashed'),
+            ], 0],
+            'used by a hashed model through another trait' => [[
+                'app/Models/Concerns/ChangesSecret.php' => self::CHANGES_SECRET_TRAIT,
+                'app/Models/Concerns/ManagesAccount.php' => <<<'PHP'
+<?php
+
+namespace App\Models\Concerns;
+
+trait ManagesAccount
+{
+    use ChangesSecret;
+}
+PHP,
+                'app/Models/User.php' => self::traitUser('User', 'hashed', 'ManagesAccount'),
+            ], 0],
+            'also used by a model without the cast' => [[
+                'app/Models/Concerns/ChangesSecret.php' => self::CHANGES_SECRET_TRAIT,
+                'app/Models/User.php' => self::traitUser('User', 'hashed'),
+                'app/Models/Operator.php' => self::traitUser('Operator', ''),
+            ], 1],
+            'used by no class' => [[
+                'app/Models/Concerns/ChangesSecret.php' => self::CHANGES_SECRET_TRAIT,
+                'app/Models/User.php' => self::memberModel('hashed', ''),
+            ], 1],
+        ];
+    }
+
+    /**
+     * @dataProvider traitThisWriteProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('traitThisWriteProvider')]
+    public function test_resolves_this_in_a_trait_to_the_classes_using_it(array $files, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount($files));
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function requestHelperProvider(): array
+    {
+        $file = fn (string $import, string $value): string => <<<PHP
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+{$import}
+
+class RegisterMember
+{
+    public function handle(): void
+    {
+        User::create(['email' => 'member@example.test', 'password' => {$value}]);
+    }
+}
+PHP;
+
+        return [
+            'request() helper with the key' => [$file('', "request('password')"), 1],
+            'request()->string()' => [$file('', "request()->string('password')"), 1],
+            'request()->validated()' => [$file('', "request()->validated('password')"), 1],
+            'Request facade input()' => [$file('use Illuminate\Support\Facades\Request;', "Request::input('password')"), 1],
+            'Request facade str()' => [$file('use Illuminate\Support\Facades\Request;', "Request::str('password')"), 1],
+            'global Request alias get()' => [$file('', "\\Request::get('password')"), 1],
+            'request() helper with another key' => [$file('', "request('password_hint')"), 0],
+            'a project class named Request' => [$file('use App\Support\Request;', "Request::input('password')"), 0],
+        ];
+    }
+
+    /**
+     * @dataProvider requestHelperProvider
+     */
+    #[DataProvider('requestHelperProvider')]
+    public function test_reads_the_request_helper_and_facade_as_raw_input(string $action, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/RegisterMember.php' => $action,
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function rawAttributesModelProvider(): array
+    {
+        return [
+            'hashed model' => [self::HASHED_METHOD_MODEL],
+            'model without the cast' => [self::UNCAST_MODEL],
+        ];
+    }
+
+    /**
+     * @dataProvider rawAttributesModelProvider
+     */
+    #[DataProvider('rawAttributesModelProvider')]
+    public function test_flags_raw_password_written_with_set_raw_attributes(string $model): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => $model,
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(<<<'PHP'
+    public function change(Request $request, User $member): void
+    {
+        $member->setRawAttributes(['email' => $member->email, 'password' => $request->password]);
+        $member->save();
+    }
+PHP),
+        ]));
+    }
+
+    private static function mutatorModel(string $mutator, string $cast = ''): string
+    {
+        $casts = $cast === '' ? '' : "'password' => '{$cast}'";
+
+        return <<<PHP
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Support\Facades\Hash;
+
+class User extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return [{$casts}];
+    }
+
+{$mutator}
+}
+PHP;
+    }
+
+    private const HASHING_SET_MUTATOR = <<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+    }
+PHP;
+
+    private const MUTATOR_WRITES = <<<'PHP'
+    public function change(Request $request, User $member): void
+    {
+        $member->forceFill(['password' => $request->password])->save();
+        $member->setAttribute('password', $request->password);
+        $member->update(['password' => $request->password]);
+        User::create(['password' => $request->password]);
+    }
+PHP;
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function hashingMutatorProvider(): array
+    {
+        return [
+            'set mutator hashing with Hash::make()' => [self::mutatorModel(self::HASHING_SET_MUTATOR)],
+            'set mutator hashing with a hashed cast too' => [self::mutatorModel(self::HASHING_SET_MUTATOR, 'hashed')],
+            'Attribute set arrow function hashing' => [self::mutatorModel(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(set: fn ($value) => Hash::make($value));
+    }
+PHP)],
+            'Attribute set closure hashing with bcrypt()' => [self::mutatorModel(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(
+            get: fn ($value) => $value,
+            set: function ($value) {
+                return bcrypt($value);
+            },
+        );
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider hashingMutatorProvider
+     */
+    #[DataProvider('hashingMutatorProvider')]
+    public function test_ignores_raw_password_a_hashing_set_mutator_receives(string $model): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => $model,
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unprovenMutatorProvider(): array
+    {
+        return [
+            'set mutator storing the value' => [self::mutatorModel(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+PHP, 'hashed')],
+            'set mutator hashing on one branch only' => [self::mutatorModel(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        if (strlen($value) === 60) {
+            $this->attributes['password'] = $value;
+
+            return;
+        }
+
+        $this->attributes['password'] = Hash::make($value);
+    }
+PHP)],
+            'set mutator writing another key' => [self::mutatorModel(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['secret'] = Hash::make($value);
+        $this->attributes[$this->column()] = $value;
+    }
+PHP)],
+            'Attribute with no set' => [self::mutatorModel(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(get: fn ($value) => $value);
+    }
+PHP)],
+            'Attribute set returning the value' => [self::mutatorModel(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(set: fn ($value) => trim($value));
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider unprovenMutatorProvider
+     */
+    #[DataProvider('unprovenMutatorProvider')]
+    public function test_still_flags_raw_password_when_the_set_mutator_does_not_prove_hashing(string $model): void
+    {
+        $this->assertSame(4, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => $model,
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
+        ]));
+    }
+
+    public function test_flags_a_cast_bypassing_write_on_a_model_with_a_hashing_mutator(): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::mutatorModel(self::HASHING_SET_MUTATOR),
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(<<<'PHP'
+    public function store(Request $request): void
+    {
+        DB::table('users')->insert(['password' => $request->password]);
+    }
+PHP),
+        ]));
+    }
+
+    public function test_finds_a_subclass_of_a_class_whose_name_is_not_ascii(): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+            'app/Legacy/Gäste.php' => <<<'PHP'
+<?php
+
+namespace App\Legacy;
+
+use App\Models\User;
+
+class Gäste extends User
+{
+}
+PHP,
+            'app/Legacy/Ältere.php' => <<<'PHP'
+<?php
+
+namespace App\Legacy;
+
+class Ältere extends Gäste
+{
+    protected function casts(): array
+    {
+        return ['password' => 'string'];
+    }
+}
+PHP,
+            'app/Http/Controllers/Admin/MemberPasswordController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+
+class MemberPasswordController
+{
+    public function update(Request $request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP,
+        ]));
+    }
+
+    // ==================== Round 4: Mutator Rules, Stored-Row Models, Raw Links, Request Helper ====================
+
+    private static function passwordTrait(string $name, string $body): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\Models\Concerns;
+
+use Illuminate\Support\Facades\Hash;
+
+trait {$name}
+{
+{$body}
+}
+PHP;
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function mutatorRuleProvider(): array
+    {
+        $model = fn (string $mutator, string $cast = ''): array => ['app/Models/User.php' => self::mutatorModel($mutator, $cast)];
+
+        return [
+            'Attribute method without a return type is no mutator' => [$model(<<<'PHP'
+    protected function password()
+    {
+        return Attribute::make(set: fn ($value) => Hash::make($value));
+    }
+PHP), 4],
+            'Attribute method without a return type leaves the hashed cast to decide' => [$model(<<<'PHP'
+    protected function password()
+    {
+        return Attribute::make(set: fn ($value) => $value);
+    }
+PHP, 'hashed'), 0],
+            'return type naming another Attribute class' => [['app/Models/User.php' => str_replace(
+                'use Illuminate\Database\Eloquent\Casts\Attribute;',
+                'use App\Support\Attribute;',
+                self::mutatorModel(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(set: fn ($value) => Hash::make($value));
+    }
+PHP),
+            )], 4],
+            'Laravel return type built from another Attribute class' => [$model(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return \App\Support\Attribute::make(set: fn ($value) => Hash::make($value));
+    }
+PHP), 4],
+            'getter-only Attribute on a hashed model' => [$model(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(get: fn ($value) => $value);
+    }
+PHP, 'hashed'), 0],
+            'set hashing on one ternary branch' => [$model(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(set: fn ($value) => app()->isLocal() ? $value : Hash::make($value));
+    }
+PHP), 4],
+            'setter hashing only the coalesce fallback' => [$model(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value ?? Hash::make(str()->random());
+    }
+PHP), 4],
+            'setter destructuring the raw value in' => [$model(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+        [$this->attributes['password']] = [$value];
+    }
+PHP), 4],
+            'setter writing through a dynamic property name' => [$model(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+        $this->{'attributes'}['password'] = $value;
+    }
+PHP), 4],
+            'setter calling setRawAttributes' => [$model(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+        $this->setRawAttributes(['password' => $value] + $this->getAttributes());
+    }
+PHP), 4],
+            'setter hashing on every branch' => [$model(<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value === null ? Hash::make(str()->random()) : Hash::make($value);
+    }
+PHP), 0],
+            'raw setter in a trait of a hashed model' => [[
+                'app/Models/Concerns/LegacyPassword.php' => self::passwordTrait('LegacyPassword', <<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+PHP),
+                'app/Models/User.php' => self::mutatorModel('    use Concerns\LegacyPassword;', 'hashed'),
+            ], 4],
+            'raw setter in a trait used by a trait of a hashed model' => [[
+                'app/Models/Concerns/LegacyPassword.php' => self::passwordTrait('LegacyPassword', <<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+PHP),
+                'app/Models/Concerns/Account.php' => self::passwordTrait('Account', '    use LegacyPassword;'),
+                'app/Models/User.php' => self::mutatorModel('    use Concerns\Account;', 'hashed'),
+            ], 4],
+            'hashing setter in a trait' => [[
+                'app/Models/Concerns/HashesPassword.php' => self::passwordTrait('HashesPassword', <<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+    }
+PHP),
+                'app/Models/User.php' => self::mutatorModel('    use Concerns\HashesPassword;'),
+            ], 0],
+            'a trait that cannot be read on a hashed model' => [
+                $model('    use Concerns\MissingPasswordRules;', 'hashed'),
+                4,
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider mutatorRuleProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('mutatorRuleProvider')]
+    public function test_follows_the_mutator_laravel_runs_for_the_password(array $files, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            ...$files,
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function transformedStoredRowProvider(): array
+    {
+        $copy = self::migration(<<<'PHP'
+    public function handle(int $id): void
+    {
+        $pending = \App\Models\PendingSignup::findOrFail($id);
+
+        DB::table('users')->insert(['email' => $pending->email, 'password' => $pending->password]);
+    }
+PHP);
+
+        $model = fn (string $body): string => <<<PHP
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+
+class PendingSignup extends Model
+{
+{$body}
+}
+PHP;
+
+        return [
+            'encrypted cast' => [$model("    protected \$casts = ['password' => 'encrypted'];"), $copy],
+            'get accessor method' => [$model(<<<'PHP'
+    public function getPasswordAttribute($value): string
+    {
+        return decrypt($value);
+    }
+PHP), $copy],
+            'Attribute with a get' => [$model(<<<'PHP'
+    protected function password(): Attribute
+    {
+        return Attribute::make(get: fn ($value) => decrypt($value));
+    }
+PHP), $copy],
+            'selectRaw binding a request value' => [$model(''), self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $row = DB::table('users')->selectRaw('? as password', [$request->password])->first();
+
+        DB::table('users')->insert(['password' => $row->password]);
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider transformedStoredRowProvider
+     */
+    #[DataProvider('transformedStoredRowProvider')]
+    public function test_still_flags_a_password_read_from_a_row_that_may_not_hold_the_stored_value(string $model, string $importer): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/PendingSignup.php' => $model,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    public function test_ignores_a_password_copied_from_a_model_that_neither_casts_nor_accesses_it(): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/PendingSignup.php' => <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class PendingSignup extends Model
+{
+    protected $casts = ['confirmed_at' => 'datetime'];
+}
+PHP,
+            'app/Console/Commands/ImportMembers.php' => self::migration(<<<'PHP'
+    public function handle(int $id): void
+    {
+        $pending = \App\Models\PendingSignup::findOrFail($id);
+
+        DB::table('users')->insert(['email' => $pending->email, 'password' => $pending->password]);
+    }
+PHP),
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function namespacedRequestFunctionProvider(): array
+    {
+        return [
+            'a request() declared in the namespace' => [<<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+function request(string $key): string
+{
+    return config('defaults.'.$key);
+}
+
+class RegisterMember
+{
+    public function handle(): void
+    {
+        User::create(['email' => 'member@example.test', 'password' => request('password')]);
+    }
+}
+PHP],
+            'a request() imported with use function' => [<<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+use function App\Support\Defaults\request;
+
+class RegisterMember
+{
+    public function handle(): void
+    {
+        User::create(['email' => 'member@example.test', 'password' => request('password')]);
+    }
+}
+PHP],
+        ];
+    }
+
+    /**
+     * @dataProvider namespacedRequestFunctionProvider
+     */
+    #[DataProvider('namespacedRequestFunctionProvider')]
+    public function test_ignores_a_request_function_that_is_not_the_helper(string $action): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/RegisterMember.php' => $action,
+        ]));
+    }
+
+    public function test_reads_a_fully_qualified_request_helper_in_a_namespace(): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/RegisterMember.php' => <<<'PHP'
+<?php
+
+namespace App\Actions\Accounts;
+
+use App\Models\User;
+
+class RegisterMember
+{
+    public function handle(): void
+    {
+        User::create(['email' => 'member@example.test', 'password' => \request('password')]);
+    }
+}
+PHP,
+        ]));
+    }
+
+    public function test_reads_files_afresh_on_a_second_run(): void
+    {
+        $dir = $this->createTempDirectory([
+            'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+            'app/Legacy/Archive.php' => "<?php\n\nnamespace App\\Legacy;\n\nclass Archive\n{\n}\n",
+            'app/Http/Controllers/Admin/MemberPasswordController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+
+class MemberPasswordController
+{
+    public function update(Request $request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP,
+        ]);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($dir);
+        $analyzer->setPaths(['app']);
+
+        $count = function () use ($analyzer): int {
+            $issues = array_filter(
+                $analyzer->analyze()->getIssues(),
+                fn ($issue): bool => ($issue->metadata['issue_type'] ?? null) === 'plain_text_password',
+            );
+
+            return count($issues);
+        };
+
+        $this->assertSame(0, $count());
+
+        file_put_contents($dir.'/app/Legacy/Archive.php', <<<'PHP'
+<?php
+
+namespace App\Legacy;
+
+use App\Models\User;
+
+class Archive extends User
+{
+    protected function casts(): array
+    {
+        return ['password' => 'string'];
+    }
+}
+PHP);
+        // The parser keys its cache on the modification time, which has a one-second grain.
+        touch($dir.'/app/Legacy/Archive.php', time() + 5);
+        clearstatcache();
+
+        $this->assertSame(1, $count());
+    }
+
+    // ==================== Round 5: Nullable Attribute Unions, Callback Rows, Hashed Variables, Outside Traits ====================
+
+    /**
+     * @return array<string, array{string, string, int}>
+     */
+    public static function attributeUnionProvider(): array
+    {
+        $method = fn (string $type): string => <<<PHP
+    protected function password(): {$type}
+    {
+        return Attribute::make(set: fn (string \$value) => trim(\$value));
+    }
+PHP;
+
+        return [
+            'Attribute|null' => [$method('Attribute|null'), 'hashed', 4],
+            'null|Attribute' => [$method('null|Attribute'), 'hashed', 4],
+            'Attribute|another class' => [$method('Attribute|\App\Support\Secret'), 'hashed', 0],
+        ];
+    }
+
+    /**
+     * Laravel reads a mutator's return type with ReflectionNamedType, which PHP gives for a
+     * class unioned with null but not for a union of two classes.
+     *
+     * @dataProvider attributeUnionProvider
+     */
+    #[DataProvider('attributeUnionProvider')]
+    public function test_reads_a_nullable_attribute_union_as_a_mutator(string $mutator, string $cast, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::mutatorModel($mutator, $cast),
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function changedStoredRowProvider(): array
+    {
+        $plain = self::LEGACY_MODEL;
+
+        return [
+            'get accessor typed Attribute|null' => [<<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+
+class LegacyMember extends Model
+{
+    protected function password(): Attribute|null
+    {
+        return Attribute::make(get: fn ($value) => decrypt($value));
+    }
+}
+PHP, self::migration(<<<'PHP'
+    public function handle(int $id): void
+    {
+        $legacy = LegacyMember::findOrFail($id);
+
+        DB::table('users')->insert(['password' => $legacy->password]);
+    }
+PHP)],
+            'each callback filling the row' => [$plain, self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        LegacyMember::query()->each(function ($member) use ($request) {
+            $member->fill($request->all());
+            DB::table('legacy_accounts')->insert(['password' => $member->password]);
+        });
+    }
+PHP)],
+            'chunk rows changed before the loop' => [$plain, self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        LegacyMember::query()->chunk(100, function ($batch) use ($request) {
+            $batch->transform(fn ($row) => $request->user());
+
+            foreach ($batch as $legacy) {
+                DB::table('users')->insert(['password' => $legacy->password]);
+            }
+        });
+    }
+PHP)],
+            'fetched rows changed before the loop' => [$plain, self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $rows = DB::table('legacy_members')->get();
+        $rows->push((object) ['password' => $request->password]);
+
+        foreach ($rows as $legacy) {
+            DB::table('users')->insert(['password' => $legacy->password]);
+        }
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider changedStoredRowProvider
+     */
+    #[DataProvider('changedStoredRowProvider')]
+    public function test_still_flags_a_copy_from_rows_the_function_may_change(string $model, string $importer): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => $model,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    private const HASHED_VARIABLE_WRITES = <<<'PHP'
+        $member->forceFill(['password' => $password])->save();
+        $member->setAttribute('password', $password);
+        $member->update(['password' => $password]);
+        User::create(['password' => $password]);
+PHP;
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function passwordVariableProvider(): array
+    {
+        $method = fn (string $setup, string $params = 'array $input'): string => self::writer(
+            "    public function change(User \$member, {$params}): void\n    {\n{$setup}\n".self::HASHED_VARIABLE_WRITES."\n    }",
+        );
+
+        return [
+            'hashed once' => [$method("        \$password = Hash::make(\$input['password']);"), 0],
+            'hashed on both branches' => [$method("        \$password = isset(\$input['password']) ? Hash::make(\$input['password']) : bcrypt(str()->random());"), 0],
+            'hashed on one branch' => [$method("        \$password = isset(\$input['legacy']) ? \$input['password'] : Hash::make(\$input['password']);"), 4],
+            'hashed then replaced' => [$method("        \$password = Hash::make(\$input['password']);\n        \$password .= \$input['suffix'];"), 4],
+            'a parameter' => [$method('', 'string $password'), 4],
+            'destructured' => [$method("        [\$password] = [Hash::make(\$input['password'])];\n        [\$password] = [\$input['password']];"), 4],
+            'extracted' => [$method("        \$password = Hash::make(\$input['password']);\n        extract(\$input);"), 4],
+            'a variable variable' => [$method("        \$password = Hash::make(\$input['password']);\n        \$name = 'password';\n        \$\$name = \$input['password'];"), 4],
+            'captured by reference' => [$method("        \$password = Hash::make(\$input['password']);\n        \$reset = function () use (&\$password, \$input) {\n            \$password = \$input['password'];\n        };\n        \$reset();"), 5],
+            'never assigned' => [$method(''), 4],
+        ];
+    }
+
+    /**
+     * @dataProvider passwordVariableProvider
+     */
+    #[DataProvider('passwordVariableProvider')]
+    public function test_reads_a_password_variable_as_raw_unless_every_assignment_hashes(string $writer, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/CredentialWriter.php' => $writer,
+        ]));
+    }
+
+    /**
+     * Traits outside the project are located through Composer's autoloader and parsed, never
+     * included, so one whose file would fatal on load is only unproven.
+     *
+     * @return array<string, array{string, int}>
+     */
+    public static function outsideTraitProvider(): array
+    {
+        return [
+            'a trait whose file would fatal on include' => [<<<'PHP'
+<?php
+
+namespace Fixture\Outside;
+
+trait SecretHelpers
+{
+    use \Fixture\Missing\Unloadable;
+}
+PHP, 4],
+            'a trait with no password mutator' => [<<<'PHP'
+<?php
+
+namespace Fixture\Outside;
+
+trait SecretHelpers
+{
+    public function rotateSecretToken(): string
+    {
+        return bin2hex(random_bytes(16));
+    }
+}
+PHP, 0],
+            'a trait with a raw set mutator' => [<<<'PHP'
+<?php
+
+namespace Fixture\Outside;
+
+trait SecretHelpers
+{
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+}
+PHP, 4],
+        ];
+    }
+
+    /**
+     * @dataProvider outsideTraitProvider
+     */
+    #[DataProvider('outsideTraitProvider')]
+    public function test_reads_a_trait_outside_the_project_without_loading_it(string $trait, int $expected): void
+    {
+        $library = $this->createTempDirectory(['src/SecretHelpers.php' => $trait]);
+        $loader = new ClassLoader;
+        $loader->addPsr4('Fixture\\Outside\\', $library.'/src');
+        $loader->register();
+
+        try {
+            $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+                'app/Models/User.php' => self::mutatorModel('    use \Fixture\Outside\SecretHelpers;', 'hashed'),
+                'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
+            ]));
+            $this->assertFalse(trait_exists('Fixture\\Outside\\SecretHelpers', false));
+        } finally {
+            $loader->unregister();
+        }
+    }
+
+    // ==================== Round 6: Assignment Lines, Trait Adaptations, Aliases ====================
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function localAssignmentProvider(): array
+    {
+        $controller = fn (string $body): string => <<<PHP
+<?php
+
+namespace App\\Http\\Controllers;
+
+use App\\Models\\User;
+use Illuminate\\Http\\Request;
+use Illuminate\\Support\\Facades\\Hash;
+
+class ShareController
+{
+{$body}
+}
+PHP;
+
+        return [
+            'validated() checked against a hash' => [$controller(<<<'PHP'
+    public function verify(Request $request, $share)
+    {
+        $password = $request->validated('password');
+
+        if (! Hash::check($password, $share->password_hash)) {
+            abort(403);
+        }
+    }
+PHP), 0],
+            'request() helper into a local' => [$controller(<<<'PHP'
+    public function verify($share)
+    {
+        $password = request('password');
+
+        return Hash::check($password, $share->password_hash);
+    }
+PHP), 0],
+            'string() into a local array' => [$controller(<<<'PHP'
+    public function verify(Request $request)
+    {
+        $credentials['password'] = $request->string('password');
+
+        return auth()->attempt($credentials);
+    }
+PHP), 0],
+            'input() into a local, as before' => [$controller(<<<'PHP'
+    public function verify(Request $request, $share)
+    {
+        $password = $request->input('password');
+
+        return $share->unlock($password);
+    }
+PHP), 1],
+            'validated() into a model property' => [$controller(<<<'PHP'
+    public function update(Request $request, User $member)
+    {
+        $member->password = $request->validated('password');
+        $member->save();
+    }
+PHP), 1],
+            'validated() into an array that is created' => [$controller(<<<'PHP'
+    public function store(Request $request)
+    {
+        $data['password'] = $request->validated('password');
+
+        User::create($data);
+    }
+PHP), 1],
+            'validated() through a local into create' => [$controller(<<<'PHP'
+    public function store(Request $request)
+    {
+        $secret = $request->validated('password');
+
+        User::create(['password' => $secret]);
+    }
+PHP), 1],
+        ];
+    }
+
+    /**
+     * @dataProvider localAssignmentProvider
+     */
+    #[DataProvider('localAssignmentProvider')]
+    public function test_counts_the_new_raw_inputs_only_as_written_values(string $controller, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Http/Controllers/ShareController.php' => $controller,
+        ]));
+    }
+
+    private const TYPED_UPDATE_CONTROLLER = <<<'PHP'
+<?php
+
+namespace App\Http\Controllers\Admin;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+
+final class MemberPasswordController
+{
+    public function update(Request $request, User $member)
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP;
+
+    private static function finalHashedUser(string $preamble, string $uses): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\\Models;
+
+use App\\Models\\Concerns\\LegacyPassword;
+use Illuminate\\Database\\Eloquent\\Factories\\HasFactory;
+use Illuminate\\Foundation\\Auth\\User as Authenticatable;
+use Illuminate\\Notifications\\Notifiable;
+
+{$preamble}
+
+final class User extends Authenticatable
+{
+{$uses}
+
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+}
+PHP;
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function traitLookupProvider(): array
+    {
+        $legacy = self::passwordTrait('LegacyPassword', <<<'PHP'
+    public function legacyPassword($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+PHP);
+
+        return [
+            'an adaptation of an unrelated method' => [[
+                'app/Models/User.php' => self::finalHashedUser('', "    use HasFactory, Notifiable {\n        notify as protected baseNotify;\n    }"),
+            ], 0],
+            'an alias that names the set mutator' => [[
+                'app/Models/Concerns/LegacyPassword.php' => $legacy,
+                'app/Models/User.php' => self::finalHashedUser('', "    use LegacyPassword {\n        legacyPassword as setPasswordAttribute;\n    }"),
+            ], 1],
+            'a trait declared in the model file' => [[
+                'app/Models/User.php' => self::finalHashedUser("trait HasUuid\n{\n    public function newUniqueId(): string\n    {\n        return (string) \\Illuminate\\Support\\Str::uuid();\n    }\n}", '    use HasUuid;'),
+            ], 0],
+            'a raw set mutator in a trait declared in the model file' => [[
+                'app/Models/User.php' => self::finalHashedUser("trait HasUuid\n{\n    public function setPasswordAttribute(\$value): void\n    {\n        \$this->attributes['password'] = \$value;\n    }\n}", '    use HasUuid;'),
+            ], 1],
+        ];
+    }
+
+    /**
+     * @dataProvider traitLookupProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('traitLookupProvider')]
+    public function test_looks_up_trait_methods_as_php_resolves_them(array $files, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            ...$files,
+            'app/Http/Controllers/Admin/MemberPasswordController.php' => self::TYPED_UPDATE_CONTROLLER,
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function aliasedStoredRowProvider(): array
+    {
+        return [
+            'a destructuring write to the row' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $row = DB::table('legacy_members')->first();
+        [$row->password] = [$request->password];
+
+        DB::table('users')->insert(['password' => $row->password]);
+    }
+PHP)],
+            'a reference to the row password' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $row = DB::table('legacy_members')->first();
+        $slot = &$row->password;
+        $slot = $request->input('secret');
+
+        DB::table('users')->insert(['password' => $row->password]);
+    }
+PHP)],
+            'extract() in the function' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $row = DB::table('legacy_members')->first();
+        extract(['row' => $request]);
+
+        DB::table('users')->insert(['password' => $row->password]);
+    }
+PHP)],
+            'an included file' => [self::migration(<<<'PHP'
+    public function handle(string $patch): void
+    {
+        $row = DB::table('legacy_members')->first();
+        include $patch;
+
+        DB::table('users')->insert(['password' => $row->password]);
+    }
+PHP)],
+            'rows handed on in another loop' => [self::migration(<<<'PHP'
+    public function handle(Request $request): void
+    {
+        $members = DB::table('legacy_members')->get();
+
+        foreach ($members as $member) {
+            $this->overwrite($member, $request);
+        }
+
+        foreach ($members as $row) {
+            DB::table('users')->insert(['password' => $row->password]);
+        }
+    }
+PHP)],
+        ];
+    }
+
+    /**
+     * @dataProvider aliasedStoredRowProvider
+     */
+    #[DataProvider('aliasedStoredRowProvider')]
+    public function test_still_flags_a_copy_from_a_row_the_function_may_change_indirectly(string $importer): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    public function test_still_flags_a_hashed_password_variable_with_a_reference_taken(): void
+    {
+        $this->assertSame(4, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(
+                "    public function change(User \$member, array \$input): void\n    {\n"
+                ."        \$password = Hash::make(\$input['password']);\n"
+                ."        \$alias = &\$password;\n"
+                ."        \$alias = \$input['secret'];\n"
+                .self::HASHED_VARIABLE_WRITES."\n    }",
+            ),
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function thisAliasSetterProvider(): array
+    {
+        return [
+            '$this assigned to a local' => [<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+        $self = $this;
+        $self->attributes['password'] = $value;
+    }
+PHP],
+            '$this passed to tap()' => [<<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+        tap($this, fn ($model) => $model->attributes['password'] = $value);
+    }
+PHP],
+        ];
+    }
+
+    /**
+     * @dataProvider thisAliasSetterProvider
+     */
+    #[DataProvider('thisAliasSetterProvider')]
+    public function test_still_flags_raw_password_when_the_setter_aliases_this(string $setter): void
+    {
+        $this->assertSame(4, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::mutatorModel($setter),
+            'app/Actions/Accounts/CredentialWriter.php' => self::writer(self::MUTATOR_WRITES),
+        ]));
+    }
+
+    // ==================== Round 7: Class-Wide Trait Resolution, Receivers, Scoped Proofs ====================
+
+    private const HASHES_PASSWORD_TRAIT = <<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+    }
+PHP;
+
+    private const STORES_PASSWORD_TRAIT = <<<'PHP'
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = $value;
+    }
+PHP;
+
+    private static function finalUser(string $uses): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\\Models;
+
+use App\\Models\\Concerns\\HashesPassword;
+use App\\Models\\Concerns\\StoresPassword;
+use Illuminate\\Foundation\\Auth\\User as Authenticatable;
+
+final class User extends Authenticatable
+{
+{$uses}
+}
+PHP;
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function classWideTraitProvider(): array
+    {
+        return [
+            'insteadof in a later use picks the raw setter' => ["    use HashesPassword;\n    use StoresPassword {\n        StoresPassword::setPasswordAttribute insteadof HashesPassword;\n    }", 1],
+            'insteadof picks the hashing setter' => ["    use HashesPassword, StoresPassword {\n        HashesPassword::setPasswordAttribute insteadof StoresPassword;\n    }", 0],
+            'a visibility-only alias keeps the hashing setter' => ["    use HashesPassword {\n        setPasswordAttribute as protected;\n    }", 0],
+            'two setters left in conflict' => ['    use HashesPassword, StoresPassword;', 1],
+            'an alias adding the raw setter' => ["    use HashesPassword {\n        HashesPassword::setPasswordAttribute insteadof StoresPassword;\n    }\n    use StoresPassword {\n        StoresPassword::setPasswordAttribute as protected storeRaw;\n    }", 0],
+        ];
+    }
+
+    /**
+     * @dataProvider classWideTraitProvider
+     */
+    #[DataProvider('classWideTraitProvider')]
+    public function test_resolves_trait_methods_across_the_class_as_php_does(string $uses, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/Concerns/HashesPassword.php' => self::passwordTrait('HashesPassword', self::HASHES_PASSWORD_TRAIT),
+            'app/Models/Concerns/StoresPassword.php' => self::passwordTrait('StoresPassword', self::STORES_PASSWORD_TRAIT),
+            'app/Models/User.php' => self::finalUser($uses),
+            'app/Http/Controllers/Admin/MemberPasswordController.php' => self::TYPED_UPDATE_CONTROLLER,
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string, string, int}>
+     */
+    public static function propertyReceiverProvider(): array
+    {
+        return [
+            'request() into a plain class property' => ['app/Support/Credentials.php', <<<'PHP'
+<?php
+
+namespace App\Support;
+
+final class Credentials
+{
+    public string $password = '';
+
+    public function capture(): void
+    {
+        $this->password = request('password');
+    }
+}
+PHP, 0],
+            'string() into a form object property' => ['app/Livewire/Forms/SignInForm.php', <<<'PHP'
+<?php
+
+namespace App\Livewire\Forms;
+
+use Livewire\Form;
+
+class SignInForm extends Form
+{
+    public string $password = '';
+
+    public function capture(): void
+    {
+        $this->password = request()->string('password');
+    }
+}
+PHP, 0],
+            'input() into a plain class property, as before' => ['app/Support/Credentials.php', <<<'PHP'
+<?php
+
+namespace App\Support;
+
+final class Credentials
+{
+    public string $password = '';
+
+    public function capture($request): void
+    {
+        $this->password = $request->input('password');
+    }
+}
+PHP, 1],
+            'a hashed variable into a plain class property' => ['app/Support/Credentials.php', <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use Illuminate\Support\Facades\Hash;
+
+final class Credentials
+{
+    public string $password = '';
+
+    public function capture($request): void
+    {
+        $password = Hash::make($request->input('password'));
+        $this->password = $password;
+    }
+}
+PHP, 0],
+            'a stored row password into an untyped object' => ['app/Support/Credentials.php', <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use Illuminate\Support\Facades\DB;
+
+final class Credentials
+{
+    public function copy($target): void
+    {
+        $row = DB::table('legacy_members')->first();
+        $target->password = $row->password;
+    }
+}
+PHP, 0],
+            'request() into a typed model property' => ['app/Support/Credentials.php', <<<'PHP'
+<?php
+
+namespace App\Support;
+
+use App\Models\User;
+
+final class Credentials
+{
+    public function capture(User $member): void
+    {
+        $member->password = request('password');
+        $member->save();
+    }
+}
+PHP, 1],
+            'validated() into $this on a model' => ['app/Models/Operator.php', <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Operator extends Model
+{
+    public function changeSecret($request): void
+    {
+        $this->password = $request->validated('password');
+        $this->save();
+    }
+}
+PHP, 1],
+        ];
+    }
+
+    /**
+     * @dataProvider propertyReceiverProvider
+     */
+    #[DataProvider('propertyReceiverProvider')]
+    public function test_reads_the_new_inputs_on_a_property_only_of_a_model(string $path, string $class, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            $path => $class,
+        ]));
+    }
+
+    public function test_a_scoped_hashed_password_wins_over_a_raw_one_elsewhere_in_the_file(): void
+    {
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Http/Controllers/AccountController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+
+class AccountController
+{
+    public function login(Request $request)
+    {
+        $password = $request->input('password');
+
+        session(['pending_password' => $password]);
+    }
+
+    public function reset(Request $request, User $user)
+    {
+        $password = Hash::make($request->input('password'));
+        $user->forceFill(['password' => $password])->save();
+        $user->password = $password;
+    }
+}
+PHP,
+        ]));
+    }
+
+    public function test_compact_does_not_unprove_a_hashed_password_variable(): void
+    {
+        $this->assertSame(0, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => self::UNCAST_MODEL,
+            'app/Http/Controllers/ProfileController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\User;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Hash;
+
+class ProfileController
+{
+    public function update(Request $request, User $user)
+    {
+        $password = Hash::make($request->input('password'));
+        $user->forceFill(['password' => $password])->save();
+
+        return view('profile.edit', compact('user'));
+    }
+}
+PHP,
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function selectedColumnProvider(): array
+    {
+        $copy = fn (string $select): string => self::migration(<<<PHP
+    public function handle(Request \$request): void
+    {
+        \$row = DB::table('legacy_members')->{$select}->first();
+
+        DB::table('users')->insert(['password' => \$row->password]);
+    }
+PHP);
+
+        return [
+            'a raw expression selected as password' => [$copy("select('id', DB::raw(\"'\".\$request->input('secret').\"' as password\"))"), 1],
+            'a selected column list' => [$copy("addSelect(['id', 'password'])"), 0],
+            'selected column names' => [$copy("select('id', 'password')"), 0],
+        ];
+    }
+
+    /**
+     * @dataProvider selectedColumnProvider
+     */
+    #[DataProvider('selectedColumnProvider')]
+    public function test_reads_rows_as_stored_only_when_their_columns_are_selected_by_name(string $importer, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    // ==================== Round 8: Shared Traits, Per-Class Descendants, Widened Inputs ====================
+
+    /**
+     * @return array<string, array{array<string, string>, int}>
+     */
+    public static function sharedTraitProvider(): array
+    {
+        $profile = self::passwordTrait('HasProfile', "    use HashesPassword;\n\n    public function profileUrl(): string\n    {\n        return '/profile';\n    }");
+        $abstract = self::passwordTrait('RequiresPassword', '    abstract public function setPasswordAttribute($value): void;');
+
+        return [
+            'the same trait setter reached through two traits' => [[
+                'app/Models/Concerns/HashesPassword.php' => self::passwordTrait('HashesPassword', self::HASHES_PASSWORD_TRAIT),
+                'app/Models/Concerns/HasProfile.php' => $profile,
+                'app/Models/User.php' => str_replace('Concerns\StoresPassword;', 'Concerns\HasProfile;', self::finalUser('    use HashesPassword, HasProfile;')),
+            ], 0],
+            'an abstract setter beside a hashing one' => [[
+                'app/Models/Concerns/HashesPassword.php' => self::passwordTrait('HashesPassword', self::HASHES_PASSWORD_TRAIT),
+                'app/Models/Concerns/RequiresPassword.php' => $abstract,
+                'app/Models/User.php' => str_replace('Concerns\StoresPassword;', 'Concerns\RequiresPassword;', self::finalUser('    use RequiresPassword, HashesPassword;')),
+            ], 0],
+            'an abstract setter beside a raw one' => [[
+                'app/Models/Concerns/StoresPassword.php' => self::passwordTrait('StoresPassword', self::STORES_PASSWORD_TRAIT),
+                'app/Models/Concerns/RequiresPassword.php' => $abstract,
+                'app/Models/User.php' => str_replace('Concerns\HashesPassword;', 'Concerns\RequiresPassword;', self::finalUser('    use RequiresPassword, StoresPassword;')),
+            ], 1],
+        ];
+    }
+
+    /**
+     * @dataProvider sharedTraitProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('sharedTraitProvider')]
+    public function test_reads_one_trait_method_reached_twice_as_one(array $files, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            ...$files,
+            'app/Http/Controllers/Admin/MemberPasswordController.php' => self::TYPED_UPDATE_CONTROLLER,
+        ]));
+    }
+
+    public function test_searches_each_class_for_its_own_descendants(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Models/User.php' => self::HASHED_METHOD_MODEL,
+            'app/Models/Admin.php' => "<?php\n\nnamespace App\\Models;\n\nclass Admin extends User\n{\n}\n",
+            'app/Models/SuperAdmin.php' => "<?php\n\nnamespace App\\Models;\n\nclass SuperAdmin extends Admin\n{\n    protected function casts(): array\n    {\n        return ['password' => 'string'];\n    }\n}\n",
+            'app/Legacy/User.php' => "<?php\n\nnamespace App\\Legacy;\n\nuse Illuminate\\Database\\Eloquent\\Model;\n\nclass User extends Model\n{\n}\n",
+            'app/Http/Writers.php' => <<<'PHP'
+<?php
+
+namespace App\Http;
+
+use Illuminate\Http\Request;
+
+class Writers
+{
+    public function legacy(Request $request, \App\Legacy\User $member): void
+    {
+        $member->update(['password' => $request->password]);
+    }
+
+    public function member(Request $request, \App\Models\User $member): void
+    {
+        $member->update(['password' => $request->password]);
+    }
+
+    public function admin(Request $request, \App\Models\Admin $member): void
+    {
+        $member->update(['password' => $request->password]);
+    }
+
+    public function memberAgain(Request $request, \App\Models\User $member): void
+    {
+        $member->update(['password' => $request->password]);
+    }
+}
+PHP,
+        ]);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $lines = [];
+        foreach ($analyzer->analyze()->getIssues() as $issue) {
+            if (($issue->metadata['issue_type'] ?? null) === 'plain_text_password') {
+                $lines[] = $issue->location?->line;
+            }
+        }
+        sort($lines);
+
+        // A User or Admin receiver may hold a SuperAdmin, whose password is cast to string.
+        $this->assertSame([11, 16, 21, 26], $lines);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function widenedWeakHashProvider(): array
+    {
+        $file = fn (string $import, string $expression): string => <<<PHP
+<?php
+
+namespace App\\Services;
+
+{$import}
+
+class Digests
+{
+    public function digest(\$request): string
+    {
+        return {$expression};
+    }
+}
+PHP;
+
+        return [
+            'sha1() of string()' => [$file('', "sha1(\$request->string('password'))"), 'Weak hashing function sha1() used for password'],
+            'md5() of the request() helper' => [$file('', "md5(request('password'))"), 'Weak hashing function md5() used for password'],
+            "hash('sha1') of the Request facade" => [$file('use Illuminate\Support\Facades\Request;', "hash('sha1', Request::input('password'))"), "Weak hashing algorithm hash('sha1') used for password"],
+            'password_hash() of validated() with a weak algorithm' => [$file('', "password_hash(\$request->validated('password'), PASSWORD_MD5)"), 'password_hash() called with potentially weak or unknown algorithm'],
+        ];
+    }
+
+    /**
+     * @dataProvider widenedWeakHashProvider
+     */
+    #[DataProvider('widenedWeakHashProvider')]
+    public function test_reads_the_new_inputs_as_passwords_when_hashed(string $service, string $message): void
+    {
+        $tempDir = $this->createTempDirectory(['app/Services/Digests.php' => $service]);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $this->assertHasIssueContaining($message, $analyzer->analyze());
+    }
+
+    public function test_counts_hashing_a_new_input_as_using_passwords(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nclass AppServiceProvider\n{\n    public function boot()\n    {\n    }\n}\n",
+            'app/Services/Accounts.php' => <<<'PHP'
+<?php
+
+namespace App\Services;
+
+use Illuminate\Support\Facades\Hash;
+
+class Accounts
+{
+    public function secret($request): string
+    {
+        return Hash::make($request->validated('password'));
+    }
+}
+PHP,
+            'config/hashing.php' => '<?php return ["driver" => "bcrypt", "bcrypt" => ["rounds" => 12]];',
+        ]);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $this->assertHasIssueContaining('No Password::defaults()', $analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function fetchColumnProvider(): array
+    {
+        $copy = fn (string $fetch): string => self::migration(<<<PHP
+    public function handle(Request \$request, int \$id): void
+    {
+        \$secret = \$request->input('secret');
+        \$row = {$fetch};
+
+        DB::table('users')->insert(['password' => \$row->password]);
+    }
+PHP);
+
+        return [
+            'first() selecting a raw expression' => [$copy("DB::table('legacy_members')->first([DB::raw(\"{\$secret} as password\")])"), 1],
+            'find() selecting a raw expression' => [$copy('LegacyMember::find($id, [DB::raw("{$secret} as password")])'), 1],
+            'firstOrFail() selecting named columns' => [$copy("LegacyMember::query()->firstOrFail(['id', 'password'])"), 0],
+            'first() selecting a named column' => [$copy("DB::table('legacy_members')->first('password')"), 0],
+        ];
+    }
+
+    /**
+     * @dataProvider fetchColumnProvider
+     */
+    #[DataProvider('fetchColumnProvider')]
+    public function test_reads_fetched_rows_as_stored_only_when_their_columns_are_named(string $importer, int $expected): void
+    {
+        $this->assertSame($expected, $this->plainTextPasswordIssueCount([
+            'app/Models/LegacyMember.php' => self::LEGACY_MODEL,
+            'app/Console/Commands/ImportMembers.php' => $importer,
+        ]));
+    }
+
+    // ==================== Round 9: Trait Memo Per Declaration, Non-ASCII Names ====================
+
+    private const USER_WITH_LOCAL_TRAIT = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Support\Facades\Hash;
+
+trait HashesPassword
+{
+    public function setPasswordAttribute($value): void
+    {
+        $this->attributes['password'] = Hash::make($value);
+    }
+}
+
+final class User extends Authenticatable
+{
+    use HashesPassword;
+}
+PHP;
+
+    private const OPERATOR_USING_USER_FILE_TRAIT = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Foundation\Auth\User as Authenticatable;
+
+final class Operator extends Authenticatable
+{
+    use HashesPassword;
+}
+PHP;
+
+    private static function twoCreates(string $first, string $second): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\\Http\\Controllers;
+
+use App\\Models\\Operator;
+use App\\Models\\User;
+use Illuminate\\Http\\Request;
+
+class AccountsController
+{
+    public function first(Request \$request)
+    {
+        {$first}::create(['password' => \$request->password]);
+    }
+
+    public function second(Request \$request)
+    {
+        {$second}::create(['password' => \$request->password]);
+    }
+}
+PHP;
+    }
+
+    /**
+     * @param  array<string, string>  $files
+     * @return list<int|null>
+     */
+    private function plainTextPasswordLines(array $files): array
+    {
+        $tempDir = $this->createTempDirectory($files);
+
+        $analyzer = new PasswordSecurityAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $lines = [];
+        foreach ($analyzer->analyze()->getIssues() as $issue) {
+            if (($issue->metadata['issue_type'] ?? null) === 'plain_text_password') {
+                $lines[] = $issue->location?->line;
+            }
+        }
+
+        return $lines;
+    }
+
+    public function test_a_trait_declared_beside_one_model_gives_each_user_the_same_answer_in_any_order(): void
+    {
+        $models = [
+            'app/Models/User.php' => self::USER_WITH_LOCAL_TRAIT,
+            'app/Models/Operator.php' => self::OPERATOR_USING_USER_FILE_TRAIT,
+        ];
+
+        // User finds the trait in its own file. Operator's file does not declare it, and no
+        // file it maps to does, so only Operator's write is reported, whichever comes first.
+        $this->assertSame([13], $this->plainTextPasswordLines([...$models, 'app/Http/Controllers/AccountsController.php' => self::twoCreates('Operator', 'User')]));
+        $this->assertSame([18], $this->plainTextPasswordLines([...$models, 'app/Http/Controllers/AccountsController.php' => self::twoCreates('User', 'Operator')]));
+        $this->assertSame([], $this->plainTextPasswordLines([
+            'app/Models/User.php' => self::USER_WITH_LOCAL_TRAIT,
+            'app/Http/Controllers/AccountsController.php' => self::twoCreates('User', 'User'),
+        ]));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function nonAsciiNameProvider(): array
+    {
+        return [
+            'a leading non-ASCII letter' => ["\u{00C9}lan"],
+            'a trailing non-ASCII letter' => ["Habitu\u{00E9}"],
+            'a non-ASCII letter inside' => ["Mitgli\u{00E9}d"],
+        ];
+    }
+
+    /**
+     * @dataProvider nonAsciiNameProvider
+     */
+    #[DataProvider('nonAsciiNameProvider')]
+    public function test_finds_the_subclass_of_a_class_named_with_non_ascii_letters(string $name): void
+    {
+        $base = <<<PHP
+<?php
+
+namespace App\\Models;
+
+use Illuminate\\Foundation\\Auth\\User as Authenticatable;
+
+class {$name} extends Authenticatable
+{
+    protected function casts(): array
+    {
+        return ['password' => 'hashed'];
+    }
+
+    public function resetSecret(array \$data): void
+    {
+        \$this->update(['password' => \$data['password']]);
+    }
+}
+PHP;
+
+        $child = <<<PHP
+<?php
+
+namespace App\\Models;
+
+class Guest extends {$name}
+{
+    protected function casts(): array
+    {
+        return ['password' => 'string'];
+    }
+}
+PHP;
+
+        // Guest drops the cast, so $this in the parent may be a Guest.
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            "app/Models/{$name}.php" => $base,
+            'app/Models/Guest.php' => $child,
+        ]));
     }
 
     // ==================== Work Factors Read From The Environment ====================

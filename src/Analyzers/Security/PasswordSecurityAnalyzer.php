@@ -256,9 +256,9 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         $minRounds = $config['bcrypt_min_rounds'];
 
         $bcrypt = $configArray['bcrypt'] ?? null;
-        $bcryptRounds = is_array($bcrypt) ? ($bcrypt['rounds'] ?? null) : null;
+        $bcryptRounds = is_array($bcrypt) ? $this->toWorkFactor($bcrypt['rounds'] ?? null) : null;
 
-        if (is_int($bcryptRounds) && $bcryptRounds < $minRounds) {
+        if ($bcryptRounds !== null && $bcryptRounds < $minRounds) {
             $issues[] = $this->createIssueWithSnippet(
                 message: sprintf(
                     'Bcrypt rounds (%d) is below recommended minimum of %d',
@@ -291,17 +291,17 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
             return;
         }
 
+        $argonMemory = $this->toWorkFactor($argon['memory'] ?? null);
+        $argonTime = $this->toWorkFactor($argon['time'] ?? null);
+        $argonThreads = $this->toWorkFactor($argon['threads'] ?? null);
+
         $minArgonMemory = $config['argon2_min_memory'];
 
-        if (
-            isset($argon['memory']) &&
-            is_int($argon['memory']) &&
-            $argon['memory'] < $minArgonMemory
-        ) {
+        if ($argonMemory !== null && $argonMemory < $minArgonMemory) {
             $issues[] = $this->createIssueWithSnippet(
                 message: sprintf(
                     'Argon2 memory (%d KB) is below recommended minimum of %d KB',
-                    $argon['memory'],
+                    $argonMemory,
                     $minArgonMemory
                 ),
                 filePath: $hashingConfig,
@@ -312,18 +312,18 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                     $minArgonMemory
                 ),
                 metadata: [
-                    'memory' => $argon['memory'],
+                    'memory' => $argonMemory,
                     'issue_type' => 'weak_argon2_memory',
                 ]
             );
         }
 
         $minArgonTime = $config['argon2_min_time'];
-        if (isset($argon['time']) && is_int($argon['time']) && $argon['time'] < $minArgonTime) {
+        if ($argonTime !== null && $argonTime < $minArgonTime) {
             $issues[] = $this->createIssueWithSnippet(
                 message: sprintf(
                     'Argon2 time cost (%d) is below recommended minimum of %d',
-                    $argon['time'],
+                    $argonTime,
                     $minArgonTime
                 ),
                 filePath: $hashingConfig,
@@ -334,18 +334,18 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                     $minArgonTime
                 ),
                 metadata: [
-                    'time' => $argon['time'],
+                    'time' => $argonTime,
                     'issue_type' => 'weak_argon2_time',
                 ]
             );
         }
 
         $minArgonThreads = $config['argon2_min_threads'];
-        if (isset($argon['threads']) && is_int($argon['threads']) && $argon['threads'] < $minArgonThreads) {
+        if ($argonThreads !== null && $argonThreads < $minArgonThreads) {
             $issues[] = $this->createIssueWithSnippet(
                 message: sprintf(
                     'Argon2 threads (%d) is below recommended minimum of %d',
-                    $argon['threads'],
+                    $argonThreads,
                     $minArgonThreads
                 ),
                 filePath: $hashingConfig,
@@ -356,7 +356,7 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                     $minArgonThreads
                 ),
                 metadata: [
-                    'threads' => $argon['threads'],
+                    'threads' => $argonThreads,
                     'issue_type' => 'weak_argon2_threads',
                 ]
             );
@@ -504,6 +504,23 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
     {
         $safeConstants = ['PASSWORD_DEFAULT', 'PASSWORD_BCRYPT', 'PASSWORD_ARGON2I', 'PASSWORD_ARGON2ID'];
 
+        // Since PHP 7.4 the algorithm constants are these string ids, so the
+        // literal ids select the same algorithms.
+        $safeAlgorithmIds = [
+            '2y' => 'PASSWORD_BCRYPT',
+            'argon2i' => 'PASSWORD_ARGON2I',
+            'argon2id' => 'PASSWORD_ARGON2ID',
+        ];
+
+        // PHP still accepts the integer ids from before 7.4, with 0 (like null)
+        // selecting the default algorithm.
+        $legacyAlgorithmIds = [
+            0 => 'PASSWORD_DEFAULT',
+            1 => 'PASSWORD_BCRYPT',
+            2 => 'PASSWORD_ARGON2I',
+            3 => 'PASSWORD_ARGON2ID',
+        ];
+
         /** @var array<Node\Expr\FuncCall> $calls */
         $calls = $this->parser->findNodes($ast, Node\Expr\FuncCall::class);
 
@@ -516,24 +533,34 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
-            if (empty($call->args) || ! isset($call->args[0]) || ! $call->args[0] instanceof Node\Arg) {
+            $passwordArg = $this->findCallArgument($call, 0, 'password');
+
+            if ($passwordArg === null || ! $this->isPasswordRelatedArgument($passwordArg)) {
                 continue;
             }
 
-            if (! $this->isPasswordRelatedArgument($call->args[0]->value)) {
+            $algoArg = $this->findCallArgument($call, 1, 'algo');
+
+            if ($algoArg === null) {
                 continue;
             }
 
-            if (! isset($call->args[1]) || ! $call->args[1] instanceof Node\Arg) {
-                continue;
+            $algoName = null;
+            if ($algoArg instanceof Node\Expr\ConstFetch
+                && in_array($algoArg->name->toString(), $safeConstants, true)) {
+                $algoName = $algoArg->name->toString();
+            } elseif ($algoArg instanceof Node\Expr\ConstFetch
+                && strtolower($algoArg->name->toString()) === 'null') {
+                $algoName = 'PASSWORD_DEFAULT';
+            } elseif ($algoArg instanceof Node\Scalar\String_
+                && isset($safeAlgorithmIds[$algoArg->value])) {
+                $algoName = $safeAlgorithmIds[$algoArg->value];
+            } elseif ($algoArg instanceof Node\Scalar\Int_
+                && isset($legacyAlgorithmIds[$algoArg->value])) {
+                $algoName = $legacyAlgorithmIds[$algoArg->value];
             }
 
-            $algoArg = $call->args[1]->value;
-
-            $isSafeAlgo = $algoArg instanceof Node\Expr\ConstFetch
-                && in_array($algoArg->name->toString(), $safeConstants, true);
-
-            if (! $isSafeAlgo) {
+            if ($algoName === null) {
                 $issues[] = $this->createIssueWithSnippet(
                     message: 'password_hash() called with potentially weak or unknown algorithm',
                     filePath: $file,
@@ -546,14 +573,46 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
 
-            if (isset($call->args[2])
-                && $call->args[2] instanceof Node\Arg
-                && $call->args[2]->value instanceof Node\Expr\Array_
-                && $algoArg instanceof Node\Expr\ConstFetch
-            ) {
-                $this->validatePasswordHashOptions($file, $call, $call->args[2]->value, $algoArg->name->toString(), $config, $issues);
+            $optionsArg = $this->findCallArgument($call, 2, 'options');
+
+            if ($optionsArg instanceof Node\Expr\Array_) {
+                $this->validatePasswordHashOptions($file, $call, $optionsArg, $algoName, $config, $issues);
             }
         }
+    }
+
+    /**
+     * Find a call argument by parameter name when it is passed by name, or by
+     * position otherwise. Positional arguments precede named ones, so a named
+     * argument never occupies the position of another parameter. An unpacked
+     * argument at or before the parameter stands in for it, so the caller sees
+     * an expression it cannot resolve rather than a missing argument.
+     */
+    private function findCallArgument(Node\Expr\FuncCall $call, int $position, string $name): ?Node\Expr
+    {
+        foreach ($call->args as $index => $arg) {
+            if (! $arg instanceof Node\Arg) {
+                return null;
+            }
+
+            if ($arg->unpack) {
+                return $arg->value;
+            }
+
+            if ($arg->name !== null) {
+                if ($arg->name->toString() === $name) {
+                    return $arg->value;
+                }
+
+                continue;
+            }
+
+            if ($index === $position) {
+                return $arg->value;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -603,11 +662,10 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 $unknownKeys[] = $key;
             }
 
-            if (! $item->value instanceof Node\Scalar\Int_) {
+            $value = $this->extractLiteralWorkFactor($item->value);
+            if ($value === null) {
                 continue;
             }
-
-            $value = $item->value->value;
 
             if ($isBcrypt && $key === 'cost' && $value < $config['bcrypt_min_rounds']) {
                 $issues[] = $this->createIssueWithSnippet(
@@ -692,6 +750,61 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
                 metadata: ['issue_type' => 'unknown_password_hash_options', 'unknown_keys' => $unknownKeys]
             );
         }
+    }
+
+    /**
+     * Read a password_hash() option value written as an integer, float or
+     * numeric string literal, or an (int) cast of one.
+     */
+    private function extractLiteralWorkFactor(Node\Expr $value): ?int
+    {
+        if ($value instanceof Node\Expr\Cast\Int_) {
+            $value = $value->expr;
+        }
+
+        if ($value instanceof Node\Scalar\Int_
+            || $value instanceof Node\Scalar\Float_
+            || $value instanceof Node\Scalar\String_
+        ) {
+            return $this->toWorkFactor($value->value);
+        }
+
+        return null;
+    }
+
+    /**
+     * Read a hashing work factor as the integer PHP hashes with. A value read
+     * through env() arrives as a string, and password_hash() converts a numeric
+     * string or a float to an integer, so both count as that integer; anything
+     * else is not a work factor this check can grade.
+     */
+    private function toWorkFactor(mixed $value): ?int
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+
+        if (is_float($value)) {
+            // Casting a float outside the integer range wraps around, so such a
+            // value would read as a small, weak factor it does not have.
+            if (! is_finite($value) || $value < (float) PHP_INT_MIN || $value >= (float) PHP_INT_MAX) {
+                return null;
+            }
+
+            return (int) $value;
+        }
+
+        if (! is_string($value)) {
+            return null;
+        }
+
+        $value = trim($value);
+
+        if (! is_numeric($value)) {
+            return null;
+        }
+
+        return $this->toWorkFactor(+$value);
     }
 
     /**

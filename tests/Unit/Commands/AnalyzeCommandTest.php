@@ -1391,6 +1391,7 @@ class AnalyzeCommandTest extends TestCase
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$throwingAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$throwingAnalyzer]);
 
             $manager->shouldReceive('getSkippedAnalyzers')
                 ->andReturn(collect());
@@ -1428,6 +1429,7 @@ class AnalyzeCommandTest extends TestCase
             /** @var MockInterface&AnalyzerManager $manager */
             $manager = Mockery::mock(AnalyzerManager::class);
             $manager->shouldReceive('getAnalyzers')->andReturn(collect([$throwingAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$throwingAnalyzer]);
             $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
             $manager->shouldReceive('clearParserCache')->andReturn(null);
             $manager->shouldReceive('resetParseFailures')->andReturn(null);
@@ -1499,6 +1501,7 @@ class AnalyzeCommandTest extends TestCase
                 /** @var MockInterface&AnalyzerManager $manager */
                 $manager = Mockery::mock(AnalyzerManager::class);
                 $manager->shouldReceive('getAnalyzers')->andReturn(collect([$throwingAnalyzer]));
+                $this->stubRegisteredAnalyzerIds($manager, [$throwingAnalyzer]);
                 $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
                 $manager->shouldReceive('clearParserCache')->andReturn(null);
                 $manager->shouldReceive('resetParseFailures')->andReturn(null);
@@ -1921,6 +1924,415 @@ class AnalyzeCommandTest extends TestCase
         $this->artisan('shield:analyze', ['--format' => 'json'])
             ->assertSuccessful()
             ->expectsOutputToContain('Configuration Warnings');
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: array<string, mixed>, 2: array<string, mixed>}>
+     */
+    public static function filteredOutRegisteredAnalyzerProvider(): array
+    {
+        return [
+            'disabled_analyzers' => [
+                'synthetic-beta',
+                ['shieldci.disabled_analyzers' => ['synthetic-beta']],
+                [],
+            ],
+            'outside the CI mode whitelist' => [
+                'synthetic-beta',
+                ['shieldci.ci_mode_analyzers' => ['synthetic-alpha']],
+                ['--ci' => true],
+            ],
+            'category disabled' => [
+                'synthetic-beta',
+                ['shieldci.analyzers' => [
+                    'security' => ['enabled' => true],
+                    'performance' => ['enabled' => false],
+                ]],
+                [],
+            ],
+            'shouldRun() false' => [
+                'synthetic-not-applicable',
+                [],
+                [],
+            ],
+        ];
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider filteredOutRegisteredAnalyzerProvider
+     *
+     * @param  array<string, mixed>  $config
+     * @param  array<string, mixed>  $options
+     */
+    #[Test]
+    #[DataProvider('filteredOutRegisteredAnalyzerProvider')]
+    public function ignore_errors_does_not_call_a_filtered_out_registered_analyzer_unknown(string $analyzerId, array $config, array $options): void
+    {
+        // The known ids were the analyzers that run in this invocation, so a real id that a
+        // filter left out was reported as unknown, telling the user to delete a correct rule.
+        config($config + ['shieldci.ignore_errors' => [
+            $analyzerId => [['path' => 'app/Synthetic.php']],
+        ]]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager($options);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringNotContainsString('Configuration Warnings', $stderr);
+        $this->assertStringNotContainsString('Unknown analyzer ID', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function ignore_errors_still_warns_about_an_id_no_analyzer_registers(): void
+    {
+        config([
+            'shieldci.disabled_analyzers' => ['synthetic-beta'],
+            'shieldci.ignore_errors' => [
+                'synthetic-beta' => [['path' => 'app/Synthetic.php']],
+                'synthetic-nonexistent' => [['path' => 'app/Synthetic.php']],
+            ],
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager([]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Configuration Warnings', $stderr);
+        $this->assertStringContainsString("Unknown analyzer ID in ignore_errors: 'synthetic-nonexistent'", $stderr);
+        $this->assertStringNotContainsString("'synthetic-beta'", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function ignore_errors_does_not_call_an_id_unknown_when_every_category_is_disabled(): void
+    {
+        config([
+            'shieldci.analyzers' => [
+                'security' => ['enabled' => false],
+                'performance' => ['enabled' => false],
+            ],
+            'shieldci.ignore_errors' => [
+                'synthetic-alpha' => [['path' => 'app/Synthetic.php']],
+            ],
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager([]);
+
+        // The run still stops on its own error for this configuration, and reaches it: an
+        // exception thrown during validation would also exit 1.
+        $this->assertSame(1, $exitCode);
+        $this->assertStringContainsString('All analyzer categories are disabled in configuration.', $stdout.$stderr);
+        $this->assertStringNotContainsString('Analysis failed with error', $stdout.$stderr);
+        $this->assertStringNotContainsString('Configuration Warnings', $stderr);
+        $this->assertStringNotContainsString('Unknown analyzer ID', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_a_ci_mode_list_entry_that_is_not_an_id_string(): void
+    {
+        // A whitelist keyed by id holds no id string, so under --ci it filtered out every
+        // analyzer and the run checked nothing, without a word.
+        config(['shieldci.ci_mode_analyzers' => ['synthetic-alpha' => true]]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Configuration Warnings', $stderr);
+        $this->assertStringContainsString("Invalid entry 'synthetic-alpha' in ci_mode_analyzers: expected an analyzer ID string", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_each_positional_ci_mode_list_entry_that_is_not_an_id_string(): void
+    {
+        config(['shieldci.ci_mode_exclude_analyzers' => [123, ['synthetic-alpha']]]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Invalid entry #0 in ci_mode_exclude_analyzers: expected an analyzer ID string', $stderr);
+        $this->assertStringContainsString('Invalid entry #1 in ci_mode_exclude_analyzers: expected an analyzer ID string', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_does_not_call_the_exclude_list_ineffective_when_the_whitelist_is_not_an_array(): void
+    {
+        // A whitelist that is not an array is read as empty, so the exclude list does apply.
+        config([
+            'shieldci.ci_mode_analyzers' => 'synthetic-alpha',
+            'shieldci.ci_mode_exclude_analyzers' => ['synthetic-beta'],
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertSame('skipped', $this->statusesFromJsonReport($stdout)['synthetic-beta'] ?? null);
+        $this->assertStringContainsString('Invalid ci_mode_analyzers: expected an array of analyzer IDs', $stderr);
+        $this->assertStringNotContainsString('has no effect', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_prints_a_ci_mode_list_string_key_that_looks_like_a_style_tag_literally(): void
+    {
+        config(['shieldci.ci_mode_exclude_analyzers' => ['<info>k</comment>' => true]]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--format' => 'console']);
+
+        $this->assertSame(0, $exitCode, $stdout.$stderr);
+        $this->assertStringNotContainsString('Analysis failed with error', $stdout.$stderr);
+        $this->assertStringContainsString("Invalid entry '<info>k</comment>' in ci_mode_exclude_analyzers: expected an analyzer ID string", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_a_ci_mode_list_that_is_not_an_array(): void
+    {
+        // A bare string excluded nothing: the manager ignores a list that is not an array.
+        config(['shieldci.ci_mode_exclude_analyzers' => 'synthetic-alpha']);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Invalid ci_mode_exclude_analyzers: expected an array of analyzer IDs', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_names_a_repeated_unknown_ci_mode_list_id_once(): void
+    {
+        config(['shieldci.ci_mode_exclude_analyzers' => ['synthetic-alphaa', 'synthetic-alphaa']]);
+
+        [, , $stderr] = $this->runWithRegisteredIdsManager([]);
+
+        $this->assertSame(1, substr_count($stderr, "Unknown analyzer ID in ci_mode_exclude_analyzers: 'synthetic-alphaa'"), $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_an_unknown_id_in_ci_mode_exclude_analyzers(): void
+    {
+        // A mistyped exclusion excluded nothing and said nothing.
+        config(['shieldci.ci_mode_exclude_analyzers' => ['synthetic-alpha', 'synthetic-alphaa']]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Configuration Warnings', $stderr);
+        $this->assertStringContainsString("Unknown analyzer ID in ci_mode_exclude_analyzers: 'synthetic-alphaa'", $stderr);
+        $this->assertStringNotContainsString("'synthetic-alpha'", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_an_unknown_id_in_ci_mode_analyzers(): void
+    {
+        // A whitelist holding only a mistyped id ran nothing, without naming the id that
+        // matched no analyzer.
+        config(['shieldci.ci_mode_analyzers' => ['synthetic-gamma']]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Configuration Warnings', $stderr);
+        $this->assertStringContainsString("Unknown analyzer ID in ci_mode_analyzers: 'synthetic-gamma'", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_that_the_exclude_list_is_ignored_while_the_ci_whitelist_is_set(): void
+    {
+        // The manager reads ci_mode_exclude_analyzers only when ci_mode_analyzers is empty,
+        // so this exclusion did nothing: synthetic-beta still ran, and nothing said so.
+        config([
+            'shieldci.ci_mode_analyzers' => ['synthetic-alpha', 'synthetic-beta'],
+            'shieldci.ci_mode_exclude_analyzers' => ['synthetic-beta'],
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertSame('passed', $this->statusesFromJsonReport($stdout)['synthetic-beta'] ?? null);
+        $this->assertStringContainsString('Configuration Warnings', $stderr);
+        $this->assertStringContainsString(
+            'ci_mode_exclude_analyzers has no effect while ci_mode_analyzers is set; list only the analyzers to run in ci_mode_analyzers',
+            $stderr
+        );
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_that_the_exclude_list_has_no_effect_when_it_names_an_analyzer_outside_the_whitelist(): void
+    {
+        // The advice cannot assume the excluded analyzer is in the whitelist.
+        config([
+            'shieldci.ci_mode_analyzers' => ['synthetic-alpha'],
+            'shieldci.ci_mode_exclude_analyzers' => ['synthetic-beta'],
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString(
+            'ci_mode_exclude_analyzers has no effect while ci_mode_analyzers is set; list only the analyzers to run in ci_mode_analyzers',
+            $stderr
+        );
+    }
+
+    /** @test */
+    #[Test]
+    public function it_does_not_warn_about_ci_mode_lists_set_to_null(): void
+    {
+        config([
+            'shieldci.ci_mode_analyzers' => null,
+            'shieldci.ci_mode_exclude_analyzers' => null,
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringNotContainsString('Configuration Warnings', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_an_ignore_errors_value_that_is_not_an_array(): void
+    {
+        // Dropped without a word, so none of the rules the user meant to write applied.
+        config(['shieldci.ignore_errors' => 'synthetic-alpha']);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager([]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString('Configuration Warnings', $stderr);
+        $this->assertStringContainsString('Invalid ignore_errors: expected an array keyed by analyzer ID', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_does_not_warn_about_an_ignore_errors_value_of_null(): void
+    {
+        config(['shieldci.ignore_errors' => null]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager([]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringNotContainsString('Configuration Warnings', $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_prints_a_ci_mode_list_id_that_looks_like_a_style_tag_literally(): void
+    {
+        // A warning line goes through the console formatter, so an unescaped id with a
+        // mis-nested tag threw and ended the run as "Analysis failed with error". Console
+        // format, because the JSON report writes the configuration through the formatter too.
+        config(['shieldci.ci_mode_exclude_analyzers' => ['<info>synthetic</comment>']]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--format' => 'console']);
+
+        $this->assertSame(0, $exitCode, $stdout.$stderr);
+        $this->assertStringNotContainsString('Analysis failed with error', $stdout.$stderr);
+        $this->assertStringContainsString("Unknown analyzer ID in ci_mode_exclude_analyzers: '<info>synthetic</comment>'", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_prints_an_ignore_errors_rule_key_and_invalid_key_that_look_like_style_tags_literally(): void
+    {
+        config(['shieldci.ignore_errors' => [
+            'synthetic-alpha' => [
+                '<info>k</comment>' => ['path' => 'app/Synthetic.php', '<info>x</comment>' => 1],
+            ],
+        ]]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--format' => 'console']);
+
+        $this->assertSame(0, $exitCode, $stdout.$stderr);
+        $this->assertStringNotContainsString('Analysis failed with error', $stdout.$stderr);
+        $this->assertStringContainsString("Invalid keys in rule #<info>k</comment> for analyzer 'synthetic-alpha': <info>x</comment>", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_prints_an_ignore_errors_key_that_looks_like_a_style_tag_literally(): void
+    {
+        config(['shieldci.ignore_errors' => [
+            '<info>synthetic</comment>' => [['path' => 'app/Synthetic.php', 'note' => 'x']],
+        ]]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--format' => 'console']);
+
+        $this->assertSame(0, $exitCode, $stdout.$stderr);
+        $this->assertStringNotContainsString('Analysis failed with error', $stdout.$stderr);
+        $this->assertStringContainsString("Unknown analyzer ID in ignore_errors: '<info>synthetic</comment>'", $stderr);
+        $this->assertStringContainsString("Invalid keys in rule #0 for analyzer '<info>synthetic</comment>': note", $stderr);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_warns_about_an_unknown_ci_mode_list_id_outside_ci_mode_too(): void
+    {
+        // The lists are validated whenever they are set, as ignore_errors is, so a typo
+        // shows up on a local run before CI quietly runs the wrong set of analyzers.
+        config(['shieldci.ci_mode_exclude_analyzers' => ['synthetic-alphaa']]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager([]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringContainsString("Unknown analyzer ID in ci_mode_exclude_analyzers: 'synthetic-alphaa'", $stderr);
+    }
+
+    /**
+     * Each list on its own: set together, the exclude list is ignored and says so.
+     *
+     * @return array<string, array{0: string}>
+     */
+    public static function ciModeListKeyProvider(): array
+    {
+        return [
+            'ci_mode_analyzers' => ['ci_mode_analyzers'],
+            'ci_mode_exclude_analyzers' => ['ci_mode_exclude_analyzers'],
+        ];
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider ciModeListKeyProvider
+     */
+    #[Test]
+    #[DataProvider('ciModeListKeyProvider')]
+    public function it_accepts_registered_ids_in_the_ci_mode_lists_even_when_they_do_not_run(string $key): void
+    {
+        // synthetic-local-only declares $runInCI = false and synthetic-beta is disabled;
+        // both are registered, so neither list entry is unknown.
+        config([
+            'shieldci.disabled_analyzers' => ['synthetic-beta'],
+            "shieldci.{$key}" => ['synthetic-alpha', 'synthetic-local-only', 'synthetic-beta'],
+        ]);
+
+        [$exitCode, $stdout, $stderr] = $this->runWithRegisteredIdsManager(['--ci' => true]);
+
+        $this->assertSame(0, $exitCode, $stderr);
+        $this->assertIsArray(json_decode($stdout, true), 'stdout was not parseable JSON');
+        $this->assertStringNotContainsString('Configuration Warnings', $stderr);
+        $this->assertStringNotContainsString('Unknown analyzer ID', $stderr);
     }
 
     /** @test */
@@ -3219,6 +3631,7 @@ class AnalyzeCommandTest extends TestCase
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect());
+            $this->stubRegisteredAnalyzerIds($manager, []);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4281,6 +4694,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$failedAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$failedAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4343,6 +4757,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$failedAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$failedAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4399,6 +4814,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$warningAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$warningAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4455,6 +4871,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$failedAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$failedAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4480,6 +4897,85 @@ PHP);
 
             return $manager;
         });
+    }
+
+    /**
+     * Run shield:analyze (--format=json unless the options say otherwise) against a real AnalyzerManager holding the synthetic
+     * analyzers below, so filtering happens the way it does in an application.
+     *
+     * @param  array<string, mixed>  $options
+     * @return array{0: int, 1: string, 2: string}
+     */
+    private function runWithRegisteredIdsManager(array $options): array
+    {
+        $app = $this->app;
+        $this->assertNotNull($app);
+
+        $app->singleton(AnalyzerManager::class, fn ($app) => new AnalyzerManager(
+            $app->make('config'),
+            [
+                AnalyzeCommandSyntheticAlphaAnalyzer::class,
+                AnalyzeCommandSyntheticBetaAnalyzer::class,
+                AnalyzeCommandSyntheticLocalOnlyAnalyzer::class,
+                AnalyzeCommandSyntheticNotApplicableAnalyzer::class,
+            ],
+            $app,
+        ));
+
+        $stdoutStream = fopen('php://memory', 'w+');
+        $stderrStream = fopen('php://memory', 'w+');
+        $this->assertIsResource($stdoutStream);
+        $this->assertIsResource($stderrStream);
+
+        $exitCode = Artisan::call(
+            'shield:analyze',
+            $options + ['--format' => 'json'],
+            new AnalyzeCommandTwoStreamOutput($stdoutStream, $stderrStream)
+        );
+
+        rewind($stdoutStream);
+        rewind($stderrStream);
+        $stdout = (string) stream_get_contents($stdoutStream);
+        $stderr = (string) stream_get_contents($stderrStream);
+        fclose($stdoutStream);
+        fclose($stderrStream);
+
+        return [$exitCode, $stdout, $stderr];
+    }
+
+    /**
+     * Each analyzer's status in a JSON report, keyed by analyzer id.
+     *
+     * @return array<string, mixed>
+     */
+    private function statusesFromJsonReport(string $json): array
+    {
+        $report = json_decode($json, true);
+        $this->assertIsArray($report, 'stdout was not parseable JSON');
+
+        $results = $report['results'] ?? null;
+        $this->assertIsArray($results);
+
+        $statuses = [];
+        foreach ($results as $result) {
+            if (is_array($result) && is_string($result['analyzer_id'] ?? null)) {
+                $statuses[$result['analyzer_id']] = $result['status'] ?? null;
+            }
+        }
+
+        return $statuses;
+    }
+
+    /**
+     * A mocked manager registers exactly the analyzers it hands out.
+     *
+     * @param  MockInterface&AnalyzerManager  $manager
+     * @param  array<int, AnalyzerInterface>  $analyzers
+     */
+    private function stubRegisteredAnalyzerIds(MockInterface $manager, array $analyzers): void
+    {
+        $manager->shouldReceive('getRegisteredAnalyzerIds')
+            ->andReturn(array_map(fn (AnalyzerInterface $analyzer): string => $analyzer->getId(), $analyzers));
     }
 
     /**
@@ -4514,6 +5010,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$securityAnalyzer, $performanceAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$securityAnalyzer, $performanceAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with('security')
@@ -4601,6 +5098,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$warningAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$warningAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4663,6 +5161,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$passedAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$passedAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with('security')
@@ -4796,6 +5295,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect());
+            $this->stubRegisteredAnalyzerIds($manager, []);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -4849,6 +5349,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$passedAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$passedAnalyzer]);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -5019,6 +5520,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect($analyzers));
+            $this->stubRegisteredAnalyzerIds($manager, $analyzers);
 
             $manager->shouldReceive('getByCategory')
                 ->with(Mockery::any())
@@ -5093,6 +5595,7 @@ PHP);
             $manager = Mockery::mock(AnalyzerManager::class);
 
             $manager->shouldReceive('getAnalyzers')->andReturn(collect([$analyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$analyzer]);
             $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
             $manager->shouldReceive('clearParserCache')->andReturn(null);
             $manager->shouldReceive('resetParseFailures')->andReturn(null);
@@ -5231,6 +5734,7 @@ PHP);
             $manager = Mockery::mock(AnalyzerManager::class);
 
             $manager->shouldReceive('getAnalyzers')->andReturn(collect());
+            $this->stubRegisteredAnalyzerIds($manager, []);
             $manager->shouldReceive('getByCategory')->with(Mockery::any())->andReturn(collect());
             $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
             $manager->shouldReceive('runAll')->andReturn(collect());
@@ -5278,6 +5782,7 @@ PHP);
             $manager = Mockery::mock(AnalyzerManager::class);
 
             $manager->shouldReceive('getAnalyzers')->andReturn(collect([$throwingAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$throwingAnalyzer]);
             $manager->shouldReceive('getByCategory')->with(Mockery::any())->andReturn(collect());
             $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
             $manager->shouldReceive('clearParserCache')->andReturn(null);
@@ -5329,6 +5834,7 @@ PHP);
             $manager = Mockery::mock(AnalyzerManager::class);
 
             $manager->shouldReceive('getAnalyzers')->andReturn(collect([$throwingAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$throwingAnalyzer]);
             $manager->shouldReceive('getByCategory')->with(Mockery::any())->andReturn(collect());
             $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
             $manager->shouldReceive('clearParserCache')->andReturn(null);
@@ -5382,6 +5888,7 @@ PHP);
             $manager = Mockery::mock(AnalyzerManager::class);
 
             $manager->shouldReceive('getAnalyzers')->andReturn(collect([$throwingAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$throwingAnalyzer]);
             $manager->shouldReceive('getByCategory')->with(Mockery::any())->andReturn(collect());
             $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
             $manager->shouldReceive('clearParserCache')->andReturn(null);
@@ -6270,6 +6777,7 @@ PHP);
         /** @var MockInterface&AnalyzerManager $manager */
         $manager = Mockery::mock(AnalyzerManager::class);
         $manager->shouldReceive('getAnalyzers')->andReturn(collect([$securityAnalyzer, $performanceAnalyzer]));
+        $this->stubRegisteredAnalyzerIds($manager, [$securityAnalyzer, $performanceAnalyzer]);
         $manager->shouldReceive('getByCategories')->with(['security'])->andReturn(collect([$securityAnalyzer]));
         $manager->shouldReceive('getSkippedAnalyzers')->andReturn(collect());
         $manager->shouldReceive('run')->with('test-security-analyzer')->andReturn($securityAnalyzer->analyze());
@@ -6543,6 +7051,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$astCacheAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$astCacheAnalyzer]);
 
             $manager->shouldReceive('getSkippedAnalyzers')
                 ->andReturn(collect());
@@ -6575,6 +7084,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$astCacheAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$astCacheAnalyzer]);
 
             $manager->shouldReceive('getSkippedAnalyzers')
                 ->andReturn(collect());
@@ -6605,6 +7115,7 @@ PHP);
 
             $manager->shouldReceive('getAnalyzers')
                 ->andReturn(collect([$astCacheAnalyzer]));
+            $this->stubRegisteredAnalyzerIds($manager, [$astCacheAnalyzer]);
 
             $manager->shouldReceive('getSkippedAnalyzers')
                 ->andReturn(collect());
@@ -6768,5 +7279,100 @@ class AnalyzeCommandTwoStreamOutput extends StreamOutput implements ConsoleOutpu
     public function section(): ConsoleSectionOutput
     {
         throw new RuntimeException('Sections are not used by shield:analyze.');
+    }
+}
+
+/**
+ * A passing Security analyzer with a synthetic id.
+ */
+class AnalyzeCommandSyntheticAlphaAnalyzer extends AbstractAnalyzer
+{
+    protected function metadata(): AnalyzerMetadata
+    {
+        return new AnalyzerMetadata(
+            id: 'synthetic-alpha',
+            name: 'Synthetic Alpha Analyzer',
+            description: 'Always passes',
+            category: Category::Security,
+            severity: Severity::High,
+        );
+    }
+
+    protected function runAnalysis(): ResultInterface
+    {
+        return $this->passed('No issues');
+    }
+}
+
+/**
+ * A passing Performance analyzer with a synthetic id.
+ */
+class AnalyzeCommandSyntheticBetaAnalyzer extends AbstractAnalyzer
+{
+    protected function metadata(): AnalyzerMetadata
+    {
+        return new AnalyzerMetadata(
+            id: 'synthetic-beta',
+            name: 'Synthetic Beta Analyzer',
+            description: 'Always passes',
+            category: Category::Performance,
+            severity: Severity::Medium,
+        );
+    }
+
+    protected function runAnalysis(): ResultInterface
+    {
+        return $this->passed('No issues');
+    }
+}
+
+/**
+ * A passing Security analyzer that does not run in CI unless whitelisted.
+ */
+class AnalyzeCommandSyntheticLocalOnlyAnalyzer extends AbstractAnalyzer
+{
+    public static bool $runInCI = false;
+
+    protected function metadata(): AnalyzerMetadata
+    {
+        return new AnalyzerMetadata(
+            id: 'synthetic-local-only',
+            name: 'Synthetic Local Only Analyzer',
+            description: 'Always passes',
+            category: Category::Security,
+            severity: Severity::Low,
+        );
+    }
+
+    protected function runAnalysis(): ResultInterface
+    {
+        return $this->passed('No issues');
+    }
+}
+
+/**
+ * A Security analyzer that never applies, so shouldRun() keeps it out of every run.
+ */
+class AnalyzeCommandSyntheticNotApplicableAnalyzer extends AbstractAnalyzer
+{
+    protected function metadata(): AnalyzerMetadata
+    {
+        return new AnalyzerMetadata(
+            id: 'synthetic-not-applicable',
+            name: 'Synthetic Not Applicable Analyzer',
+            description: 'Never applies',
+            category: Category::Security,
+            severity: Severity::Low,
+        );
+    }
+
+    public function shouldRun(): bool
+    {
+        return false;
+    }
+
+    protected function runAnalysis(): ResultInterface
+    {
+        return $this->passed('No issues');
     }
 }

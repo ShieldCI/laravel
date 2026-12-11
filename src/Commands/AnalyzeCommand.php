@@ -33,6 +33,7 @@ use ShieldCI\ValueObjects\AnalysisReport;
 use ShieldCI\ValueObjects\FailureNotification;
 use ShieldCI\ValueObjects\FilterResult;
 use ShieldCI\ValueObjects\SuppressionRecord;
+use Symfony\Component\Console\Formatter\OutputFormatter;
 use Symfony\Component\Console\Helper\ProgressBar;
 use Symfony\Component\Console\Output\ConsoleOutputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -174,7 +175,7 @@ class AnalyzeCommand extends Command
         $format = $this->resolveFormat();
         $useStreaming = $format === 'console';
 
-        // Validate ignore_errors config early (before analysis starts)
+        // Validate ignore_errors and the CI mode lists early (before analysis starts)
         $this->validateIgnoreErrorsConfig($manager);
         $this->warnIfUnrecognizedEnvironment();
         $this->warnIfUnrecognizedFailOn();
@@ -1427,48 +1428,141 @@ class AnalyzeCommand extends Command
     }
 
     /**
-     * Validate ignore_errors configuration.
+     * Validate ignore_errors, ci_mode_analyzers and ci_mode_exclude_analyzers, and print
+     * every problem found in one Configuration Warnings block on stderr.
+     *
+     * An analyzer id is checked against every registered analyzer, not against the ones
+     * that run in this invocation: an id that disabled_analyzers, the CI mode lists or a
+     * disabled category filters out is still a valid id.
      */
     protected function validateIgnoreErrorsConfig(AnalyzerManager $manager): void
     {
-        $configIgnoreErrors = config('shieldci.ignore_errors', []);
+        // Null reads as unset. Any other value is kept as it is, so that a value that is not
+        // an array can be reported rather than silently ignored.
+        $configIgnoreErrors = config('shieldci.ignore_errors') ?? [];
 
-        if (! is_array($configIgnoreErrors) || empty($configIgnoreErrors)) {
+        $ciLists = [];
+        foreach (['ci_mode_analyzers', 'ci_mode_exclude_analyzers'] as $key) {
+            $ciLists[$key] = config("shieldci.{$key}") ?? [];
+        }
+
+        if ($configIgnoreErrors === [] && array_filter($ciLists, fn (mixed $list): bool => $list !== []) === []) {
             return;
         }
 
+        $registeredIds = $manager->getRegisteredAnalyzerIds();
+
+        $warnings = [
+            ...(is_array($configIgnoreErrors)
+                ? $this->ignoreErrorsWarnings($configIgnoreErrors, $registeredIds)
+                : ['Invalid ignore_errors: expected an array keyed by analyzer ID']),
+            ...$this->ciModeListWarnings($ciLists, $registeredIds),
+        ];
+
+        if (! empty($warnings)) {
+            $this->warnOnStderr('⚠️  Configuration Warnings:');
+            foreach (array_unique($warnings) as $warning) {
+                $this->lineOnStderr("   • {$warning}");
+            }
+            $this->lineOnStderr();
+        }
+    }
+
+    /**
+     * Name each id in ci_mode_analyzers and ci_mode_exclude_analyzers that matches no
+     * registered analyzer, each entry that is not an id string, and a list that is not an
+     * array. None of them matches an analyzer, and a whitelist holding no id string still
+     * filters out every analyzer under CI mode.
+     *
+     * The lists are checked whether or not CI mode is active, as ignore_errors is checked
+     * whenever it is set: a mistyped id is wrong in the configuration either way, and a local
+     * run is where it can be caught before CI silently runs the wrong set.
+     *
+     * The manager also reads ci_mode_exclude_analyzers only while ci_mode_analyzers is
+     * empty, so a non-empty exclude list beside a non-empty whitelist excludes nothing.
+     * "Non-empty" is the array itself, as the manager tests it, not the usable ids in it.
+     *
+     * Every value taken from the configuration is escaped, since the line goes through the
+     * console formatter and a mis-nested style tag in it would throw.
+     *
+     * @param  array<string, mixed>  $ciLists
+     * @param  array<int, string>  $registeredIds
+     * @return array<int, string>
+     */
+    private function ciModeListWarnings(array $ciLists, array $registeredIds): array
+    {
         $warnings = [];
 
-        // Get all registered analyzer IDs
-        $allAnalyzers = $manager->getAnalyzers();
-        $allAnalyzerIds = [];
-        foreach ($allAnalyzers as $analyzer) {
-            $metadata = $analyzer->getMetadata();
-            $allAnalyzerIds[] = $metadata->id;
+        $whitelist = $ciLists['ci_mode_analyzers'] ?? [];
+        $excludeList = $ciLists['ci_mode_exclude_analyzers'] ?? [];
+        if (is_array($whitelist) && $whitelist !== [] && is_array($excludeList) && $excludeList !== []) {
+            $warnings[] = 'ci_mode_exclude_analyzers has no effect while ci_mode_analyzers is set; list only the analyzers to run in ci_mode_analyzers';
         }
 
+        foreach ($ciLists as $key => $analyzerIds) {
+            if (! is_array($analyzerIds)) {
+                $warnings[] = "Invalid {$key}: expected an array of analyzer IDs";
+
+                continue;
+            }
+
+            foreach ($analyzerIds as $index => $analyzerId) {
+                if (! is_string($analyzerId)) {
+                    $entry = is_int($index) ? "#{$index}" : "'".OutputFormatter::escape($index)."'";
+                    $warnings[] = "Invalid entry {$entry} in {$key}: expected an analyzer ID string";
+
+                    continue;
+                }
+
+                if (! in_array($analyzerId, $registeredIds, true)) {
+                    $name = OutputFormatter::escape($analyzerId);
+                    $warnings[] = "Unknown analyzer ID in {$key}: '{$name}'";
+                }
+            }
+        }
+
+        return $warnings;
+    }
+
+    /**
+     * Validate the ignore_errors rules. Every value taken from the configuration is escaped
+     * for the console formatter.
+     *
+     * @param  array<mixed>  $configIgnoreErrors
+     * @param  array<int, string>  $registeredIds
+     * @return array<int, string>
+     */
+    private function ignoreErrorsWarnings(array $configIgnoreErrors, array $registeredIds): array
+    {
+        $warnings = [];
+
         foreach ($configIgnoreErrors as $analyzerId => $rules) {
+            // Config-derived text goes through the console formatter: escape it.
+            $name = OutputFormatter::escape((string) $analyzerId);
+
             // Check if analyzer exists
-            if (! in_array($analyzerId, $allAnalyzerIds, true)) {
-                $warnings[] = "Unknown analyzer ID in ignore_errors: '{$analyzerId}'";
+            if (! in_array($analyzerId, $registeredIds, true)) {
+                $warnings[] = "Unknown analyzer ID in ignore_errors: '{$name}'";
             }
 
             if (! is_array($rules)) {
-                $warnings[] = "Invalid rules for analyzer '{$analyzerId}': expected array";
+                $warnings[] = "Invalid rules for analyzer '{$name}': expected array";
 
                 continue;
             }
 
             // Warn if rules array is empty (has no effect)
             if (empty($rules)) {
-                $warnings[] = "Empty rules array for analyzer '{$analyzerId}': specify at least one rule or remove this entry";
+                $warnings[] = "Empty rules array for analyzer '{$name}': specify at least one rule or remove this entry";
 
                 continue;
             }
 
-            foreach ($rules as $index => $rule) {
+            foreach ($rules as $ruleKey => $rule) {
+                $index = OutputFormatter::escape((string) $ruleKey);
+
                 if (! is_array($rule)) {
-                    $warnings[] = "Invalid rule #{$index} for analyzer '{$analyzerId}': expected array";
+                    $warnings[] = "Invalid rule #{$index} for analyzer '{$name}': expected array";
 
                     continue;
                 }
@@ -1479,23 +1573,26 @@ class AnalyzeCommand extends Command
                 $invalidKeys = array_diff($ruleKeys, $validKeys);
 
                 if (! empty($invalidKeys)) {
-                    $warnings[] = "Invalid keys in rule #{$index} for analyzer '{$analyzerId}': ".implode(', ', $invalidKeys);
+                    $warnings[] = "Invalid keys in rule #{$index} for analyzer '{$name}': ".implode(', ', array_map(
+                        fn (int|string $key): string => OutputFormatter::escape((string) $key),
+                        $invalidKeys
+                    ));
                 }
 
                 // Check if rule has at least one matching criterion
                 if (empty($rule['path']) && empty($rule['path_pattern']) &&
                     empty($rule['message']) && empty($rule['message_pattern'])) {
-                    $warnings[] = "Empty rule #{$index} for analyzer '{$analyzerId}': must specify at least one matching criterion";
+                    $warnings[] = "Empty rule #{$index} for analyzer '{$name}': must specify at least one matching criterion";
                 }
 
                 // Validate that path and path_pattern are not both specified
                 if (isset($rule['path']) && isset($rule['path_pattern'])) {
-                    $warnings[] = "Conflicting keys in rule #{$index} for analyzer '{$analyzerId}': use either 'path' (exact match) or 'path_pattern' (glob), not both";
+                    $warnings[] = "Conflicting keys in rule #{$index} for analyzer '{$name}': use either 'path' (exact match) or 'path_pattern' (glob), not both";
                 }
 
                 // Validate that message and message_pattern are not both specified
                 if (isset($rule['message']) && isset($rule['message_pattern'])) {
-                    $warnings[] = "Conflicting keys in rule #{$index} for analyzer '{$analyzerId}': use either 'message' (exact match) or 'message_pattern' (wildcard), not both";
+                    $warnings[] = "Conflicting keys in rule #{$index} for analyzer '{$name}': use either 'message' (exact match) or 'message_pattern' (wildcard), not both";
                 }
 
                 // Validate glob patterns
@@ -1504,20 +1601,13 @@ class AnalyzeCommand extends Command
 
                     // Check for invalid double-star usage (e.g., '**test' instead of '**/test')
                     if (preg_match('/\*\*[^\/]/', $pattern) || preg_match('/[^\/]\*\*/', $pattern)) {
-                        $warnings[] = "Invalid glob pattern in rule #{$index} for analyzer '{$analyzerId}': '**' must be used as '**/' or '/**' (e.g., 'src/**/test' or 'tests/**/*.php')";
+                        $warnings[] = "Invalid glob pattern in rule #{$index} for analyzer '{$name}': '**' must be used as '**/' or '/**' (e.g., 'src/**/test' or 'tests/**/*.php')";
                     }
                 }
             }
         }
 
-        // Display warnings
-        if (! empty($warnings)) {
-            $this->warnOnStderr('⚠️  Configuration Warnings:');
-            foreach ($warnings as $warning) {
-                $this->lineOnStderr("   • {$warning}");
-            }
-            $this->lineOnStderr();
-        }
+        return $warnings;
     }
 
     /**

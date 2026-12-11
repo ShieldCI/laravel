@@ -336,6 +336,22 @@ class AnalyzerManager
     }
 
     /**
+     * The id of every registered analyzer, whether or not it runs in this invocation.
+     *
+     * Unlike getAnalyzers(), nothing here is filtered out by disabled_analyzers, the CI
+     * mode lists, a disabled category or shouldRun().
+     *
+     * @return array<int, string>
+     */
+    public function getRegisteredAnalyzerIds(): array
+    {
+        return $this->getAllInstances()
+            ->map(fn (AnalyzerInterface $analyzer): string => $analyzer->getId())
+            ->values()
+            ->all();
+    }
+
+    /**
      * Get analyzers by category.
      *
      * @return Collection<int, AnalyzerInterface>

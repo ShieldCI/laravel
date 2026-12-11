@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace ShieldCI\Support;
 
+use Composer\Autoload\ClassLoader;
 use Illuminate\Support\Str;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Stmt;
+use PhpParser\NodeFinder;
 use ShieldCI\Concerns\TracksImportedNames;
 
 /**
@@ -29,7 +31,7 @@ use ShieldCI\Concerns\TracksImportedNames;
  * not read.
  *
  * A cast is not the whole story for a write: setAttribute() runs a set mutator instead of the
- * cast, so declaresSetMutator() reports whether the same chain declares one.
+ * cast, so setMutatorsHash() reports what the mutator the same chain declares does.
  */
 final class ModelCastResolver
 {
@@ -40,6 +42,19 @@ final class ModelCastResolver
      * which marks one they cannot answer for.
      */
     private const ABSENT = false;
+
+    /**
+     * Methods that set attributes, lower-cased, which a hashing set mutator must not call.
+     *
+     * @var list<string>
+     */
+    private const ATTRIBUTE_SETTING_METHODS = [
+        'setattribute', 'setrawattributes', 'fill', 'forcefill', 'update', 'updatequietly',
+        'setattributes', 'mergeattributesfromcachedcasts', 'setmutatedattributevalue',
+    ];
+
+    /** @var array<string, array{Stmt\Trait_, array{Stmt\ClassMethod, array<Node>}|false|null}> "spl_object_id(declaration)::method" => the declaration and the method it supplies */
+    private array $traitMethods = [];
 
     /** @var array<string, string|null> "basePath::fqn::attribute::method" => cast */
     private array $cache = [];
@@ -78,30 +93,519 @@ final class ModelCastResolver
     }
 
     /**
-     * Whether $modelFqn or a project parent declares a set mutator for $attribute, which
-     * Eloquent's setAttribute() runs instead of the cast: a `set{Studly}Attribute()` method, or
-     * a method named for the attribute in camel case, the form of an Attribute accessor and
-     * mutator. Any method of that name counts, whatever it returns. Null when the chain cannot
-     * be read, as for castFor().
+     * Whether the set mutator setAttribute() runs for $attribute provably hashes the value.
+     * Laravel runs a `set{Studly}Attribute()` method when the model has one; otherwise a
+     * camel-case method whose return type is Illuminate\Database\Eloquent\Casts\Attribute and
+     * whose Attribute has a `set`. A method is looked up the way PHP finds it: on the model, its
+     * traits, then each project parent and its traits.
+     *
+     * A `set...Attribute()` method proves it when it writes `$this->attributes['attribute']` at
+     * least once, only ever with a value $isHashed accepts, and nothing else in it can reach
+     * the attributes: no other read or write of `$this->attributes`, no dynamic property, no
+     * dynamically named call, and no call to a method that sets attributes. An Attribute method
+     * proves it when its one statement returns the Attribute, built with `make()`, `set()` or
+     * `new`, and its `set` returns only values $isHashed accepts.
+     *
+     * Null when the chain applies no set mutator, so the cast decides; false when it applies one
+     * that is not proven, or a class or trait it needs cannot be read.
+     *
+     * @param  \Closure(Expr): bool  $isHashed
      */
-    public function declaresSetMutator(string $modelFqn, string $attribute, string $basePath): ?bool
+    public function setMutatorsHash(string $modelFqn, string $attribute, string $basePath, \Closure $isHashed): ?bool
     {
-        $chain = $this->chainFor(ltrim($modelFqn, '\\'), $basePath);
+        $chain = $this->chainWithFiles(ltrim($modelFqn, '\\'), $basePath);
         if ($chain === null) {
-            return null;
+            return false;
         }
 
-        $names = ['set'.Str::studly($attribute).'Attribute', Str::camel($attribute)];
+        $setter = $this->findMethod($chain, 'set'.Str::studly($attribute).'Attribute', $basePath);
+        if ($setter === false) {
+            return false;
+        }
 
-        foreach ($chain as $class) {
-            foreach ($names as $name) {
-                if ($class->getMethod($name) !== null) {
-                    return true;
-                }
+        if ($setter !== null) {
+            return $this->setterHashes($setter[0], $attribute, $isHashed);
+        }
+
+        $accessor = $this->findMethod($chain, Str::camel($attribute), $basePath);
+        if ($accessor === false) {
+            return false;
+        }
+
+        return $accessor === null ? null : $this->attributePart($accessor[0], $accessor[1], 'set', $isHashed);
+    }
+
+    /**
+     * Whether reading $attribute off the model returns the value stored in its column: the
+     * chain provably casts it to nothing, and declares no get accessor for it (a
+     * `get{Studly}Attribute()` method, or an Attribute method with a `get`) and no override of
+     * the methods that read attributes. False when the chain cannot be read.
+     *
+     * @param  bool  $readsCastsMethod  Whether the installed Laravel reads a casts() method
+     */
+    public function readsStoredValue(string $modelFqn, string $attribute, string $basePath, bool $readsCastsMethod = true): bool
+    {
+        $chain = $this->chainWithFiles(ltrim($modelFqn, '\\'), $basePath);
+        if ($chain === null) {
+            return false;
+        }
+
+        $classes = array_column($chain, 0);
+        $cast = $readsCastsMethod ? $this->methodCast($classes, 0, $attribute) : self::ABSENT;
+        if ($cast === self::ABSENT) {
+            $cast = $this->propertyCast($classes, $attribute);
+        }
+
+        if ($cast !== self::ABSENT) {
+            return false;
+        }
+
+        foreach (['get'.Str::studly($attribute).'Attribute', 'getAttribute', 'getAttributeValue', 'getAttributeFromArray', '__get'] as $name) {
+            if ($this->findMethod($chain, $name, $basePath) !== null) {
+                return false;
             }
         }
 
-        return false;
+        $accessor = $this->findMethod($chain, Str::camel($attribute), $basePath);
+
+        return $accessor === null || ($accessor !== false && $this->attributePart($accessor[0], $accessor[1], 'get', null) === null);
+    }
+
+    /**
+     * The method PHP finds by $name on the first class of the chain: declared on a class, then
+     * on its traits, then on its parent. Null when none declares it; false when a trait cannot
+     * be read, or one outside the project declares it, since its body cannot be proven.
+     *
+     * @param  list<array{Stmt\Class_, array<Node>}>  $chain
+     * @return array{Stmt\ClassMethod, array<Node>}|false|null
+     */
+    private function findMethod(array $chain, string $name, string $basePath): array|false|null
+    {
+        foreach ($chain as [$class, $fileAst]) {
+            $found = $this->ownMethod($class, $fileAst, $name, $basePath, []);
+            if ($found !== null) {
+                return $found;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The method $name of a class or trait as PHP composes it: its own declaration, or else the
+     * one its traits supply. Every trait use and adaptation in the body counts together, as PHP
+     * applies them class-wide: an `insteadof` drops the excluded traits' method, an `as` with
+     * a new name adds that trait method under the name, and an `as` that only changes the
+     * visibility keeps the body. More than one candidate left is a conflict PHP refuses, and
+     * proves nothing.
+     *
+     * @param  array<Node>  $fileAst
+     * @param  array<string, true>  $visited  lower-cased traits already read on this path
+     * @return array{Stmt\ClassMethod, array<Node>}|false|null
+     */
+    private function ownMethod(Stmt\Class_|Stmt\Trait_ $owner, array $fileAst, string $name, string $basePath, array $visited): array|false|null
+    {
+        $method = $owner->getMethod($name);
+        if ($method !== null) {
+            return [$method, $fileAst];
+        }
+
+        $traits = [];
+        $adaptations = [];
+
+        foreach ($owner->getTraitUses() as $use) {
+            foreach ($use->traits as $traitName) {
+                $traits[] = $this->nameIn($traitName, $fileAst, $owner);
+            }
+
+            $adaptations = [...$adaptations, ...$use->adaptations];
+        }
+
+        if ($traits === []) {
+            return null;
+        }
+
+        $lower = strtolower($name);
+        $excluded = [];
+        $aliases = [];
+
+        foreach ($adaptations as $adaptation) {
+            $from = $adaptation->trait === null ? null : strtolower($this->nameIn($adaptation->trait, $fileAst, $owner));
+
+            if ($adaptation instanceof Stmt\TraitUseAdaptation\Precedence && $adaptation->method->toLowerString() === $lower) {
+                foreach ($adaptation->insteadof as $loser) {
+                    $excluded[strtolower($this->nameIn($loser, $fileAst, $owner))] = true;
+                }
+            }
+
+            if ($adaptation instanceof Stmt\TraitUseAdaptation\Alias
+                && $adaptation->newName !== null
+                && $adaptation->newName->toLowerString() === $lower) {
+                $aliases[] = [$from, $adaptation->method->toString()];
+            }
+        }
+
+        $candidates = [];
+
+        foreach ($traits as $fqn) {
+            if (isset($excluded[strtolower($fqn)])) {
+                continue;
+            }
+
+            $found = $this->traitMethod($fqn, $fileAst, $name, $basePath, $visited);
+            if ($found === false) {
+                return false;
+            }
+
+            if ($found !== null) {
+                $candidates[] = $found;
+            }
+        }
+
+        foreach ($aliases as [$from, $source]) {
+            $sources = [];
+
+            foreach ($traits as $fqn) {
+                if ($from !== null && strtolower($fqn) !== $from) {
+                    continue;
+                }
+
+                $found = $this->traitMethod($fqn, $fileAst, $source, $basePath, $visited);
+                if ($found === false) {
+                    return false;
+                }
+
+                if ($found !== null) {
+                    $sources[] = $found;
+                }
+            }
+
+            if (count($sources) !== 1) {
+                return false;
+            }
+
+            $candidates[] = $sources[0];
+        }
+
+        return $this->composedMethod($candidates);
+    }
+
+    /**
+     * The method PHP keeps out of the trait methods left for one name. The same declaration
+     * reached through two traits is one method, and an abstract declaration gives way to a
+     * body. Two different bodies are a conflict PHP refuses, and prove nothing.
+     *
+     * @param  list<array{Stmt\ClassMethod, array<Node>}>  $candidates
+     * @return array{Stmt\ClassMethod, array<Node>}|false|null
+     */
+    private function composedMethod(array $candidates): array|false|null
+    {
+        $distinct = [];
+        foreach ($candidates as $candidate) {
+            $distinct[spl_object_id($candidate[0])] = $candidate;
+        }
+
+        $bodies = array_values(array_filter($distinct, static fn (array $candidate): bool => ! $candidate[0]->isAbstract()));
+
+        if (count($bodies) > 1) {
+            return false;
+        }
+
+        return $bodies[0] ?? array_values($distinct)[0] ?? null;
+    }
+
+    /**
+     * The method $name a used trait supplies, through its own uses too. False when the trait
+     * cannot be read, or it uses itself.
+     *
+     * @param  array<Node>  $fileAst  AST of the file that uses the trait
+     * @param  array<string, true>  $visited
+     * @return array{Stmt\ClassMethod, array<Node>}|false|null
+     */
+    private function traitMethod(string $fqn, array $fileAst, string $name, string $basePath, array $visited): array|false|null
+    {
+        $key = strtolower($fqn);
+
+        if (isset($visited[$key])) {
+            return false;
+        }
+
+        // Where the trait is found can depend on the file that uses it, since a trait declared
+        // beside a class is visible there only, so a miss is never kept.
+        $trait = $this->traitInFile($fileAst, $fqn) ?? $this->traitDeclaration($fqn, $basePath);
+
+        if ($trait === null) {
+            // Laravel and its first-party packages declare no attribute accessor or mutator in
+            // a trait, so one that cannot be located proves none.
+            return str_starts_with($fqn, 'Illuminate\\') || str_starts_with($fqn, 'Laravel\\') ? null : false;
+        }
+
+        // The same declaration reached again, through a diamond of trait uses, gives the same
+        // answer. The entry keeps the declaration, so a reused object id cannot match it.
+        $memo = spl_object_id($trait[0]).'::'.strtolower($name);
+        $entry = $this->traitMethods[$memo] ?? null;
+
+        if ($entry === null || $entry[0] !== $trait[0]) {
+            $entry = [$trait[0], $this->ownMethod($trait[0], $trait[1], $name, $basePath, [...$visited, $key => true])];
+            $this->traitMethods[$memo] = $entry;
+        }
+
+        return $entry[1];
+    }
+
+    /**
+     * The fully qualified name a class or trait name written in $owner's file resolves to.
+     *
+     * @param  array<Node>  $fileAst
+     */
+    private function nameIn(Node\Name $name, array $fileAst, Node $owner): string
+    {
+        $this->startTrackingImports();
+        $this->trackImportsUntil($fileAst, $owner);
+
+        return ltrim($this->resolvedClassFqn($name), '\\');
+    }
+
+    /**
+     * A trait of $fqn declared in the same file as the class or trait that uses it.
+     *
+     * @param  array<Node>  $fileAst
+     * @return array{Stmt\Trait_, array<Node>}|null
+     */
+    private function traitInFile(array $fileAst, string $fqn): ?array
+    {
+        foreach ((new NodeFinder)->findInstanceOf($fileAst, Stmt\Trait_::class) as $trait) {
+            $this->startTrackingImports();
+            $this->trackImportsUntil($fileAst, $trait);
+
+            if (strcasecmp((string) $this->declarationFqn($trait), $fqn) === 0) {
+                return [$trait, $fileAst];
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * A trait's declaration with its file's AST, read without loading any code: a project trait
+     * from its file under app/, any other from the file a registered Composer autoloader maps
+     * it to. Null when neither finds it.
+     *
+     * @return array{Stmt\Trait_, array<Node>}|null
+     */
+    private function traitDeclaration(string $fqn, string $basePath): ?array
+    {
+        if (str_starts_with($fqn, 'App\\')) {
+            return $this->detector->findProjectTrait($fqn, $basePath);
+        }
+
+        foreach (spl_autoload_functions() as $autoloader) {
+            if (! is_array($autoloader) || ! $autoloader[0] instanceof ClassLoader) {
+                continue;
+            }
+
+            // findFile() maps the name to a path; unlike loadClass(), it includes nothing.
+            $path = $autoloader[0]->findFile($fqn);
+
+            if (is_string($path)) {
+                return $this->detector->findTraitInFile($path, $fqn);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @param  \Closure(Expr): bool  $isHashed
+     */
+    private function setterHashes(Stmt\ClassMethod $method, string $attribute, \Closure $isHashed): bool
+    {
+        if ($method->isStatic() || $method->stmts === null) {
+            return false;
+        }
+
+        $finder = new NodeFinder;
+        $allowed = [];
+
+        foreach ($finder->findInstanceOf($method->stmts, Expr\Assign::class) as $assignment) {
+            $target = $assignment->var;
+
+            if ($target instanceof Expr\ArrayDimFetch
+                && $target->dim instanceof Node\Scalar\String_
+                && $target->dim->value === $attribute
+                && $this->isThisAttributes($target->var)
+                && $isHashed($assignment->expr)) {
+                $allowed[spl_object_id($target->var)] = true;
+            }
+        }
+
+        if ($allowed === []) {
+            return false;
+        }
+
+        // $this may only be the object a property is read off or a method called on. Handed to
+        // anything else, assigned or passed on, another name could write its attributes.
+        $receivers = [];
+        foreach ($finder->find($method->stmts, static fn (Node $node): bool => $node instanceof Expr\PropertyFetch
+            || $node instanceof Expr\NullsafePropertyFetch
+            || $node instanceof Expr\MethodCall
+            || $node instanceof Expr\NullsafeMethodCall) as $access) {
+            if ($access instanceof Expr\PropertyFetch || $access instanceof Expr\NullsafePropertyFetch
+                || $access instanceof Expr\MethodCall || $access instanceof Expr\NullsafeMethodCall) {
+                $receivers[spl_object_id($access->var)] = true;
+            }
+        }
+
+        $reaches = $finder->findFirst($method->stmts, function (Node $node) use ($allowed, $receivers): bool {
+            if ($node instanceof Expr\Variable && $node->name === 'this') {
+                return ! isset($receivers[spl_object_id($node)]);
+            }
+
+            if ($node instanceof Expr\PropertyFetch || $node instanceof Expr\NullsafePropertyFetch) {
+                return ! $node->name instanceof Node\Identifier
+                    || ($this->isThisAttributes($node) && ! isset($allowed[spl_object_id($node)]));
+            }
+
+            if ($node instanceof Expr\MethodCall || $node instanceof Expr\NullsafeMethodCall || $node instanceof Expr\StaticCall) {
+                return ! $node->name instanceof Node\Identifier
+                    || in_array(strtolower($node->name->name), self::ATTRIBUTE_SETTING_METHODS, true);
+            }
+
+            return false;
+        });
+
+        return $reaches === null;
+    }
+
+    private function isThisAttributes(Expr $expr): bool
+    {
+        return $expr instanceof Expr\PropertyFetch
+            && $expr->var instanceof Expr\Variable && $expr->var->name === 'this'
+            && $expr->name instanceof Node\Identifier && $expr->name->name === 'attributes';
+    }
+
+    /**
+     * What an Attribute accessor and mutator method says about its `get` or `set`. Null when
+     * Laravel does not treat the method as one, its return type not being the Attribute class,
+     * or when it provably has no such part. For `set`, true when every value it returns is
+     * hashed per $isHashed. False when the part exists and is not proven, or the method cannot
+     * be read.
+     *
+     * @param  array<Node>  $fileAst
+     * @param  'get'|'set'  $part
+     * @param  (\Closure(Expr): bool)|null  $isHashed
+     */
+    private function attributePart(Stmt\ClassMethod $method, array $fileAst, string $part, ?\Closure $isHashed): ?bool
+    {
+        if (! $this->returnsAttribute($method, $fileAst)) {
+            return null;
+        }
+
+        $stmts = $method->stmts;
+        if ($stmts === null || count($stmts) !== 1 || ! $stmts[0] instanceof Stmt\Return_) {
+            return false;
+        }
+
+        $expr = $stmts[0]->expr;
+
+        if (! ($expr instanceof Expr\StaticCall || $expr instanceof Expr\New_)
+            || ! $expr->class instanceof Node\Name
+            || ! $this->namesAttributeClass($expr->class, $fileAst, $method)) {
+            return false;
+        }
+
+        // Positions of get and set: Attribute::make() and the constructor take both,
+        // Attribute::get() and Attribute::set() only their own.
+        $factory = $expr instanceof Expr\StaticCall
+            ? ($expr->name instanceof Node\Identifier ? $expr->name->toLowerString() : '')
+            : 'make';
+        $positions = match ($factory) {
+            'make' => ['get' => 0, 'set' => 1],
+            'get' => ['get' => 0],
+            'set' => ['set' => 0],
+            default => null,
+        };
+
+        if ($positions === null) {
+            return false;
+        }
+
+        $value = null;
+
+        foreach ($expr->args as $position => $arg) {
+            if (! $arg instanceof Node\Arg || $arg->unpack) {
+                return false;
+            }
+
+            $name = $arg->name?->toString() ?? array_search($position, $positions, true);
+            if ($name === $part && ! ($arg->value instanceof Expr\ConstFetch && $arg->value->name->toLowerString() === 'null')) {
+                $value = $arg->value;
+            }
+        }
+
+        if ($value === null) {
+            return null;
+        }
+
+        if ($isHashed === null) {
+            return false;
+        }
+
+        if ($value instanceof Expr\ArrowFunction) {
+            return $isHashed($value->expr);
+        }
+
+        if (! $value instanceof Expr\Closure) {
+            return false;
+        }
+
+        $returns = (new NodeFinder)->findInstanceOf($value->stmts, Stmt\Return_::class);
+
+        foreach ($returns as $return) {
+            if ($return->expr === null || ! $isHashed($return->expr)) {
+                return false;
+            }
+        }
+
+        return $returns !== [];
+    }
+
+    /**
+     * Whether the method declares the return type Laravel requires of an Attribute accessor and
+     * mutator, which it reads with ReflectionNamedType: the Attribute class, alone, nullable, or
+     * in a union with null only, which PHP also reflects as a named type.
+     *
+     * @param  array<Node>  $fileAst
+     */
+    private function returnsAttribute(Stmt\ClassMethod $method, array $fileAst): bool
+    {
+        $type = $method->returnType;
+
+        if ($type instanceof Node\NullableType) {
+            $type = $type->type;
+        } elseif ($type instanceof Node\UnionType && count($type->types) === 2) {
+            $others = array_values(array_filter(
+                $type->types,
+                static fn (Node $member): bool => ! ($member instanceof Node\Identifier && $member->toLowerString() === 'null'),
+            ));
+            $type = count($others) === 1 ? $others[0] : null;
+        }
+
+        return $type instanceof Node\Name && $this->namesAttributeClass($type, $fileAst, $method);
+    }
+
+    /**
+     * Whether a name written in a model or trait resolves, through its file's imports, to
+     * Illuminate\Database\Eloquent\Casts\Attribute.
+     *
+     * @param  array<Node>  $fileAst
+     */
+    private function namesAttributeClass(Node\Name $name, array $fileAst, Node $at): bool
+    {
+        $this->startTrackingImports();
+        $this->trackImportsUntil($fileAst, $at);
+
+        return strtolower(ltrim($this->resolvedClassFqn($name), '\\')) === 'illuminate\\database\\eloquent\\casts\\attribute';
     }
 
     /**
@@ -111,6 +615,18 @@ final class ModelCastResolver
      * @return list<Stmt\Class_>|null
      */
     private function chainFor(string $fqn, string $basePath): ?array
+    {
+        $chain = $this->chainWithFiles($fqn, $basePath);
+
+        return $chain === null ? null : array_column($chain, 0);
+    }
+
+    /**
+     * chainFor(), each class with the AST of its file.
+     *
+     * @return list<array{Stmt\Class_, array<Node>}>|null
+     */
+    private function chainWithFiles(string $fqn, string $basePath): ?array
     {
         $chain = [];
         $visited = [];
@@ -132,7 +648,7 @@ final class ModelCastResolver
                 return null;
             }
 
-            $chain[] = $class;
+            $chain[] = $found;
 
             $this->startTrackingImports();
             $this->trackImportsUntil($fileAst, $class);

@@ -9,6 +9,8 @@ use ShieldCI\Analyzers\Security\PasswordSecurityAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Severity;
+use ShieldCI\AnalyzersCore\Enums\Status;
+use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\Tests\AnalyzerTestCase;
 
 class PasswordSecurityAnalyzerTest extends AnalyzerTestCase
@@ -1987,7 +1989,7 @@ class AuthController
 {
     public function register($request)
     {
-        $hash = password_hash($password, 0);
+        $hash = password_hash($password, 4);
     }
 }
 PHP;
@@ -7210,5 +7212,472 @@ PHP,
     public function test_still_flags_raw_password_when_an_excluded_file_declares_an_unproven_model(array $files, array $excludes): void
     {
         $this->assertGreaterThan(0, $this->plainTextPasswordIssueCount($files, $excludes));
+    }
+
+    // ==================== Work Factors Read From The Environment ====================
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: string, 3: string, 4: Status}>
+     */
+    public static function weakEnvWorkFactorProvider(): array
+    {
+        return [
+            'bcrypt rounds' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '4',
+                'Bcrypt rounds (4) is below recommended minimum of 12',
+                'weak_bcrypt_rounds',
+                Status::Failed,
+            ],
+            'argon2 memory' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => env('SHIELDCI_TEST_HASH_FACTOR', 65536), 'time' => 2, 'threads' => 2]",
+                '1024',
+                'Argon2 memory (1024 KB) is below recommended minimum of 65536 KB',
+                'weak_argon2_memory',
+                Status::Failed,
+            ],
+            'argon2 time' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => 65536, 'time' => env('SHIELDCI_TEST_HASH_FACTOR', 2), 'threads' => 2]",
+                '1',
+                'Argon2 time cost (1) is below recommended minimum of 2',
+                'weak_argon2_time',
+                Status::Warning,
+            ],
+            'argon2 threads' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => 65536, 'time' => 2, 'threads' => env('SHIELDCI_TEST_HASH_FACTOR', 2)]",
+                '1',
+                'Argon2 threads (1) is below recommended minimum of 2',
+                'weak_argon2_threads',
+                Status::Warning,
+            ],
+            'bcrypt rounds under an argon2id driver' => [
+                "'driver' => 'argon2id', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)], 'argon' => ['memory' => 65536, 'time' => 4, 'threads' => 2]",
+                '4',
+                'Bcrypt rounds (4) is below recommended minimum of 12',
+                'weak_bcrypt_rounds',
+                Status::Failed,
+            ],
+            'bcrypt rounds with surrounding whitespace' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                ' 4 ',
+                'Bcrypt rounds (4) is below recommended minimum of 12',
+                'weak_bcrypt_rounds',
+                Status::Failed,
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider weakEnvWorkFactorProvider
+     */
+    #[DataProvider('weakEnvWorkFactorProvider')]
+    public function test_flags_weak_work_factor_read_from_environment_as_string(
+        string $configBody,
+        string $envValue,
+        string $expectedMessage,
+        string $issueType,
+        Status $expectedStatus
+    ): void {
+        $result = $this->analyzeHashingConfigWithEnv($configBody, $envValue);
+
+        $this->assertSame($expectedStatus, $result->getStatus());
+        $this->assertHasIssueContaining($expectedMessage, $result);
+
+        $issue = $this->findIssueByType($result, $issueType);
+        $this->assertNotNull($issue);
+        $this->assertContains((int) trim($envValue), $issue->metadata);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function acceptedEnvWorkFactorProvider(): array
+    {
+        return [
+            'strong bcrypt rounds' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 4)]",
+                '12',
+            ],
+            'strong argon2 memory' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => env('SHIELDCI_TEST_HASH_FACTOR', 1024), 'time' => 2, 'threads' => 2]",
+                '65536',
+            ],
+            'strong argon2 time' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => 65536, 'time' => env('SHIELDCI_TEST_HASH_FACTOR', 1), 'threads' => 2]",
+                '3',
+            ],
+            'strong argon2 threads' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => 65536, 'time' => 2, 'threads' => env('SHIELDCI_TEST_HASH_FACTOR', 1)]",
+                '4',
+            ],
+            'non-numeric bcrypt rounds' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                'low',
+            ],
+            'bcrypt rounds above the integer range' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '18446744073709551616',
+            ],
+            'bcrypt rounds just above the integer range' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '9223372036854775808',
+            ],
+            'bcrypt rounds below the integer range' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '-18446744073709551616',
+            ],
+            'bcrypt rounds as a float literal above the integer range' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => 18446744073709551616.0]",
+                '',
+            ],
+            'argon2 memory above the integer range' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => env('SHIELDCI_TEST_HASH_FACTOR', 65536), 'time' => 2, 'threads' => 2]",
+                '18446744073709551616',
+            ],
+            'non-numeric argon2 memory' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => env('SHIELDCI_TEST_HASH_FACTOR', 65536), 'time' => 2, 'threads' => 2]",
+                'small',
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider acceptedEnvWorkFactorProvider
+     */
+    #[DataProvider('acceptedEnvWorkFactorProvider')]
+    public function test_passes_strong_or_non_numeric_work_factor_read_from_environment(
+        string $configBody,
+        string $envValue
+    ): void {
+        $result = $this->analyzeHashingConfigWithEnv($configBody, $envValue);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function weakPasswordHashStringOptionProvider(): array
+    {
+        return [
+            'bcrypt cost as numeric string' => [
+                "password_hash(\$password, PASSWORD_BCRYPT, ['cost' => '4'])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'bcrypt cost as int cast of numeric string' => [
+                "password_hash(\$password, PASSWORD_BCRYPT, ['cost' => (int) '4'])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'bcrypt cost as int cast of int' => [
+                "password_hash(\$password, PASSWORD_BCRYPT, ['cost' => (int) 4])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'argon2 memory_cost as numeric string' => [
+                "password_hash(\$password, PASSWORD_ARGON2ID, ['memory_cost' => '1024'])",
+                'password_hash() argon2 memory_cost (1024 KB) is below recommended minimum of 65536 KB',
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider weakPasswordHashStringOptionProvider
+     */
+    #[DataProvider('weakPasswordHashStringOptionProvider')]
+    public function test_flags_weak_password_hash_option_given_as_numeric_string(string $call, string $expectedMessage): void
+    {
+        $result = $this->analyzePasswordHashCall($call);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining($expectedMessage, $result);
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function acceptedPasswordHashStringOptionProvider(): array
+    {
+        return [
+            'strong bcrypt cost as numeric string' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => '12'])"],
+            'strong bcrypt cost as int cast' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => (int) '12'])"],
+            'strong argon2 memory_cost as numeric string' => ["password_hash(\$password, PASSWORD_ARGON2ID, ['memory_cost' => '65536'])"],
+            'bcrypt cost above the integer range' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => '18446744073709551616'])"],
+            'bcrypt cost as a float literal above the integer range' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => 18446744073709551616.0])"],
+            'bcrypt cost as an integer literal above the integer range' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => 18446744073709551616])"],
+            'non-numeric bcrypt cost' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => 'low'])"],
+            'int cast of non-numeric string' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => (int) 'low'])"],
+            'int cast of env call' => ["password_hash(\$password, PASSWORD_BCRYPT, ['cost' => (int) env('SHIELDCI_TEST_HASH_FACTOR')])"],
+        ];
+    }
+
+    /**
+     * @dataProvider acceptedPasswordHashStringOptionProvider
+     */
+    #[DataProvider('acceptedPasswordHashStringOptionProvider')]
+    public function test_passes_strong_or_non_numeric_password_hash_option(string $call): void
+    {
+        $result = $this->analyzePasswordHashCall($call);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string, 2: string}>
+     */
+    public static function looselyNumericEnvWorkFactorProvider(): array
+    {
+        return [
+            'bcrypt rounds with a leading zero' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '04',
+                'Bcrypt rounds (4) is below recommended minimum of 12',
+            ],
+            'bcrypt rounds as a decimal string' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '4.0',
+                'Bcrypt rounds (4) is below recommended minimum of 12',
+            ],
+            'bcrypt rounds read as decimal despite the leading zero' => [
+                "'driver' => 'bcrypt', 'bcrypt' => ['rounds' => env('SHIELDCI_TEST_HASH_FACTOR', 12)]",
+                '010',
+                'Bcrypt rounds (10) is below recommended minimum of 12',
+            ],
+            'argon2 memory as a decimal string' => [
+                "'driver' => 'argon2id', 'argon' => ['memory' => env('SHIELDCI_TEST_HASH_FACTOR', 65536), 'time' => 2, 'threads' => 2]",
+                '1024.0',
+                'Argon2 memory (1024 KB) is below recommended minimum of 65536 KB',
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider looselyNumericEnvWorkFactorProvider
+     */
+    #[DataProvider('looselyNumericEnvWorkFactorProvider')]
+    public function test_flags_weak_work_factor_given_as_loosely_numeric_string(
+        string $configBody,
+        string $envValue,
+        string $expectedMessage
+    ): void {
+        $result = $this->analyzeHashingConfigWithEnv($configBody, $envValue);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining($expectedMessage, $result);
+    }
+
+    public function test_flags_bcrypt_rounds_given_as_float_literal(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'config/hashing.php' => "<?php\n\nreturn ['driver' => 'bcrypt', 'bcrypt' => ['rounds' => 4.0]];\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Bcrypt rounds (4) is below recommended minimum of 12', $result);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function weakPasswordHashCallProvider(): array
+    {
+        return [
+            'bcrypt cost with a leading zero' => [
+                "password_hash(\$password, PASSWORD_BCRYPT, ['cost' => '04'])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'bcrypt cost as a decimal string' => [
+                "password_hash(\$password, PASSWORD_BCRYPT, ['cost' => '4.0'])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'bcrypt cost as a float literal' => [
+                "password_hash(\$password, PASSWORD_BCRYPT, ['cost' => 4.0])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'named arguments out of order' => [
+                "password_hash(algo: PASSWORD_BCRYPT, password: \$password, options: ['cost' => 4])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'bcrypt string id' => [
+                "password_hash(\$password, '2y', ['cost' => 4])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'argon2id string id' => [
+                "password_hash(\$password, 'argon2id', ['memory_cost' => 1024])",
+                'password_hash() argon2 memory_cost (1024 KB) is below recommended minimum of 65536 KB',
+            ],
+            'argon2i string id with named options' => [
+                "password_hash(\$password, 'argon2i', options: ['memory_cost' => 1024])",
+                'password_hash() argon2 memory_cost (1024 KB) is below recommended minimum of 65536 KB',
+            ],
+            'unknown string id' => [
+                "password_hash(\$password, 'md5')",
+                'password_hash() called with potentially weak or unknown algorithm',
+            ],
+            'unknown string id passed by name' => [
+                "password_hash(password: \$password, algo: 'md5')",
+                'password_hash() called with potentially weak or unknown algorithm',
+            ],
+            'algorithm unpacked from an array' => [
+                'password_hash($password, ...$hashArguments)',
+                'password_hash() called with potentially weak or unknown algorithm',
+            ],
+            'legacy bcrypt integer id' => [
+                "password_hash(\$password, 1, ['cost' => 4])",
+                'password_hash() bcrypt cost (4) is below recommended minimum of 12',
+            ],
+            'legacy argon2i integer id' => [
+                "password_hash(\$password, 2, ['memory_cost' => 1024])",
+                'password_hash() argon2 memory_cost (1024 KB) is below recommended minimum of 65536 KB',
+            ],
+            'legacy argon2id integer id' => [
+                "password_hash(\$password, 3, ['memory_cost' => 1024])",
+                'password_hash() argon2 memory_cost (1024 KB) is below recommended minimum of 65536 KB',
+            ],
+            'integer id php does not accept' => [
+                'password_hash($password, 4)',
+                'password_hash() called with potentially weak or unknown algorithm',
+            ],
+            'numeric string id php does not accept' => [
+                "password_hash(\$password, '1')",
+                'password_hash() called with potentially weak or unknown algorithm',
+            ],
+        ];
+    }
+
+    /**
+     * @dataProvider weakPasswordHashCallProvider
+     */
+    #[DataProvider('weakPasswordHashCallProvider')]
+    public function test_flags_weak_password_hash_call(string $call, string $expectedMessage): void
+    {
+        $result = $this->analyzePasswordHashCall($call);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining($expectedMessage, $result);
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function acceptedPasswordHashCallProvider(): array
+    {
+        return [
+            'named options before algo' => ["password_hash(\$password, options: ['cost' => 12], algo: PASSWORD_BCRYPT)"],
+            'all arguments named' => ['password_hash(password: $password, algo: PASSWORD_ARGON2ID)'],
+            'bcrypt string id' => ["password_hash(\$password, '2y')"],
+            'argon2i string id' => ["password_hash(\$password, 'argon2i')"],
+            'argon2id string id' => ["password_hash(\$password, 'argon2id')"],
+            'null algorithm' => ['password_hash($password, null)'],
+            'uppercase null algorithm' => ['password_hash($password, NULL)'],
+            'null algorithm passed by name' => ['password_hash($password, algo: null)'],
+            'default integer id' => ['password_hash($password, 0)'],
+            'legacy bcrypt integer id' => ['password_hash($password, 1)'],
+            'legacy argon2i integer id' => ['password_hash($password, 2)'],
+            'legacy argon2id integer id' => ['password_hash($password, 3)'],
+            'legacy bcrypt integer id with strong cost' => ["password_hash(\$password, 1, ['cost' => 12])"],
+            'every argument unpacked' => ['password_hash(...$hashArguments)'],
+            'argon2id string id with strong options' => ["password_hash(\$password, 'argon2id', ['memory_cost' => 65536, 'time_cost' => 4, 'threads' => 2])"],
+        ];
+    }
+
+    /**
+     * @dataProvider acceptedPasswordHashCallProvider
+     */
+    #[DataProvider('acceptedPasswordHashCallProvider')]
+    public function test_passes_valid_password_hash_call(string $call): void
+    {
+        $result = $this->analyzePasswordHashCall($call);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{0: string}>
+     */
+    public static function defaultAlgorithmWithOptionsProvider(): array
+    {
+        return [
+            'null algorithm' => ["password_hash(\$password, null, ['cost' => 4])"],
+            'default integer id' => ["password_hash(\$password, 0, ['cost' => 4])"],
+        ];
+    }
+
+    /**
+     * @dataProvider defaultAlgorithmWithOptionsProvider
+     */
+    #[DataProvider('defaultAlgorithmWithOptionsProvider')]
+    public function test_default_algorithm_alias_with_options_gets_only_the_options_notice(string $call): void
+    {
+        $result = $this->analyzePasswordHashCall($call);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertNotNull($this->findIssueByType($result, 'password_default_with_options'));
+    }
+
+    private function analyzeHashingConfigWithEnv(string $configBody, string $envValue): ResultInterface
+    {
+        $name = 'SHIELDCI_TEST_HASH_FACTOR';
+        $previousGetenv = getenv($name);
+        $hadEnv = array_key_exists($name, $_ENV);
+        $previousEnv = $_ENV[$name] ?? null;
+        $hadServer = array_key_exists($name, $_SERVER);
+        $previousServer = $_SERVER[$name] ?? null;
+
+        putenv("{$name}={$envValue}");
+        $_ENV[$name] = $envValue;
+        $_SERVER[$name] = $envValue;
+
+        try {
+            $tempDir = $this->createTempDirectory([
+                'config/hashing.php' => "<?php\n\nreturn [{$configBody}];\n",
+            ]);
+
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($tempDir);
+
+            return $analyzer->analyze();
+        } finally {
+            putenv($previousGetenv === false ? $name : "{$name}={$previousGetenv}");
+
+            if ($hadEnv) {
+                $_ENV[$name] = $previousEnv;
+            } else {
+                unset($_ENV[$name]);
+            }
+
+            if ($hadServer) {
+                $_SERVER[$name] = $previousServer;
+            } else {
+                unset($_SERVER[$name]);
+            }
+        }
+    }
+
+    private function analyzePasswordHashCall(string $call): ResultInterface
+    {
+        $code = "<?php\n\nnamespace App\\Services;\n\nclass HashService\n{\n    public function hash(string \$password): string\n    {\n        return {$call};\n    }\n}\n";
+
+        $tempDir = $this->createTempDirectory(['app/Services/HashService.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        return $analyzer->analyze();
+    }
+
+    private function findIssueByType(ResultInterface $result, string $issueType): ?Issue
+    {
+        foreach ($result->getIssues() as $issue) {
+            if (($issue->metadata['issue_type'] ?? null) === $issueType) {
+                return $issue;
+            }
+        }
+
+        return null;
     }
 }

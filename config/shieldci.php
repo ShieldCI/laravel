@@ -91,15 +91,19 @@ return [
     */
 
     'ci_mode_analyzers' => [
-        // Whitelist: If specified, ONLY these analyzers run in CI mode
+        // Whitelist: If specified, ONLY these analyzers run in CI mode, including
+        // any whose $runInCI property is false; disabled_analyzers, the
+        // category settings below and each analyzer's own applicability
+        // check (such as its relevant environments) still apply
         // Leave empty to use the default $runInCI property from each analyzer
-        // Example: 'sql-injection', 'xss-detection', 'csrf-analyzer'
+        // Example: 'sql-injection', 'xss-vulnerabilities', 'csrf-protection'
     ],
 
     'ci_mode_exclude_analyzers' => [
-        // Blacklist: Additionally exclude these analyzers in CI mode
-        // These override the analyzer's $runInCI property
-        // Example: 'collection-call-analyzer', 'code-smell-detector'
+        // Blacklist: Additionally exclude these analyzers in CI mode, on top of
+        // those whose $runInCI property is false
+        // Ignored when ci_mode_analyzers is not empty
+        // Example: 'missing-docblock', 'commented-code'
     ],
 
     /*
@@ -262,9 +266,13 @@ return [
     | 1. Hash-based (exact match): Most precise, no false positives
     | 2. Pattern-based (flexible): Supports wildcards for paths and messages
     |
-    | Example pattern entry in baseline JSON:
-    | "path_pattern": "app/Legacy/*.php" (glob patterns)
-    | "message_pattern": "*XSS*" (Laravel Str::is patterns)
+    | shield:baseline writes hash entries. A pattern entry is added by hand to
+    | an analyzer's list under "errors" in the baseline JSON, and needs
+    | "type": "pattern"; path_pattern is a glob, message_pattern a Laravel
+    | Str::is pattern. Example, for the xss-vulnerabilities list:
+    | {"type": "pattern", "path_pattern": "app/Legacy/*.php", "message_pattern": "*XSS*"}
+    | Regenerate with 'shield:baseline --merge' to keep hand-added entries;
+    | without --merge the file is rewritten from the current issues.
     |
     | The baseline also auto-populates 'dont_report' for analyzers that
     | fail but have no specific issues (informational analyzers), but not
@@ -280,8 +288,11 @@ return [
     |--------------------------------------------------------------------------
     |
     | Manually ignore specific errors by analyzer ID, path, and message.
-    | Matching issues are removed from the report entirely, so unlike dont_report
-    | they do not appear in console or JSON output. Applied before the baseline.
+    | Matching issues leave the analyzer's issue list, so they no longer count
+    | toward its status or the exit code. They are still recorded: the console
+    | shows how many each analyzer had suppressed, and JSON output and the
+    | uploaded report keep each one, with its code snippet if it has one, under
+    | suppressed_issues. Applied before the baseline.
     |
     | Structure: analyzer_id => list of rules. An empty list has no effect and
     | warns; remove the entry instead.
@@ -290,19 +301,22 @@ return [
     | - 'path'            exact path, normalised for Windows and Unix
     | - 'path_pattern'    glob, via fnmatch
     | - 'message'         exact, case-sensitive
-    | - 'message_pattern' wildcards, via Laravel's Str::is()
+    | - 'message_pattern' wildcards, via Laravel's Str::is(), matched against
+    |                     the issue's message and also its recommendation, so
+    |                     keep it specific: '*production*' also matches every
+    |                     issue whose recommendation mentions production
     |
     | Do not combine 'path' with 'path_pattern', or 'message' with
     | 'message_pattern', in one rule; the run warns if you do. Given both a path
     | and a message, both must match. Given one, it matches any value of the other.
     |
     | 'ignore_errors' => [
-    |     'xss-detection' => [
-    |         ['path' => 'app/Http/Controllers/Legacy.php', 'message' => 'Unescaped blade output'],
+    |     'xss-vulnerabilities' => [
+    |         ['path' => 'resources/views/legacy/report.blade.php', 'message' => 'Unescaped blade output with possible user input'],
     |         ['path_pattern' => 'app/Legacy/*.php'],
     |     ],
     |     'debug-mode' => [
-    |         ['message_pattern' => 'Ray debugging*'],
+    |         ['message_pattern' => 'Debug function ray()*'],
     |     ],
     | ],
     |

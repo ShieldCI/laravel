@@ -1,5 +1,63 @@
 # Changelog
 
+## v1.31.0
+
+### Changed
+- `password-security` reports a weak `password_hash()` cost under a string or integer algorithm id as the cost, so its Critical finding rehashes and fails a default `fail_on: high` build (#912)
+- `password-security` grades `password_hash()` given `null` or `0` with options as an Info options notice instead of a Critical unknown algorithm (#912)
+- `eloquent-n-plus-one` grades a loop in a file that chunks or eager-loads High instead of Medium in a project checked out under `Console/Commands`, which fails a default `fail_on: high` build (#927)
+- `password-security` reports a raw password a local carries into `setAttribute()` or `insertGetId()` at the storing line, so its Critical finding rehashes and fails a default `fail_on: high` build (#919, #922)
+- `shield:analyze --baseline` no longer lets an invalid baseline's `dont_report` waive the exit code, which can fail a build that passed before (#894)
+
+### Fixed
+- `password-security` no longer reports a raw password written to a model that casts `password` to `hashed` (#900, #922)
+- `password-security` no longer reports a raw password that a model's hashing set mutator receives (#922)
+- `password-security` no longer reports a password copied from another stored row (#922)
+- `password-security` no longer reports a password variable that every assignment hashes (#922)
+- `password-security` no longer reports a password in a local variable or array that is only hashed, checked or used to authenticate (#919)
+- `password-security` no longer reports the line copying a password into a local beside the line storing it (#919)
+- `password-security` no longer reports a weakly hashed password as plain-text storage as well (#919)
+- `password-security` reports a raw password stored through `forceFill()`, `setAttribute()`, `setRawAttributes()` or a quiet write, which fails a default `fail_on: high` build (#922)
+- `password-security` reports a raw password stored through a builder insert, upsert or `updateOrInsert()`, even on a hashed model, which fails a default `fail_on: high` build (#922)
+- `password-security` reads a password from `request()`, the `Request` facade, `string()` or `validated()` as raw when stored or hashed, which fails a default `fail_on: high` build (#922)
+- `password-security` reports a raw password written by a nullsafe `update()` on the authenticated user, which fails a default `fail_on: high` build (#922)
+- `password-security` reports a missing `Password::defaults()` when the app hashes a password read through `request()`, the `Request` facade, `string()` or `validated()` (#922)
+- `password-security` grades a bcrypt or argon2 work factor given as a string, such as from `env()`, or as a float, which fails a default `fail_on: high` build (#912)
+- `password-security` grades a `password_hash()` cost or `memory_cost` given as a numeric string or float, which fails a default `fail_on: high` build (#912)
+- `password-security` grades a weak `password_hash()` cost passed with named arguments out of order, which fails a default `fail_on: high` build (#912)
+- `password-security` no longer reports `password_hash()` given `options:` before `algo:` as an unknown algorithm (#912)
+- `password-security` no longer reports `password_hash()` given a string id such as `'2y'`, a legacy integer id or `null` as an unknown algorithm (#912)
+- `debug-mode` and `missing-database-transactions` report a class named like a factory or seeder outside `database/` that does not extend one, which fails a default `fail_on: high` build (#927)
+- `method-length` and `missing-docblock` report a class named like a factory or seeder outside `database/` that does not extend one (#927)
+- `debug-mode` and `missing-database-transactions` report a file ending in `Test.php` outside a `tests` directory, which fails a default `fail_on: high` build (#927)
+- `method-length` reports a file ending in `Test.php` outside a `tests` directory (#927)
+- `debug-mode`, `eloquent-n-plus-one` and `missing-database-transactions` check a project checked out under a directory named like one they skip, such as `migrations`, which fails a default `fail_on: high` build (#927)
+- `method-length` and `missing-docblock` check a project checked out under a directory named like one they skip, such as `migrations` (#927)
+- `debug-mode` reports `exit()` in a project checked out under a `Console/Commands` directory (#927)
+- `debug-mode`, `eloquent-n-plus-one`, `method-length`, `missing-database-transactions` and `missing-docblock` skip a migration outside its directory that extends Laravel's `Migration` (#927)
+- `eloquent-n-plus-one` skips a factory or seeder outside `database/` that extends Laravel's class or a base named like one (#927)
+- `debug-mode`, `method-length` and `missing-database-transactions` skip a `tests` or `database/` scaffolding directory at any depth or case, such as `database/seeds` (#927)
+- `missing-docblock` skips a `database/` scaffolding directory at any depth or case, such as `database/seeds` (#927)
+- `eloquent-n-plus-one` skips `database/seeds` (#927)
+- `eloquent-n-plus-one` and `logic-in-blade` check the Blade views of a project checked out under a `vendor` directory, which fails a default `fail_on: high` build (#927, #931)
+- `env-call-outside-config`, `service-container-resolution` and `silent-failure` check a project checked out under a directory they skip, such as `tests`, which fails a default `fail_on: high` build (#931)
+- `helper-function-abuse` checks a project checked out under a `tests` directory (#931)
+- `env-call-outside-config` reports `env()` in a view directory named `config`, which fails a default `fail_on: high` build (#931)
+- `service-container-resolution` matches a `whitelist_dirs` entry against whole directory names only, which fails a default `fail_on: high` build (#931)
+- `silent-failure` ignores an empty `whitelist_dirs` entry instead of whitelisting every file, which fails a default `fail_on: high` build (#931)
+- `silent-failure` matches a `whitelist_dirs` entry written as `./tests`, `/tests`, `tests/`, with backslashes or as the absolute base path (#931)
+- `csrf-protection` no longer reads every PHP file as a route file in a project checked out under a `routes` directory (#931)
+- `shield:analyze --baseline` reports an invalid baseline on stderr, so `--format=json` output stays parseable (#894)
+- `shield:analyze --baseline` skips a baseline `errors` entry that is not a list instead of failing the run (#891)
+- `shield:baseline --merge` refuses an existing baseline it cannot read or recognize instead of overwriting it (#891)
+- `shield:baseline --merge` drops an `errors` entry that is not a list instead of crashing (#891)
+- `shield:analyze` no longer calls an `ignore_errors` id unknown when the analyzer is disabled or filtered out (#917)
+- `shield:analyze` warns about an unknown or non-string id in `ci_mode_analyzers` or `ci_mode_exclude_analyzers` instead of ignoring it (#917)
+- `shield:analyze` warns that `ci_mode_exclude_analyzers` has no effect while `ci_mode_analyzers` is set (#917)
+- `shield:analyze` warns about an `ignore_errors` value that is not an array (#917)
+- `shield:analyze` prints an `ignore_errors` key that looks like a console style tag instead of crashing (#917)
+- The published `config/shieldci.php` examples name real analyzer ids, so a copied `ignore_errors` rule, CI mode list or baseline pattern entry works (#906)
+
 ## v1.30.0
 
 ### Fixed

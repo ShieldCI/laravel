@@ -6423,7 +6423,45 @@ PHP,
     #[DataProvider('hashedCastWriteProvider')]
     public function test_ignores_raw_password_written_to_a_model_that_casts_it_to_hashed(array $files): void
     {
+        $this->skipUnlessInstalledLaravelHashes($files);
+
         $this->assertSame(0, $this->plainTextPasswordIssueCount($files));
+    }
+
+    public function test_keeps_the_finding_where_the_installed_laravel_does_not_hash_the_cast(): void
+    {
+        $version = app()->version();
+
+        if (version_compare($version, '11.0.0', '>=')) {
+            $this->markTestSkipped('Laravel '.$version.' hashes a password cast to hashed through $casts or casts().');
+        }
+
+        $model = version_compare($version, '10.10.0', '<') ? self::HASHED_PROPERTY_MODEL : self::HASHED_METHOD_MODEL;
+
+        $this->assertSame(1, $this->plainTextPasswordIssueCount([
+            'app/Models/User.php' => $model,
+            'app/Actions/Accounts/RegisterMember.php' => self::STATIC_CREATE_ACTION,
+        ]));
+    }
+
+    /**
+     * Skips a case whose password the installed Laravel would not hash, where the analyzer
+     * rightly keeps the finding: the hashed cast arrived in Laravel 10.10, and Eloquent reads
+     * a casts() method only from Laravel 11.
+     *
+     * @param  array<string, string>  $files
+     */
+    private function skipUnlessInstalledLaravelHashes(array $files): void
+    {
+        $version = app()->version();
+
+        if (version_compare($version, '10.10.0', '<')) {
+            $this->markTestSkipped('Laravel '.$version.' has no hashed cast.');
+        }
+
+        if (version_compare($version, '11.0.0', '<') && str_contains(implode("\n", $files), 'function casts(')) {
+            $this->markTestSkipped('Laravel '.$version.' does not read a casts() method.');
+        }
     }
 
     /**

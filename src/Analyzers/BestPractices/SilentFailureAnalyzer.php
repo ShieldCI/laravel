@@ -15,12 +15,15 @@ use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
+use ShieldCI\Concerns\MatchesProjectPaths;
 
 /**
  * Detects empty catch blocks and error suppression.
  */
 class SilentFailureAnalyzer extends AbstractFileAnalyzer
 {
+    use MatchesProjectPaths;
+
     /** @var array<string> */
     private array $whitelistDirs = [];
 
@@ -120,11 +123,7 @@ class SilentFailureAnalyzer extends AbstractFileAnalyzer
     private function isWhitelistedDirectory(string $file): bool
     {
         foreach ($this->whitelistDirs as $dir) {
-            $normalizedDir = str_replace('\\', '/', $dir);
-            $normalizedFile = str_replace('\\', '/', $file);
-
-            if (str_contains($normalizedFile, '/'.$normalizedDir.'/') ||
-                str_starts_with($normalizedFile, $normalizedDir.'/')) {
+            if ($this->isInProjectDirectory($file, $dir)) {
                 return true;
             }
         }

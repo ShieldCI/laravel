@@ -3903,4 +3903,124 @@ PHP;
 
         $this->assertFailed($analyzer->analyze());
     }
+
+    public function test_reports_a_project_under_a_tests_directory(): void
+    {
+        // whitelist_dirs describes the project's own layout, so a checkout that happens
+        // to sit below a tests directory is analyzed as usual.
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderProcessor
+{
+    public function process($orderId)
+    {
+        $repository = app(OrderRepository::class);
+
+        return $repository->find($orderId);
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['srv/tests/shop/app/Services/OrderProcessor.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/tests/shop');
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('service resolution', $result);
+    }
+
+    public function test_whitelist_dir_matches_whole_segments_only(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderProcessor
+{
+    public function process($orderId)
+    {
+        $repository = app(OrderRepository::class);
+
+        return $repository->find($orderId);
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['app/Services/contests/OrderProcessor.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('service resolution', $result);
+    }
+
+    public function test_still_whitelists_the_tests_directory_of_a_project_under_a_tests_directory(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderProcessor
+{
+    public function process($orderId)
+    {
+        $repository = app(OrderRepository::class);
+
+        return $repository->find($orderId);
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['srv/tests/shop/tests/Support/OrderProcessor.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/tests/shop');
+        $analyzer->setPaths(['tests']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_absolute_whitelist_dir_naming_the_base_path_whitelists_the_project(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderProcessor
+{
+    public function process($orderId)
+    {
+        $repository = app(OrderRepository::class);
+
+        return $repository->find($orderId);
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['project/app/Services/OrderProcessor.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => [$tempDir.'/project']]);
+        $analyzer->setBasePath($tempDir.'/project');
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
 }

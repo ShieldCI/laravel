@@ -21,6 +21,7 @@ use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
+use ShieldCI\Concerns\MatchesProjectPaths;
 use ShieldCI\Concerns\ReadsBladePhpBlocks;
 use ShieldCI\Concerns\ReadsConfigArrays;
 use ShieldCI\Support\BladeCompilerFactory;
@@ -38,6 +39,7 @@ use ShieldCI\Support\BladeCompilerFactory;
  */
 class LogicInBladeAnalyzer extends AbstractFileAnalyzer
 {
+    use MatchesProjectPaths;
     use ReadsBladePhpBlocks;
     use ReadsConfigArrays;
 
@@ -161,8 +163,9 @@ class LogicInBladeAnalyzer extends AbstractFileAnalyzer
             }
 
             // Skip published vendor views (resources/views/vendor/*) — these are
-            // third-party package templates, not developer-authored code.
-            $normalized = strtolower(str_replace('\\', '/', $file->getPathname()));
+            // third-party package templates, not developer-authored code. Matched against
+            // the project-relative path, so a checkout under a vendor directory is analyzed.
+            $normalized = strtolower($this->projectPath($file->getPathname()));
             if (str_contains($normalized, '/vendor/')) {
                 continue;
             }

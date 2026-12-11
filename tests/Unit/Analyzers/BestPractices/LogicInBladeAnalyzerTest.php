@@ -3763,4 +3763,44 @@ BLADE;
             fn ($issue): bool => ($issue->metadata['code'] ?? null) === $code
         ));
     }
+
+    public function test_reports_views_of_a_project_under_a_vendor_directory(): void
+    {
+        // The vendor/ skip is for views published into resources/views/vendor, so a
+        // checkout that happens to sit below a vendor directory is still analyzed.
+        $blade = <<<'BLADE'
+@php
+    $rows = \App\Models\Order::where('status', 'paid')->get();
+@endphp
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['srv/vendor/shop/views/orders.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/vendor/shop');
+        $analyzer->setPaths(['views']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertHasIssueContaining('Database query found in Blade template', $result);
+    }
+
+    public function test_still_skips_published_vendor_views_of_a_project_under_a_vendor_directory(): void
+    {
+        $blade = <<<'BLADE'
+@php
+    $rows = \App\Models\Order::where('status', 'paid')->get();
+@endphp
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['srv/vendor/shop/resources/views/vendor/pkg/x.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/vendor/shop');
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
 }

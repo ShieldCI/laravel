@@ -1492,4 +1492,116 @@ PHP;
         // Should NOT be whitelisted - "contests" contains "test" but isn't tests directory
         $this->assertWarning($result);
     }
+
+    public function test_reports_a_project_under_a_tests_directory(): void
+    {
+        // whitelist_dirs describes the project's own layout, so a checkout that happens
+        // to sit below a tests directory is analyzed as usual.
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderService
+{
+    public function store()
+    {
+        auth()->user();
+        request()->all();
+        cache()->put('key', 'value');
+        logger()->info('Order created');
+        event(new OrderCreated());
+        session()->flash('success', 'Order created');
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['srv/tests/shop/app/Services/OrderService.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/tests/shop');
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertWarning($result);
+        $this->assertHasIssueContaining('helper', $result);
+    }
+
+    public function test_still_whitelists_the_tests_directory_of_a_project_under_a_tests_directory(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderService
+{
+    public function store()
+    {
+        auth()->user();
+        request()->all();
+        cache()->put('key', 'value');
+        logger()->info('Order created');
+        event(new OrderCreated());
+        session()->flash('success', 'Order created');
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['srv/tests/shop/tests/Support/OrderService.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/tests/shop');
+        $analyzer->setPaths(['tests']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_absolute_whitelist_dir_naming_the_base_path_whitelists_the_project(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class OrderService
+{
+    public function store()
+    {
+        auth()->user();
+        request()->all();
+        cache()->put('key', 'value');
+        logger()->info('Order created');
+        event(new OrderCreated());
+        session()->flash('success', 'Order created');
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['project/app/Services/OrderService.php' => $code]);
+
+        $config = new Repository([
+            'shieldci' => [
+                'analyzers' => [
+                    'best-practices' => [
+                        'helper-function-abuse' => [
+                            'threshold' => 5,
+                            'whitelist_dirs' => [$tempDir.'/project'],
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+
+        $analyzer = new HelperFunctionAbuseAnalyzer($this->parser, $config);
+        $analyzer->setBasePath($tempDir.'/project');
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
 }

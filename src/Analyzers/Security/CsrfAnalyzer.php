@@ -20,6 +20,7 @@ use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\Concerns\DetectsLaravelVersion;
+use ShieldCI\Concerns\MatchesProjectPaths;
 use ShieldCI\Concerns\ReadsMiddlewareConfigurator;
 use ShieldCI\Concerns\ResolvesClassNames;
 use ShieldCI\Support\BootstrapRouteParser;
@@ -59,6 +60,7 @@ use ShieldCI\Support\BootstrapRouteParser;
 class CsrfAnalyzer extends AbstractFileAnalyzer
 {
     use DetectsLaravelVersion;
+    use MatchesProjectPaths;
     use ReadsMiddlewareConfigurator;
     use ResolvesClassNames;
 
@@ -3667,7 +3669,9 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
     {
         return array_filter(
             $this->getPhpFiles(),
-            fn (string $f) => str_contains($f, '/routes/')
+            // The project-relative path, so a checkout under a routes directory does not
+            // make every PHP file in it a route file
+            fn (string $f) => str_contains($this->projectPath($f), '/routes/')
         );
     }
 }

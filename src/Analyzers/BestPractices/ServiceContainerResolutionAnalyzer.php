@@ -19,6 +19,7 @@ use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
+use ShieldCI\Concerns\MatchesProjectPaths;
 use ShieldCI\Concerns\NamesDeclarations;
 use ShieldCI\Support\EloquentModelDetector;
 
@@ -92,6 +93,8 @@ use ShieldCI\Support\EloquentModelDetector;
  */
 class ServiceContainerResolutionAnalyzer extends AbstractFileAnalyzer
 {
+    use MatchesProjectPaths;
+
     /**
      * Known Laravel ServiceProvider FQNs.
      *
@@ -382,11 +385,7 @@ class ServiceContainerResolutionAnalyzer extends AbstractFileAnalyzer
     private function isWhitelistedDirectory(string $file): bool
     {
         foreach ($this->whitelistDirs as $dir) {
-            $normalizedDir = str_replace('\\', '/', $dir);
-            $normalizedFile = str_replace('\\', '/', $file);
-
-            if (str_contains($normalizedFile, "/{$normalizedDir}/") ||
-                str_contains($normalizedFile, "{$normalizedDir}/")) {
+            if ($this->isInProjectDirectory($file, $dir)) {
                 return true;
             }
         }

@@ -24,6 +24,7 @@ use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\Concerns\InspectsCode;
+use ShieldCI\Concerns\MatchesProjectPaths;
 use ShieldCI\Support\ConfigSuggester;
 use ShieldCI\Support\FileTypeDetector;
 
@@ -40,6 +41,7 @@ use ShieldCI\Support\FileTypeDetector;
 class EnvCallAnalyzer extends AbstractFileAnalyzer
 {
     use InspectsCode;
+    use MatchesProjectPaths;
 
     /**
      * Paths to search for env() calls.
@@ -82,7 +84,7 @@ class EnvCallAnalyzer extends AbstractFileAnalyzer
     protected function runAnalysis(): ResultInterface
     {
         // Find all env() function calls and Env::get() static calls in a single parse pass
-        $excludePaths = $this->getNormalizedExcludePaths();
+        $excludePaths = self::EXCLUDE_PATHS;
 
         // Single parse pass detects both env() functions and Env::get() static calls
         $allCalls = $this->findAllEnvCalls($excludePaths);
@@ -127,7 +129,7 @@ class EnvCallAnalyzer extends AbstractFileAnalyzer
                 metadata: [
                     'function' => $callType === 'static' ? 'Env::get' : 'env',
                     'variable' => $varNameString,
-                    'file_type' => FileTypeDetector::detect($filePath),
+                    'file_type' => FileTypeDetector::detect($this->projectPath($filePath)),
                 ]
             );
         }
@@ -306,34 +308,26 @@ class EnvCallAnalyzer extends AbstractFileAnalyzer
      */
     protected function shouldExcludeEnvFile(string $filePath, ?array $excludePaths = null): bool
     {
-        $paths = $excludePaths ?? $this->getNormalizedExcludePaths();
+        $paths = $excludePaths ?? self::EXCLUDE_PATHS;
+
+        // Match against the project-relative path, so directories above the base path
+        // (a checkout under /srv/config/ or ~/tests/) do not exclude the whole project
+        $projectPath = $this->projectPath($filePath);
+
+        // A Blade view is never a configuration file, whatever its directory is called
+        $isView = str_ends_with($projectPath, '.blade.php');
+
         foreach ($paths as $excludePath) {
-            if (str_contains($filePath, $excludePath)) {
+            if ($isView && $excludePath === '/config/') {
+                continue;
+            }
+
+            if (str_contains($projectPath, $excludePath)) {
                 return true;
             }
         }
 
         return false;
-    }
-
-    /**
-     * Normalize exclude paths for different directory separators.
-     *
-     * @return array<int, string>
-     */
-    private function getNormalizedExcludePaths(): array
-    {
-        $paths = [];
-
-        foreach (self::EXCLUDE_PATHS as $path) {
-            $paths[] = $path;
-            $windowsPath = str_replace('/', '\\', $path);
-            if ($windowsPath !== $path) {
-                $paths[] = $windowsPath;
-            }
-        }
-
-        return array_values(array_unique($paths));
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ShieldCI\Tests\Unit\Analyzers\BestPractices;
 
 use Illuminate\Config\Repository;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\BestPractices\SilentFailureAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Enums\Severity;
@@ -3665,5 +3666,307 @@ PHP;
         $this->assertNotNull($broadIssue);
         $this->assertSame(Severity::Medium, $broadIssue->severity);
         $this->assertStringContainsString('include the exception variable', $broadIssue->recommendation);
+    }
+
+    /**
+     * @dataProvider whitelistedSegmentAncestorProvider
+     */
+    #[DataProvider('whitelistedSegmentAncestorProvider')]
+    public function test_reports_empty_catch_in_a_project_under_a_whitelisted_directory_name(string $ancestor): void
+    {
+        // whitelist_dirs describes the project's own layout, so a checkout that happens
+        // to sit below a directory of the same name is analyzed as usual.
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class UserService
+{
+    public function sync()
+    {
+        try {
+            $this->push();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory([$ancestor.'/shop/Services/UserService.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$ancestor.'/shop');
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertHasIssueContaining('Empty catch block', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function whitelistedSegmentAncestorProvider(): array
+    {
+        return [
+            'tests' => ['srv/tests'],
+            'database/factories' => ['srv/database/factories'],
+        ];
+    }
+
+    public function test_still_whitelists_tests_directories_inside_a_project_under_a_whitelisted_directory_name(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace Tests\Support;
+
+class FixtureHelpers
+{
+    public function reset()
+    {
+        try {
+            $this->truncate();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $base = 'srv/tests/shop';
+        $tempDir = $this->createTempDirectory([
+            $base.'/tests/Support/FixtureHelpers.php' => $code,
+            $base.'/modules/Billing/tests/FixtureHelpers.php' => $code,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_absolute_whitelist_dir_inside_the_base_path_is_honoured(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class LegacyImporter
+{
+    public function run()
+    {
+        try {
+            $this->import();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['p/legacy/LegacyImporter.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => [$tempDir.'/p/legacy']]);
+        $analyzer->setBasePath($tempDir.'/p');
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @dataProvider whitelistDirSpellingProvider
+     */
+    #[DataProvider('whitelistDirSpellingProvider')]
+    public function test_whitelist_dir_spellings_match_the_same_directory(string $entry): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class LegacyImporter
+{
+    public function run()
+    {
+        try {
+            $this->import();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['tests/LegacyImporter.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => [$entry]]);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function whitelistDirSpellingProvider(): array
+    {
+        return [
+            'leading slash' => ['/tests'],
+            'trailing slash' => ['tests/'],
+            'both slashes' => ['/tests/'],
+            'dot slash' => ['./tests'],
+            'backslash' => ['tests\\'],
+        ];
+    }
+
+    public function test_whitelist_dir_matches_whole_segments_only(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class LegacyImporter
+{
+    public function run()
+    {
+        try {
+            $this->import();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['app/contests/LegacyImporter.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => ['tests']]);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertHasIssueContaining('Empty catch block', $result);
+    }
+
+    public function test_empty_whitelist_dir_entry_whitelists_nothing(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class LegacyImporter
+{
+    public function run()
+    {
+        try {
+            $this->import();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['app/LegacyImporter.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => ['', '/', './']]);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertHasIssueContaining('Empty catch block', $result);
+    }
+
+    /**
+     * @dataProvider baseOrAncestorEntryProvider
+     */
+    #[DataProvider('baseOrAncestorEntryProvider')]
+    public function test_absolute_whitelist_dir_naming_the_base_path_or_an_ancestor_whitelists_the_project(string $entry): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App;
+
+class A
+{
+    public function run()
+    {
+        try {
+            $this->import();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['project/app/A.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => [$entry === '' ? $tempDir : $tempDir.'/'.$entry]]);
+        $analyzer->setBasePath($tempDir.'/project');
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function baseOrAncestorEntryProvider(): array
+    {
+        return [
+            'the base path' => ['project'],
+            'the base path with a trailing slash' => ['project/'],
+            'an ancestor of the base path' => [''],
+        ];
+    }
+
+    /**
+     * @dataProvider unrelatedAbsoluteEntryProvider
+     */
+    #[DataProvider('unrelatedAbsoluteEntryProvider')]
+    public function test_absolute_whitelist_dir_outside_the_base_path_whitelists_nothing(string $entry): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App;
+
+class A
+{
+    public function run()
+    {
+        try {
+            $this->import();
+        } catch (\Exception $e) {}
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['project/app/A.php' => $code]);
+
+        $analyzer = $this->createAnalyzer(['whitelist_dirs' => [$tempDir.'/'.$entry]]);
+        $analyzer->setBasePath($tempDir.'/project');
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertHasIssueContaining('Empty catch block', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unrelatedAbsoluteEntryProvider(): array
+    {
+        return [
+            'a sibling directory' => ['elsewhere'],
+            'a string prefix of the base path' => ['proj'],
+        ];
     }
 }

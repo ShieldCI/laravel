@@ -9749,4 +9749,44 @@ PHP);
             'resource in a loop body' => ["foreach (['media', 'covers'] as \$name) {\n    \$media = Route::resource(\$name, MediaController::class);\n    \$media->only(['index', 'show']);\n}"],
         ];
     }
+
+    public function test_app_files_of_a_project_under_a_routes_directory_are_not_route_files(): void
+    {
+        // Only the project's own routes/ directory holds route files, so a checkout that
+        // happens to sit below a routes directory gives nothing to analyze here.
+        $tempDir = $this->createTempDirectory([
+            'srv/routes/shop/app/Services/Foo.php' => "<?php\n\nnamespace App\\Services;\n\nclass Foo\n{\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/routes/shop');
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertSkipped($result);
+    }
+
+    public function test_still_reads_routes_web_php_of_a_project_under_a_routes_directory(): void
+    {
+        $routes = <<<'PHP'
+<?php
+
+use App\Http\Middleware\VerifyCsrfToken;
+
+Route::post('/orders/notify', OrderNotifyController::class)
+    ->withoutMiddleware(VerifyCsrfToken::class);
+PHP;
+
+        $tempDir = $this->createTempDirectory(['srv/routes/shop/routes/web.php' => $routes]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/srv/routes/shop');
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('POST route excludes the CSRF middleware', $result);
+    }
 }

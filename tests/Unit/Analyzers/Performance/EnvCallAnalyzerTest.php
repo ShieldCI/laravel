@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\Performance;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\Performance\EnvCallAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
@@ -174,9 +175,11 @@ PHP;
                 return $this->shouldExcludeEnvFile($path);
             }
         };
+        $analyzer->setBasePath('C:\\project');
 
         $this->assertTrue($analyzer->shouldExclude('C:\\project\\config\\app.php'));
         $this->assertTrue($analyzer->shouldExclude('C:\\project\\tests\\Feature\\Example.php'));
+        $this->assertFalse($analyzer->shouldExclude('C:\\project\\app\\Services\\Billing.php'));
     }
 
     // Critical Untested Cases
@@ -1122,5 +1125,141 @@ PHP;
 
         $this->assertArrayHasKey($expected, $byPath, 'The unparseable file must be recorded on the shared parser.');
         $this->assertSame(ParseFailureCause::SyntaxError, $byPath[$expected]->cause);
+    }
+
+    /**
+     * @dataProvider excludedSegmentAncestorProvider
+     */
+    #[DataProvider('excludedSegmentAncestorProvider')]
+    public function test_reports_env_calls_in_a_project_under_an_excluded_segment_directory(string $ancestor): void
+    {
+        // The config/ and tests/ exclusions describe the project's own layout, so a
+        // checkout that happens to sit below such a directory is scanned as usual.
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class Billing
+{
+    public function key()
+    {
+        return env('STRIPE_KEY');
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory([$ancestor.'/shop/app/Services/Billing.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$ancestor.'/shop');
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('env()', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function excludedSegmentAncestorProvider(): array
+    {
+        return [
+            'config' => ['srv/config'],
+            'tests' => ['srv/tests'],
+            'Tests' => ['srv/Tests'],
+        ];
+    }
+
+    public function test_still_excludes_config_and_tests_directories_inside_a_project_under_an_excluded_segment_directory(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+return [
+    'key' => env('STRIPE_KEY'),
+];
+PHP;
+
+        $base = 'srv/config/shop';
+        $tempDir = $this->createTempDirectory([
+            $base.'/app/Modules/Billing/config/billing.php' => $code,
+            $base.'/app/Modules/Billing/tests/BillingHelper.php' => $code,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_reports_env_calls_in_a_view_directory_named_config(): void
+    {
+        // A Blade view is never a configuration file, whatever its directory is called.
+        $tempDir = $this->createTempDirectory([
+            'resources/views/config/index.blade.php' => "<h1><?php echo env('APP_NAME'); ?></h1>\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('env()', $result);
+    }
+
+    public function test_still_excludes_views_in_a_tests_directory(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/views/tests/index.blade.php' => "<h1><?php echo env('APP_NAME'); ?></h1>\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_file_type_is_read_from_the_project_relative_path(): void
+    {
+        // A checkout under a routes directory does not make every file a route file.
+        $code = <<<'PHP'
+<?php
+
+namespace App\Support;
+
+class Keys
+{
+    public function stripe()
+    {
+        return env('STRIPE_KEY');
+    }
+}
+PHP;
+
+        $base = 'srv/routes/shop';
+        $tempDir = $this->createTempDirectory([
+            $base.'/app/Support/Keys.php' => $code,
+            $base.'/app/Services/Billing.php' => str_replace(['App\Support', 'class Keys'], ['App\Services', 'class Billing'], $code),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+
+        $result = $analyzer->analyze();
+
+        $types = [];
+        foreach ($result->getIssues() as $issue) {
+            $types[basename((string) $issue->location?->file)] = $issue->metadata['file_type'] ?? null;
+        }
+        ksort($types);
+
+        $this->assertSame(['Billing.php' => 'service', 'Keys.php' => 'application'], $types);
     }
 }

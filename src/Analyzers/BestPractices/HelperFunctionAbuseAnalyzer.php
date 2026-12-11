@@ -16,6 +16,7 @@ use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
+use ShieldCI\Concerns\MatchesProjectPaths;
 
 /**
  * Detects excessive use of Laravel helper functions.
@@ -51,6 +52,8 @@ use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
  */
 class HelperFunctionAbuseAnalyzer extends AbstractFileAnalyzer
 {
+    use MatchesProjectPaths;
+
     public const DEFAULT_THRESHOLD = 5;
 
     /**
@@ -271,13 +274,8 @@ class HelperFunctionAbuseAnalyzer extends AbstractFileAnalyzer
      */
     private function isWhitelistedDirectory(string $file): bool
     {
-        $normalizedFile = str_replace('\\', '/', $file);
-
         foreach ($this->whitelistDirs as $dir) {
-            $normalizedDir = trim(str_replace('\\', '/', $dir), '/');
-
-            // Match complete path segments: /tests/ or starts with tests/ or ends with /tests
-            if (preg_match('#(?:^|/)'.preg_quote($normalizedDir, '#').'(?:/|$)#', $normalizedFile)) {
+            if ($this->isInProjectDirectory($file, $dir)) {
                 return true;
             }
         }

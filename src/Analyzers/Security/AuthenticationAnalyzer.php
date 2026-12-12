@@ -20,6 +20,7 @@ use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\Concerns\DetectsLaravelVersion;
+use ShieldCI\Concerns\MatchesProjectPaths;
 use ShieldCI\Concerns\ReadsMiddlewareConfigurator;
 use ShieldCI\Concerns\ResolvesClassNames;
 use ShieldCI\Support\BootstrapRouteParser;
@@ -38,6 +39,7 @@ use ShieldCI\Support\ClassHierarchyIndex;
 class AuthenticationAnalyzer extends AbstractFileAnalyzer
 {
     use DetectsLaravelVersion;
+    use MatchesProjectPaths;
     use ReadsMiddlewareConfigurator;
     use ResolvesClassNames;
 
@@ -5352,7 +5354,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $files = [];
 
         foreach ($this->getPhpFiles() as $file) {
-            if (str_contains($file, '/Requests/') || str_ends_with($file, 'Request.php')) {
+            if (str_contains($this->projectPath($file), '/Requests/') || str_ends_with($file, 'Request.php')) {
                 $files[] = $file;
             }
         }
@@ -7016,7 +7018,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $files = [];
 
         foreach ($this->getPhpFiles() as $file) {
-            if (str_contains($file, '/Controllers/') || str_ends_with($file, 'Controller.php')) {
+            if (str_contains($this->projectPath($file), '/Controllers/') || str_ends_with($file, 'Controller.php')) {
                 $files[] = $file;
             }
         }

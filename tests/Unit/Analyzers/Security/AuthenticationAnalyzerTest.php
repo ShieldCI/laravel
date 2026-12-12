@@ -14976,4 +14976,168 @@ PHP;
 
         return $analyzer->analyze();
     }
+
+    // ==========================================
+    // Directories Above the Base Path
+    // ==========================================
+
+    /**
+     * @dataProvider layoutNamedParentProvider
+     */
+    #[DataProvider('layoutNamedParentProvider')]
+    public function test_a_parent_directory_named_like_a_layout_directory_marks_no_project_file(string $parent, string $unexpected): void
+    {
+        $neutral = $this->issueMessages($this->analyzeUnderParent('srv/web/shop', $this->outsideLayoutFiles()));
+        $named = $this->issueMessages($this->analyzeUnderParent($parent, $this->outsideLayoutFiles()));
+
+        $this->assertSame([], array_values(array_filter($neutral, fn (string $message) => str_contains($message, $unexpected))));
+        $this->assertSame($neutral, $named);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function layoutNamedParentProvider(): array
+    {
+        return [
+            'a parent named Controllers does not make a service a controller' => ['srv/Controllers/shop', 'TileStore::destroy()'],
+            'a parent named Requests does not make a form class a form request' => ['srv/Requests/shop', 'PruneTilesInput'],
+        ];
+    }
+
+    /**
+     * @dataProvider anyParentProvider
+     */
+    #[DataProvider('anyParentProvider')]
+    public function test_project_controllers_and_form_requests_are_read_under_any_parent(string $parent): void
+    {
+        $messages = $this->issueMessages($this->analyzeUnderParent($parent, [
+            'app/Http/Controllers/QuarryActions.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Http\Requests\SealQuarryForm;
+
+class QuarryActions extends Controller
+{
+    public function destroy(SealQuarryForm $request, int $id): void
+    {
+    }
+}
+PHP,
+            'app/Http/Requests/SealQuarryForm.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class SealQuarryForm extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    public function rules(): array
+    {
+        return ['id' => 'required|integer'];
+    }
+}
+PHP,
+        ]));
+
+        $this->assertNotSame([], array_filter($messages, fn (string $message) => str_contains($message, 'QuarryActions::destroy()')));
+        $this->assertContains('SealQuarryForm::authorize() returns true without authorization checks', $messages);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function anyParentProvider(): array
+    {
+        return [
+            'a neutral parent' => ['srv/web/shop'],
+            'a parent named Controllers' => ['srv/Controllers/shop'],
+            'a parent named Requests' => ['srv/Requests/shop'],
+        ];
+    }
+
+    /**
+     * A service with an unguarded destroy() and a FormRequest subclass named and placed
+     * outside the controller and form request layout, taken by a controller action.
+     *
+     * @return array<string, string>
+     */
+    private function outsideLayoutFiles(): array
+    {
+        return [
+            'app/Services/TileStore.php' => <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class TileStore
+{
+    public function destroy(int $id): void
+    {
+    }
+}
+PHP,
+            'app/Forms/PruneTilesInput.php' => <<<'PHP'
+<?php
+
+namespace App\Forms;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class PruneTilesInput extends FormRequest
+{
+    public function authorize(): bool
+    {
+        return true;
+    }
+
+    public function rules(): array
+    {
+        return ['id' => 'required|integer'];
+    }
+}
+PHP,
+            'app/Http/Controllers/TileController.php' => <<<'PHP'
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Forms\PruneTilesInput;
+
+class TileController extends Controller
+{
+    public function destroy(PruneTilesInput $request): void
+    {
+    }
+}
+PHP,
+        ];
+    }
+
+    /**
+     * Analyze $files as the app/ of a project placed at $parent inside a temporary directory.
+     *
+     * @param  array<string, string>  $files
+     */
+    private function analyzeUnderParent(string $parent, array $files): ResultInterface
+    {
+        $placed = [];
+        foreach ($files as $path => $content) {
+            $placed[$parent.'/'.$path] = $content;
+        }
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($this->createTempDirectory($placed).'/'.$parent);
+        $analyzer->setPaths(['app']);
+
+        return $analyzer->analyze();
+    }
 }

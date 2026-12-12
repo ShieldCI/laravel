@@ -39,6 +39,22 @@ class VendorClassLocatorTest extends AnalyzerTestCase
         $this->assertSame('ApiResource', $found[0]->extends?->toString());
     }
 
+    public function test_skips_package_entries_it_cannot_use_and_prefixes_that_do_not_match(): void
+    {
+        $found = $this->locator([
+            'vendor/composer/installed.json' => '{"packages": ['
+                .'"not-a-package", '
+                .'{"autoload": {"psr-4": {"Acme\\\\Payments\\\\": "src/"}}}, '
+                .'{"name": "other/billing", "install-path": "../other/billing", "autoload": {"psr-4": {"Other\\\\Billing\\\\": "src/"}}}, '
+                .'{"name": "acme/payments", "install-path": "../acme/payments", "autoload": {"psr-4": {"Acme\\\\Payments\\\\": "src/"}}}'
+                .']}',
+            'vendor/acme/payments/src/Customer.php' => self::CUSTOMER,
+        ])->findClass('Acme\\Payments\\Customer');
+
+        $this->assertNotNull($found);
+        $this->assertSame('Customer', $found[0]->name?->toString());
+    }
+
     public function test_reads_composer_1_list_and_defaults_the_install_path_to_the_package_name(): void
     {
         $found = $this->locator([

@@ -2670,6 +2670,136 @@ PHP;
         $this->assertHasIssueContaining('Unsafe Auth::user() usage without null check', $result);
     }
 
+    /**
+     * The lines an Unsafe ... usage finding is raised at for a controller whose show() body is
+     * $body, a method no route reaches.
+     *
+     * @return list<string>
+     */
+    private function unsafeAuthLines(string $body): array
+    {
+        $controller = "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Illuminate\\Http\\Request;\nuse Illuminate\\Support\\Facades\\Auth;\nuse Illuminate\\Support\\Facades\\Log;\n\nclass BadgeController extends Controller\n{\n    public function show(Request \$request)\n    {\n{$body}\n    }\n}\n";
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($this->createTempDirectory([
+            'app/Http/Controllers/BadgeController.php' => $controller,
+            'routes/web.php' => '<?php',
+        ]));
+        $analyzer->setPaths(['app']);
+
+        $found = [];
+        foreach ($analyzer->analyze()->getIssues() as $issue) {
+            if (str_starts_with($issue->message, 'Unsafe ')) {
+                $found[] = $issue->message.' @'.$issue->location?->line;
+            }
+        }
+
+        return $found;
+    }
+
+    /** @return array<string, array{string}> */
+    public static function authUserInCommentsProvider(): array
+    {
+        return [
+            'a line comment' => ["        // Earlier: return Auth::user()->name;\n        return 1;"],
+            'a hash comment' => ["        # auth()->user()->email was read here\n        return 1;"],
+            'a block comment' => ["        /* \$request->user()->id is not read */\n        return 1;"],
+            'a docblock across lines' => ["        /**\n         * Auth::user()->name\n         * auth()->user()->name\n         */\n        return 1;"],
+            'a comment after code' => ['        return 1; // Auth::user()->name'],
+        ];
+    }
+
+    /**
+     * @dataProvider authUserInCommentsProvider
+     */
+    #[DataProvider('authUserInCommentsProvider')]
+    public function test_auth_user_access_in_a_comment_is_not_reported(string $body): void
+    {
+        $this->assertSame([], $this->unsafeAuthLines($body));
+    }
+
+    public function test_a_null_check_in_a_comment_does_not_cover_an_access(): void
+    {
+        $this->assertSame(['Unsafe Auth::user() usage without null check @14'], $this->unsafeAuthLines("        // if (Auth::check()) was removed\n        return Auth::user()->name;"));
+    }
+
+    /** @return array<string, array{string, list<string>}> */
+    public static function authUserInBladeProvider(): array
+    {
+        return [
+            'an apostrophe before the access' => ["<nav>\n  <p>Don't leave</p>\n  <span>{{ Auth::user()->name }}</span>\n</nav>\n", ['Unsafe Auth::user() usage without null check @3']],
+            'a link before the access' => ["<nav>\n  <a href=\"https://example.test\">Home</a>\n  <span>{{ Auth::user()->name }}</span>\n</nav>\n", ['Unsafe Auth::user() usage without null check @3']],
+            'a php block before the access' => ["<?php \$x = 1; ?>\n<nav>\n  <span>{{ Auth::user()->name }}</span>\n</nav>\n", ['Unsafe Auth::user() usage without null check @3']],
+            'a Blade comment' => ["<nav>\n  {{-- {{ Auth::user()->name }} was shown here --}}\n  <span>Guest</span>\n</nav>\n", []],
+            'a Blade comment across lines' => ["<nav>\n  {{--\n  {{ auth()->user()->name }}\n  --}}\n  <span>{{ Auth::user()->email }}</span>\n</nav>\n", ['Unsafe Auth::user() usage without null check @5']],
+        ];
+    }
+
+    /**
+     * A Blade view is read as written, but for its Blade comments: it is not PHP.
+     *
+     * @param  list<string>  $expected
+     *
+     * @dataProvider authUserInBladeProvider
+     */
+    #[DataProvider('authUserInBladeProvider')]
+    public function test_auth_user_access_in_a_blade_view(string $view, array $expected): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($this->createTempDirectory([
+            'resources/views/nav.blade.php' => $view,
+            'routes/web.php' => '<?php',
+        ]));
+        $analyzer->setPaths(['resources/views']);
+
+        $found = [];
+        foreach ($analyzer->analyze()->getIssues() as $issue) {
+            if (str_starts_with($issue->message, 'Unsafe ')) {
+                $found[] = $issue->message.' @'.$issue->location?->line;
+            }
+        }
+
+        $this->assertSame($expected, $found);
+    }
+
+    public function test_auth_user_access_before_a_comment_naming_it_is_reported(): void
+    {
+        $this->assertSame(['Unsafe Auth::user() usage without null check @13'], $this->unsafeAuthLines('        return Auth::user()->name; // Auth::user()->email'));
+    }
+
+    /** @return array<string, array{string}> */
+    public static function authUserOnAStringLineProvider(): array
+    {
+        return [
+            'a fallback string' => ["        return Auth::user()->name ?? 'Guest';"],
+            'deep inside an auth check' => ["        if (Auth::check()) {\n            \$count = 1;\n            \$count++;\n            \$count++;\n            Log::info('seen', ['name' => Auth::user()->name]);\n        }\n\n        return 1;"],
+        ];
+    }
+
+    /**
+     * A line holding a string is not read, as on master.
+     *
+     * @dataProvider authUserOnAStringLineProvider
+     */
+    #[DataProvider('authUserOnAStringLineProvider')]
+    public function test_auth_user_access_on_a_string_line_is_not_reported(string $body): void
+    {
+        $this->assertSame([], $this->unsafeAuthLines($body));
+    }
+
+    public function test_request_user_in_an_authenticated_route_closure_on_a_string_line_is_not_reported(): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($this->createTempDirectory([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Http\\Request;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('/profile', function (Request \$request) {\n    return response()->json(['name' => \$request->user()->name]);\n})->middleware('auth:sanctum');\n",
+        ]));
+        $analyzer->setPaths(['routes']);
+
+        $unsafe = array_filter($analyzer->analyze()->getIssues(), fn ($issue): bool => str_starts_with($issue->message, 'Unsafe '));
+
+        $this->assertSame([], array_values($unsafe));
+    }
+
     public function test_passes_with_auth_check_before_usage(): void
     {
         $controller = <<<'PHP'
@@ -14242,18 +14372,18 @@ PHP;
     public static function exclusionInARegisteredRouteFileProvider(): array
     {
         $both = ['POST closure route without authentication middleware', 'POST closure route without authentication middleware'];
-        // The route excluding auth opts out of it, and only the other is reported
-        $other = ['POST closure route without authentication middleware'];
+        // The route excluding a group holding auth loses it, and only that route is reported
+        $one = ['POST closure route without authentication middleware'];
 
         return [
             'on a route, of an unrelated alias' => ["->withoutMiddleware('throttle:ledger')", []],
             'on a route, of an unrelated list and class' => ["->withoutMiddleware(['throttle:ledger', \\Illuminate\\Foundation\\Http\\Middleware\\ValidateCsrfToken::class])", []],
             'on a route, of a group without auth' => ["->withoutMiddleware('quiet')", $both],
-            'on a route, of auth' => ["->withoutMiddleware('auth')", $other],
-            // Accepted conservative limitation, as master: throttle:ledger excluded beside auth may be a group
-            'on a route, of a guarded auth' => ["->withoutMiddleware(['throttle:ledger', 'auth:web'])", $other],
-            'on a route, of the Authenticate class' => ['->withoutMiddleware(\\Illuminate\\Auth\\Middleware\\Authenticate::class)', $other],
-            'on a route, of a group holding auth' => ["->withoutMiddleware('crew')", $both],
+            // The route excluding auth opts out of it, and the other keeps the registration's (#848)
+            'on a route, of auth' => ["->withoutMiddleware('auth')", []],
+            'on a route, of a guarded auth' => ["->withoutMiddleware(['throttle:ledger', 'auth:web'])", []],
+            'on a route, of the Authenticate class' => ['->withoutMiddleware(\\Illuminate\\Auth\\Middleware\\Authenticate::class)', []],
+            'on a route, of a group holding auth' => ["->withoutMiddleware('crew')", $one],
             'on a route, of a variable' => ['->withoutMiddleware($excluded)', $both],
             'on a route, of a config value' => ["->withoutMiddleware(config('ledger.excluded'))", $both],
             'on a route, of a concatenated name' => ["->withoutMiddleware('thro'.'ttle')", $both],
@@ -14263,8 +14393,9 @@ PHP;
 
     /**
      * A route file registered under auth keeps it beside an exclusion that provably leaves
-     * auth in place, for the route it applies to and the rest of the file; an exclusion that
-     * may take auth out, or one it cannot read, withholds it from both.
+     * auth in place, for the route it applies to and the rest of the file; a literal one on a
+     * route that takes auth out withholds it from that route alone (#848), and one that may
+     * name a group, or one it cannot read, withholds it from both.
      *
      * @dataProvider exclusionInARegisteredRouteFileProvider
      *
@@ -14580,7 +14711,8 @@ PHP;
         return [
             'of an unrelated alias' => ["->withoutMiddleware('throttle:api')", true],
             'of the group holding auth' => ["->withoutMiddleware('crew')", false],
-            'of auth' => ["->withoutMiddleware('auth')", false],
+            // The route opts out of auth, and the other keeps the registration's (#848)
+            'of auth' => ["->withoutMiddleware('auth')", true],
         ];
     }
 
@@ -14816,7 +14948,8 @@ PHP;
             'verified' => ['', 'verified', [], true],
             'throttle, which the app aliases to an Authenticate class' => ["\$middleware->alias(['throttle' => \\App\\Http\\Middleware\\Authenticate::class]);", 'throttle', $authenticate, false],
             'throttle, which the app also defines as a group' => ["\$middleware->group('throttle', ['web']);", 'throttle', [], false],
-            'auth.basic' => ['', 'auth.basic', [], false],
+            // The route opts out of auth, and the other keeps the registration's (#848)
+            'auth.basic' => ['', 'auth.basic', [], true],
         ];
     }
 

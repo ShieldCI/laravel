@@ -20,6 +20,7 @@ use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\AnalyzersCore\ValueObjects\Location;
 use ShieldCI\Concerns\DetectsLaravelVersion;
+use ShieldCI\Concerns\MatchesProjectPaths;
 use ShieldCI\Concerns\TracksImportedNames;
 use ShieldCI\Support\ClassHierarchyIndex;
 use ShieldCI\Support\EloquentModelDetector;
@@ -46,7 +47,7 @@ use ShieldCI\Support\ModelCastResolver;
  */
 class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
 {
-    use DetectsLaravelVersion, TracksImportedNames;
+    use DetectsLaravelVersion, MatchesProjectPaths, TracksImportedNames;
 
     /**
      * Hashing configuration is environment-specific, not applicable in CI.
@@ -5403,11 +5404,11 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
     private function checkPasswordValidationRules(array &$issues): void
     {
         foreach ($this->getPhpFiles() as $file) {
-            if (! str_contains($file, '/Requests/') && ! str_contains($file, '/Controllers/')) {
+            if (! $this->isRequestOrControllerFile($file)) {
                 continue;
             }
 
-            if (str_contains($file, '/vendor/') || str_contains($file, '/tests/') || str_contains($file, '/Tests/')) {
+            if ($this->isVendorOrTestFile($file)) {
                 continue;
             }
 
@@ -5757,7 +5758,7 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         }
 
         foreach ($this->getPhpFiles() as $file) {
-            if (str_contains($file, '/vendor/') || str_contains($file, '/tests/') || str_contains($file, '/Tests/')) {
+            if ($this->isVendorOrTestFile($file)) {
                 continue;
             }
 
@@ -5776,7 +5777,7 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
             }
 
             // Check for password in validation rules (in Requests/ or Controllers/)
-            if (str_contains($file, '/Requests/') || str_contains($file, '/Controllers/')) {
+            if ($this->isRequestOrControllerFile($file)) {
                 /** @var array<Node\Expr\ArrayItem> $arrayItems */
                 $arrayItems = $this->parser->findNodes($ast, Node\Expr\ArrayItem::class);
 
@@ -5853,19 +5854,42 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
             $this->buildPath('bootstrap', 'app.php'),
         ];
 
-        $providersDir = $this->buildPath('app', 'Providers');
-        if (is_dir($providersDir)) {
-            $files = glob($providersDir.'/*.php');
-            if (is_array($files)) {
-                foreach ($files as $file) {
-                    if (! in_array($file, $paths, true)) {
-                        $paths[] = $file;
-                    }
-                }
+        foreach ($this->phpFilesIn($this->buildPath('app', 'Providers')) as $file) {
+            if (! in_array($file, $paths, true)) {
+                $paths[] = $file;
             }
         }
 
         return $paths;
+    }
+
+    /**
+     * The .php files directly inside a directory, sorted as glob() sorts them.
+     *
+     * Listed rather than globbed: the directory sits under the base path, and a base path
+     * holding glob metacharacters such as brackets would make a pattern match nothing.
+     *
+     * @return array<int, string>
+     */
+    private function phpFilesIn(string $directory): array
+    {
+        $names = is_dir($directory) ? @scandir($directory) : false;
+
+        if ($names === false) {
+            return [];
+        }
+
+        $files = [];
+        foreach ($names as $name) {
+            $path = $directory.'/'.$name;
+
+            // glob('*.php') skips dot files, so this does too.
+            if (! str_starts_with($name, '.') && str_ends_with($name, '.php') && is_file($path)) {
+                $files[] = $path;
+            }
+        }
+
+        return $files;
     }
 
     /**
@@ -5905,9 +5929,7 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
      */
     private function hasSiblingWithPasswordDehydration(string $file): bool
     {
-        $siblings = glob(dirname($file).'/*.php') ?: [];
-
-        foreach ($siblings as $sibling) {
+        foreach ($this->phpFilesIn(dirname($file)) as $sibling) {
             if ($sibling === $file) {
                 continue;
             }
@@ -5988,11 +6010,11 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
      */
     private function shouldSkipFileForCodeScan(string $file, array $config): bool
     {
-        if (str_contains($file, '/vendor/') ||
-            str_contains($file, '/tests/') ||
-            str_contains($file, '/Tests/') ||
-            str_contains($file, '/database/seeders/') ||
-            str_contains($file, '/database/factories/')) {
+        $projectPath = $this->projectPath($file);
+
+        if ($this->isVendorOrTestFile($file) ||
+            str_contains($projectPath, '/database/seeders/') ||
+            str_contains($projectPath, '/database/factories/')) {
             return true;
         }
 
@@ -6004,6 +6026,29 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         }
 
         return false;
+    }
+
+    /**
+     * Does the file sit in the project's vendor or tests directory? Matched against the
+     * path inside the project, so a checkout below such a directory is still scanned.
+     */
+    private function isVendorOrTestFile(string $file): bool
+    {
+        $projectPath = $this->projectPath($file);
+
+        return str_contains($projectPath, '/vendor/')
+            || str_contains($projectPath, '/tests/')
+            || str_contains($projectPath, '/Tests/');
+    }
+
+    /**
+     * Does the file sit in one of the project's Requests or Controllers directories?
+     */
+    private function isRequestOrControllerFile(string $file): bool
+    {
+        $projectPath = $this->projectPath($file);
+
+        return str_contains($projectPath, '/Requests/') || str_contains($projectPath, '/Controllers/');
     }
 
     private function getLineContent(string $file, int $lineNumber): ?string
@@ -6052,7 +6097,7 @@ class PasswordSecurityAnalyzer extends AbstractFileAnalyzer
         $hasRehash = false;
 
         foreach ($this->getPhpFiles() as $file) {
-            if (str_contains($file, '/vendor/') || str_contains($file, '/tests/') || str_contains($file, '/Tests/')) {
+            if ($this->isVendorOrTestFile($file)) {
                 continue;
             }
 

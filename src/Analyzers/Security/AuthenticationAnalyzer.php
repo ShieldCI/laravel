@@ -933,6 +933,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         // router in group callbacks and on the file's own $router, and whether the load needs
         // the loading file registered
         $running = [];
+        // The same loads as the loading file's key, the loaded one's and the prefix the groups
+        // enclosing the load give, null when one cannot be read
+        $prefixLoads = [];
         $providers = array_fill_keys(array_diff($listed, array_keys($walked)), true);
         $analyzed = [];
         foreach ($this->getPhpFiles() as $file) {
@@ -991,6 +994,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                     if (($found[$kind][$signature] ?? 0) > 0) {
                         $found[$kind][$signature]--;
                         $running[] = [$this->routeFileKey($source), $this->routeFileKey($load['file']), $sourceReader, $load['calls'], $found['routers'], $found['fileRouters'], $needsLoader];
+                        $prefixLoads[] = [$this->routeFileKey($source), $this->routeFileKey($load['file']), $this->composeGroupPrefixes($sourceRouteParser, $load['calls'], '')];
 
                         continue 2;
                     }
@@ -1026,7 +1030,73 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
         }
 
+        // The loaded files take the prefixes of those loads too, where they take their middleware.
+        // Their routes are served at each URL those loads give, unprefixed ones included, beside
+        // any their own registrations may give, so each of them must be public for a route to be
+        $prefixes = [];
+        $memo = [];
+        foreach (array_unique(array_column($prefixLoads, 1)) as $key) {
+            $prefixes[$key] = $this->groupLoadPrefixes($prefixLoads, $key, [], $memo)[0];
+        }
+        foreach ($prefixes as $key => $list) {
+            if ($list !== []) {
+                $this->routeFileBasePrefixes[$key] = ['prefixes' => array_values(array_unique([...$this->routeFileBasePrefixes[$key]['prefixes'] ?? [], ...$list])), 'required' => true];
+            }
+        }
+
         return $map;
+    }
+
+    /**
+     * The prefixes a route file other route files load is served under: those its own
+     * registrations that provably run give it (see {@see self::resolveRouteFileBasePrefixes()}),
+     * and for each such load, each prefix of the loading file, read the same way, with the
+     * prefix of the groups enclosing the load appended, as RouteGroup::formatPrefix() appends
+     * them, one that cannot be read appending none. A loading file given none that way, such as
+     * one only the routes/api.php convention gives a prefix, is served under none; a load
+     * back into a file being read, which require_once skips, adds none. Empty when the file
+     * is given none. A file's are read once, unless reading them skipped such a load back,
+     * as they then depend on where the read started (see {@see self::groupLoadMiddleware()}).
+     *
+     * @param  list<array{string, string, string|null}>  $prefixLoads  The loading file, the loaded one, and the prefix the groups enclosing the load give
+     * @param  list<string>  $reading  The files whose prefixes are being read
+     * @param  array<string, list<string>>  $memo  The prefixes read once, by file
+     * @return array{list<string>, bool} The prefixes, and whether reading them skipped a load back
+     */
+    private function groupLoadPrefixes(array $prefixLoads, string $key, array $reading, array &$memo): array
+    {
+        if (isset($memo[$key])) {
+            return [$memo[$key], false];
+        }
+
+        $own = $this->routeFileBasePrefixes[$key] ?? null;
+        $found = $own !== null && $own['required'] ? $own['prefixes'] : [];
+        $skipped = false;
+        $reading[] = $key;
+        foreach ($prefixLoads as [$from, $to, $prefix]) {
+            if ($to !== $key) {
+                continue;
+            }
+            // A prefix that cannot be read is read as none, as an inline group's is, so the
+            // route must still be public at every URL the other loads give
+            $prefix ??= '';
+            if (in_array($from, $reading, true)) {
+                $skipped = true;
+
+                continue;
+            }
+            [$outers, $outerSkipped] = $this->groupLoadPrefixes($prefixLoads, $from, $reading, $memo);
+            $skipped = $skipped || $outerSkipped;
+            foreach ($outers ?: [''] as $outer) {
+                $found[] = trim(trim($outer, '/').'/'.$prefix, '/');
+            }
+        }
+        $found = array_values(array_unique($found));
+        if (! $skipped) {
+            $memo[$key] = $found;
+        }
+
+        return [$found, $skipped];
     }
 
     /**
@@ -4172,8 +4242,10 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             // The group's guest middleware less what it and the groups around it exclude
             if (! $hasAuth && $this->retainedGuestMiddleware(array_values(array_diff($group['middleware'], $group['removed'])), $group['removed']) === []) {
                 // Skip when every route inside this group is explicitly public (the user has
-                // opted these URIs out via the public_routes config) or carries auth of its own.
-                if ($this->groupLeavesNoRouteOpen($group, $visitor->getCollectedRoutes(), $base)) {
+                // opted these URIs out via the public_routes config) or carries auth of its own,
+                // inside its braces or in the route files it loads
+                if ($this->groupLeavesNoRouteOpen($group, $visitor->getCollectedRoutes(), $base)
+                    || $this->groupLoadsNoOpenRoute($group, $ast, $file)) {
                     continue;
                 }
 
@@ -4324,6 +4396,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         $read = 0;
         $excluded = [];
+        $scoped = $this->routeScopedExclusions($ast);
         foreach ($this->parser->findNodes($ast, Node\Expr\CallLike::class) as $call) {
             if (! ($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall || $call instanceof Node\Expr\StaticCall)
                 || ! $call->name instanceof Node\Identifier || $call->name->toLowerString() !== 'withoutmiddleware') {
@@ -4342,6 +4415,12 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 return false;
             }
             $read++;
+            // One the visitor attaches to the routes it covers, whose names alone withhold the
+            // registration from each of them (see self::visitRouteFile()), takes the
+            // registration's auth from those routes only
+            if (isset($scoped[spl_object_id($call)]) && $this->removesAuthInAnyForm($names) && ! $this->authSurvivesEveryLoad($loads, $names)) {
+                continue;
+            }
             array_push($excluded, ...$names);
         }
         $resourceOptions = $this->resourceOptionItems($ast);
@@ -4360,6 +4439,10 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 return false;
             }
             $read++;
+            // As a withoutMiddleware() call the visitor attaches to its route alone
+            if (isset($scoped[spl_object_id($item)]) && $this->removesAuthInAnyForm($names) && ! $this->authSurvivesEveryLoad($loads, $names)) {
+                continue;
+            }
             array_push($excluded, ...$names);
         }
         if ($read !== $named || ($this->removesAuthInAnyForm($excluded) && ! $this->authSurvivesEveryLoad($loads, $excluded))) {
@@ -4391,6 +4474,85 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         return $this->isRouteMiddlewareAuthenticated($base, $excluded)
             && ($classes === [] || $this->isRouteMiddlewareAuthenticated($aliases, $excluded));
+    }
+
+    /**
+     * The withoutMiddleware() calls of a route file whose exclusions the visitor attaches to
+     * every route they cover, and the 'excluded_middleware' items of the action arrays the
+     * route registrations among them are given in place, by spl_object_id(): each in a chain
+     * on the Route facade (see
+     * {@see self::onRouteFacade()}) that is a statement of its own and either registers a
+     * route, which the exclusion covers alone, starts at a Route::resource() or apiResource()
+     * given only its name and controller and chained with no per-action middleware, options
+     * or other unread calls, whose routes it covers, or ends in a group() given a closure or arrow
+     * function literal, whose routes the visitor reads with the group's exclusions. One on a
+     * group given its routes any other way, such as a variable or a file's path, may cover
+     * routes the visitor does not attach it to, and so may one in a file declaring a function
+     * or class, or holding a closure that registers routes outside a group() call (see
+     * {@see self::registersRoutesThroughOtherCalls()}), which none is then.
+     *
+     * @param  array<Node>  $ast
+     * @return array<int, true>
+     */
+    private function routeScopedExclusions(array $ast): array
+    {
+        // A function, class or closure held anywhere may register routes the visitor reads
+        // outside the group that runs them
+        if ($this->parser->findNodes($ast, Node\Stmt\Function_::class) !== [] || $this->parser->findNodes($ast, Node\Stmt\ClassLike::class) !== []
+            || $this->registersRoutesThroughOtherCalls($ast, unpassed: true)) {
+            return [];
+        }
+        $scoped = [];
+        foreach ($this->parser->findNodes($ast, Node\Stmt\Expression::class) as $statement) {
+            $expr = $statement instanceof Node\Stmt\Expression ? $statement->expr : null;
+            if (! ($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\StaticCall)) {
+                continue;
+            }
+            $calls = [];
+            for ($call = $expr; $call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\StaticCall; $call = $call instanceof Node\Expr\MethodCall ? $call->var : null) {
+                $calls[] = $call;
+            }
+            $names = array_map(fn (Node\Expr\MethodCall|Node\Expr\StaticCall $call): string => $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '', $calls);
+            // Route::resource() or apiResource() given its name and controller alone, chained
+            // only with calls that leave each action's middleware alike: its exclusions apply
+            // to each route it registers
+            $root = end($calls);
+            if ($root instanceof Node\Expr\StaticCall && $this->isRouteFacadeCall($root) && in_array(end($names), ['resource', 'apiresource'], true)
+                && ! $root->isFirstClassCallable() && count($root->args) === 2
+                && array_diff(array_slice($names, 0, -1), ['withoutmiddleware', 'middleware', 'only', 'except', 'names', 'name', 'parameters', 'parameter', 'shallow', 'scoped', 'missing', 'withtrashed']) === []) {
+                foreach ($calls as $index => $call) {
+                    if ($names[$index] === 'withoutmiddleware') {
+                        $scoped[spl_object_id($call)] = true;
+                    }
+                }
+
+                continue;
+            }
+            if (! $this->onRouteFacade($expr)) {
+                continue;
+            }
+            $routes = $expr->isFirstClassCallable() ? null : ($expr->getArgs()[0] ?? null)?->value;
+            $groupsLiteral = $names[0] === 'group' && count($expr->getArgs()) === 1
+                && ($routes instanceof Node\Expr\Closure || $routes instanceof Node\Expr\ArrowFunction);
+            if (! $groupsLiteral && array_intersect($names, array_keys(self::ROUTE_ACTION_POSITIONS)) === []) {
+                continue;
+            }
+            foreach ($calls as $index => $call) {
+                if ($names[$index] === 'withoutmiddleware') {
+                    $scoped[spl_object_id($call)] = true;
+                }
+                // The 'excluded_middleware' key of the action array a verb is given in place
+                $action = isset(self::ROUTE_ACTION_POSITIONS[$names[$index]]) && ! $call->isFirstClassCallable()
+                    ? ($call->getArgs()[self::ROUTE_ACTION_POSITIONS[$names[$index]]] ?? null)?->value : null;
+                foreach ($action instanceof Node\Expr\Array_ ? $action->items : [] as $item) {
+                    if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_ && strtolower($item->key->value) === 'excluded_middleware') {
+                        $scoped[spl_object_id($item)] = true;
+                    }
+                }
+            }
+        }
+
+        return $scoped;
     }
 
     /**
@@ -5135,6 +5297,154 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         }
 
         return $found;
+    }
+
+    /**
+     * Whether a static group, Route::group($attributes, $routes), loads its routes only from
+     * route files and every route those files register is closed as
+     * {@see self::groupLeavesNoRouteOpen()} reads one inside the group: given the path of
+     * each, as base_path('routes/x.php') or __DIR__.'/x.php', or a closure or arrow function
+     * whose body only requires or includes them. A route counts as authenticated by its own
+     * middleware and the groups of its file alone, without what the file's registrations
+     * give it, as this group gives it none. False when the group cannot be told apart from
+     * another on its line, it or a group around it excludes middleware, its attributes are
+     * not an array literal of literal keys, or a file cannot be read, registers no route, or
+     * holds a statement that is not a route registration the visitor reads (see
+     * {@see self::onlyReadRouteStatements()}).
+     *
+     * @param  array{line: int, removed: list<string>, opaque_removals: bool}  $group
+     * @param  array<Node>  $ast  The tree of the file declaring the group
+     */
+    private function groupLoadsNoOpenRoute(array $group, array $ast, string $file): bool
+    {
+        $calls = array_values(array_filter($this->parser->findNodes($ast, Node\Expr\StaticCall::class), fn (Node $call): bool => $call instanceof Node\Expr\StaticCall
+            && $call->getStartLine() === $group['line'] && $call->name instanceof Node\Identifier && $call->name->toLowerString() === 'group'
+            && $this->isRouteFacadeCall($call)));
+        if (count($calls) !== 1 || $calls[0]->isFirstClassCallable() || $group['removed'] !== [] || $group['opaque_removals']) {
+            return false;
+        }
+
+        $routeParser = new BootstrapRouteParser($this->getBasePath(), $this->parser);
+        $dir = dirname($file);
+        $loaded = [];
+        // Router::group() takes its attribute array first, which groupRoutes() hands back too:
+        // one excluding middleware, or setting attributes by keys it cannot read, keeps the finding
+        $attributes = count($calls[0]->args) > 1 && $calls[0]->args[0] instanceof Node\Arg ? $calls[0]->args[0]->value : null;
+        if (! $attributes instanceof Node\Expr\Array_ || $calls[0]->args[0]->name !== null) {
+            return false;
+        }
+        foreach ($attributes->items as $item) {
+            if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || ! $item->key instanceof Node\Scalar\String_
+                || strtolower($item->key->value) === 'excluded_middleware') {
+                return false;
+            }
+        }
+        foreach ($routeParser->groupRoutes($calls[0]->args) as $entry) {
+            if ($entry === $attributes) {
+                continue;
+            }
+            $body = match (true) {
+                $entry instanceof Node\Expr\Closure => $entry->stmts,
+                $entry instanceof Node\Expr\ArrowFunction => [new Node\Stmt\Expression($entry->expr)],
+                default => null,
+            };
+            $files = [];
+            foreach ($body ?? [] as $statement) {
+                $include = $statement instanceof Node\Stmt\Expression ? $statement->expr : null;
+                $files[] = $include instanceof Node\Expr\Include_ ? $routeParser->includedFile($include, $dir) : null;
+            }
+            if ($body === null) {
+                $files[] = $routeParser->groupRouteFile($entry, $dir);
+            }
+            if ($files === [] || in_array(null, $files, true)) {
+                return false;
+            }
+            array_push($loaded, ...$files);
+        }
+
+        foreach ($loaded as $path) {
+            $tree = (string) realpath($path) !== (string) realpath($file) ? $this->parser->parseFile($path) : [];
+            if ($tree === [] || $this->parser->hasFailure($path)) {
+                return false;
+            }
+            $tree = $this->resolveNamesForMatching($tree);
+            if (! $this->onlyReadRouteStatements($tree) || $this->registersRoutesThroughOtherCalls($tree, unpassed: true)) {
+                return false;
+            }
+            $routes = $this->visitRouteFile($path, $tree)->getCollectedRoutes();
+            if ($routes === []) {
+                return false;
+            }
+            foreach ($routes as $route) {
+                if (! $this->isRoutePublic($route) && ! $this->routeOptsOutOfAuth($route, []) && ! $this->isGuestRoute($route)
+                    && ! $this->isRouteMiddlewareAuthenticated($route['unregistered_middleware'], $route['removed'])
+                    && ! $this->controllerAuthCoversRoute($route)) {
+                    return false;
+                }
+            }
+        }
+
+        return $loaded !== [];
+    }
+
+    /**
+     * Whether statements, such as a route file's, are only imports, declare() and empty
+     * statements, a namespace block of such statements, and route registrations the visitor
+     * collects: each a statement of its own, a chain on the Route facade (see
+     * {@see self::onRouteFacade()}) that registers a route by a verb the visitor reads, or
+     * ends in a group() given, last, a closure or arrow function whose body is read the same
+     * way, after nothing but attribute arrays. Anything else, such as a call on $router, a
+     * variable, a require or a Route::fallback(), may register routes the visitor does not
+     * collect.
+     *
+     * @param  array<Node>  $statements
+     */
+    private function onlyReadRouteStatements(array $statements): bool
+    {
+        foreach ($statements as $statement) {
+            if ($statement instanceof Node\Stmt\Use_ || $statement instanceof Node\Stmt\GroupUse || $statement instanceof Node\Stmt\Nop || $statement instanceof Node\Stmt\Declare_) {
+                continue;
+            }
+            if ($statement instanceof Node\Stmt\Namespace_) {
+                if (! $this->onlyReadRouteStatements($statement->stmts)) {
+                    return false;
+                }
+
+                continue;
+            }
+            $expr = $statement instanceof Node\Stmt\Expression ? $statement->expr : null;
+            if (! ($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\StaticCall) || ! $this->onRouteFacade($expr)
+                || ! $expr->name instanceof Node\Identifier || $expr->isFirstClassCallable()) {
+                return false;
+            }
+            $name = $expr->name->toLowerString();
+            if ($name === 'group') {
+                $args = $expr->getArgs();
+                $routes = array_pop($args)?->value;
+                $body = match (true) {
+                    $routes instanceof Node\Expr\Closure => $routes->stmts,
+                    $routes instanceof Node\Expr\ArrowFunction => [new Node\Stmt\Expression($routes->expr)],
+                    default => null,
+                };
+                if ($body === null || array_filter($args, fn (Node\Arg $arg): bool => ! $arg->value instanceof Node\Expr\Array_) !== [] || ! $this->onlyReadRouteStatements($body)) {
+                    return false;
+                }
+
+                continue;
+            }
+            // The verbs the visitor collects; a chain's last call may be a route attribute
+            $verbs = [];
+            for ($call = $expr; $call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\StaticCall; $call = $call instanceof Node\Expr\MethodCall ? $call->var : null) {
+                if ($call->name instanceof Node\Identifier && isset(self::ROUTE_ACTION_POSITIONS[$call->name->toLowerString()])) {
+                    $verbs[] = $call->name->toLowerString();
+                }
+            }
+            if (count($verbs) !== 1 || ! in_array($verbs[0], RouteAuthVisitor::ROUTE_VERBS, true)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -6140,19 +6450,30 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             $namespace = $namespaceNodes[0]->name->toString();
         }
 
+        // Each line with its comments blanked, so an access a comment only mentions neither
+        // raises a finding nor guards one. Blanking keeps every newline, so the lines stay in
+        // step with $lines. A Blade view is not PHP: it is read as written, its Blade comments
+        // blanked, and so is a file without a PHP open tag, which holds no PHP comment
+        $contents = FileParser::readFile($file) ?? '';
+        $code = explode("\n", match (true) {
+            str_ends_with(strtolower($file), '.blade.php') => (string) preg_replace_callback('/\{\{--.*?--\}\}/s', fn (array $comment): string => str_repeat("\n", substr_count($comment[0], "\n")), $contents),
+            str_contains($contents, '<?php') || str_contains($contents, '<?=') => FileParser::stripAllComments($contents),
+            default => $contents,
+        });
         $stringLines = $this->parser->collectStringLines($ast);
 
-        foreach ($lines as $lineNumber => $line) {
-            // $lines is 0-indexed (FileParser::getLines); $stringLines keys are 1-indexed (AST lines).
+        foreach (array_keys($lines) as $lineNumber) {
+            // $lines is 0-indexed (FileParser::getLines); $stringLines keys are 1-indexed (AST lines)
             if (isset($stringLines[$lineNumber + 1])) {
                 continue;
             }
+            $line = $code[$lineNumber] ?? '';
 
             // Check for Auth::user()-> (but NOT Auth::user()?-> which is safe)
             if (preg_match('/Auth::user\(\)\s*->/i', $line) && ! preg_match('/Auth::user\(\)\s*\?->/i', $line)) {
                 $this->checkAuthUsageWithNullSafety(
                     file: $file,
-                    lines: $lines,
+                    lines: $code,
                     lineNumber: $lineNumber,
                     method: 'Auth::user()',
                     checkMethod: 'Auth::check()',
@@ -6166,7 +6487,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             if (preg_match('/auth\(\)->user\(\)\s*->/i', $line) && ! preg_match('/auth\(\)->user\(\)\s*\?->/i', $line)) {
                 $this->checkAuthUsageWithNullSafety(
                     file: $file,
-                    lines: $lines,
+                    lines: $code,
                     lineNumber: $lineNumber,
                     method: 'auth()->user()',
                     checkMethod: 'auth()->check()',
@@ -6180,7 +6501,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             if (preg_match('/\$request->user\(\)\s*->/i', $line) && ! preg_match('/\$request->user\(\)\s*\?->/i', $line)) {
                 $this->checkAuthUsageWithNullSafety(
                     file: $file,
-                    lines: $lines,
+                    lines: $code,
                     lineNumber: $lineNumber,
                     method: '$request->user()',
                     checkMethod: '$request->user()',

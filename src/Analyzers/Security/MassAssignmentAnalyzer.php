@@ -17,6 +17,8 @@ use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\Concerns\TracksImportedNames;
 use ShieldCI\Support\EloquentModelDetector;
 use ShieldCI\Support\EloquentModelHelper;
+use ShieldCI\Support\FunctionScopeIndex;
+use ShieldCI\Support\VendorClassLocator;
 
 /**
  * Detects mass assignment vulnerabilities in Eloquent models.
@@ -118,12 +120,121 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
     ];
 
     /**
-     * Methods that fill relationship data with potentially unsafe input.
+     * Methods that fill relationship data with potentially unsafe input. Not detach(), which
+     * only deletes pivot rows and sets no attribute, nor associate(), which sets one foreign
+     * key from one value, nor dissociate(), which takes no argument.
      */
     private const RELATIONSHIP_FILL_METHODS = [
-        'associate', 'dissociate', 'attach', 'detach', 'sync', 'syncWithoutDetaching',
+        'attach', 'sync', 'syncWithoutDetaching',
         'toggle', 'updateExistingPivot', 'syncWithPivotValues',
     ];
+
+    /**
+     * The request classes a receiver may be, lower-cased. A class whose short name ends in
+     * `Request` counts as well.
+     */
+    private const REQUEST_CLASSES = [
+        'illuminate\\http\\request',
+        'symfony\\component\\httpfoundation\\request',
+        'illuminate\\foundation\\http\\formrequest',
+    ];
+
+    /**
+     * Namespaces and classes, lower-cased, that hold the request's input although none is named
+     * a request: Symfony's HttpFoundation bags, Laravel's session, which keeps the previous
+     * request's flashed input, Laravel's UriQueryString, and Livewire, whose Form objects hold
+     * properties the client writes.
+     */
+    private const REQUEST_BEARING_NAMESPACES = [
+        'symfony\\component\\httpfoundation\\',
+        'illuminate\\session\\',
+        'illuminate\\support\\uriquerystring',
+        'livewire\\',
+    ];
+
+    /**
+     * Laravel's outgoing HTTP client, lower-cased, whose classes are never the incoming request,
+     * PendingRequest included.
+     */
+    private const HTTP_CLIENT_NAMESPACE = 'illuminate\\http\\client\\';
+
+    /**
+     * Laravel's collection, lower-cased, which collect() and its static constructors build.
+     */
+    private const COLLECTION_CLASS = 'illuminate\\support\\collection';
+
+    /**
+     * The Http facade, lower-cased, written as the facade or its global alias, whose static
+     * calls build Laravel's HTTP client.
+     */
+    private const HTTP_FACADES = ['illuminate\\support\\facades\\http', 'http'];
+
+    /**
+     * Methods, lower-cased, that read a collection or an HTTP client response without changing
+     * it and without calling back into the code. Called with literal arguments, they leave a
+     * local variable holding what it was assigned.
+     */
+    private const READ_ONLY_METHODS = [
+        'all', 'body', 'collect', 'count', 'except', 'failed', 'get', 'has', 'input', 'isempty',
+        'isnotempty', 'json', 'jsonserialize', 'keys', 'object', 'ok', 'only', 'post', 'query',
+        'status', 'successful', 'toarray', 'tojson', 'values',
+    ];
+
+    /**
+     * HTTP client methods, lower-cased, that may take a callable, which a variable, a string or
+     * an array argument may name: their arguments must be numbers or constants for an HTTP
+     * client chain to be proven.
+     */
+    private const CALLBACK_CHAIN_METHODS = [
+        'async', 'beforesending', 'macro', 'otherwise', 'pipe', 'pool', 'retry', 'tap', 'then',
+        'throw', 'throwif', 'throwunless', 'unless', 'when', 'withmiddleware',
+        'withrequestmiddleware', 'withresponsemiddleware',
+    ];
+
+    /**
+     * Sinks, lower-cased, whose array argument is a list of rows rather than one record, so an
+     * element under a literal key is a whole row, not a fixed column.
+     */
+    private const ROW_LIST_METHODS = ['insert', 'insertgetid', 'insertorignore', 'upsert'];
+
+    /**
+     * Functions of PHP's own, lower-cased, that call back into the code they are given, so
+     * they are never pure whatever family they belong to.
+     */
+    private const CALLBACK_FUNCTIONS = [
+        'array_all', 'array_any', 'array_filter', 'array_find', 'array_find_key', 'array_map',
+        'array_reduce', 'array_walk', 'array_walk_recursive',
+    ];
+
+    /**
+     * Functions of PHP's own, lower-cased, that only compute a value from their arguments,
+     * beside the array_, str_ and mb_ families.
+     */
+    private const PURE_INTERNAL_FUNCTIONS = [
+        'abs', 'base64_decode', 'base64_encode', 'boolval', 'ceil', 'count', 'date', 'explode',
+        'floatval', 'floor', 'hash', 'implode', 'in_array', 'intval', 'is_array', 'is_numeric',
+        'is_string', 'join', 'json_decode', 'json_encode', 'lcfirst', 'ltrim', 'max', 'md5', 'min',
+        'number_format', 'range', 'round', 'rtrim', 'sha1', 'sprintf', 'strlen', 'strpos',
+        'strrpos', 'strstr', 'strtolower', 'strtoupper', 'strval', 'substr', 'time', 'trim',
+        'ucfirst', 'ucwords', 'uniqid', 'vsprintf',
+    ];
+
+    /**
+     * Helpers, lower-cased, that never return the request whatever they are given, beside PHP's
+     * own functions. Not session(), which holds the previous request's flashed input.
+     */
+    private const NON_REQUEST_HELPERS = ['cache', 'config'];
+
+    /**
+     * How many classes of an `extends` chain chainProvablyAvoidsRequest() reads before giving up.
+     */
+    private const MAX_CHAIN_LENGTH = 32;
+
+    /**
+     * Declared scalar types, which hold no object, so never the request. Not `array`,
+     * `iterable` or `mixed`, which may carry the request's input from the caller.
+     */
+    private const OBJECTLESS_TYPES = ['string', 'int', 'float', 'bool', 'null', 'false', 'true'];
 
     /**
      * Sensitive fields that should be hidden from JSON serialization.
@@ -165,6 +276,73 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
      */
     private ?\WeakMap $declarationsByFile = null;
 
+    /**
+     * Built on first use by vendorLocator(), so it is fresh for each run.
+     */
+    private ?VendorClassLocator $vendorClassLocator = null;
+
+    /**
+     * How many times traitWithItsTraits() has stopped at the depth limit, so an answer that
+     * depended on it is not memoized.
+     */
+    private int $traitDepthCuts = 0;
+
+    /**
+     * traitWithItsTraits() answers, keyed by trait name as written.
+     *
+     * @var array<string, array{list<Node\Stmt\Trait_>, int}|null>
+     */
+    private array $traitClosures = [];
+
+    /**
+     * chainProvablyAvoidsRequest() verdicts, keyed by class as written.
+     *
+     * @var array<string, bool>
+     */
+    private array $chainVerdicts = [];
+
+    /**
+     * The file runAnalysis() is reading, and the scope index built for it on first use.
+     *
+     * @var array<int, Node>
+     */
+    private array $currentAst = [];
+
+    /** @var array<int, Node> */
+    private array $scopeIndexedAst = [];
+
+    private ?FunctionScopeIndex $scopeIndex = null;
+
+    /**
+     * scopeMayWriteAnyVariable() answers by scope, drawn from the current scope index and cleared
+     * with it.
+     *
+     * @var array<int, bool>
+     */
+    private array $scopeWildcards = [];
+
+    /**
+     * occurrenceScan() answers by scope, name and mode, cleared with the scope index.
+     *
+     * @var array<string, array{list<Node\Expr>, list<Node\Expr\Variable>, int, int}|null>
+     */
+    private array $occurrenceScans = [];
+
+    /**
+     * What the single assignment of a local variable is, by scope and name, as
+     * isProvablyNotTheRequest() classifies it, cleared with the scope index.
+     *
+     * @var array<string, 'open'|'new'|'unproven'>
+     */
+    private array $assignedKinds = [];
+
+    /**
+     * fileGlobalNames() for the current file; false until read.
+     *
+     * @var array<string, true>|false|null
+     */
+    private array|false|null $fileGlobals = false;
+
     public function __construct(
         private AstParser $parser
     ) {}
@@ -201,6 +379,16 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
         $this->indexedAst = [];
         $this->resolvedReferences = [];
         $this->declarationsByFile = null;
+        $this->vendorClassLocator = null;
+        $this->chainVerdicts = [];
+        $this->traitClosures = [];
+        $this->currentAst = [];
+        $this->scopeIndexedAst = [];
+        $this->scopeIndex = null;
+        $this->scopeWildcards = [];
+        $this->occurrenceScans = [];
+        $this->assignedKinds = [];
+        $this->fileGlobals = false;
 
         $issues = [];
         $detector = new EloquentModelDetector($this->parser);
@@ -210,6 +398,8 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
             if (empty($ast)) {
                 continue;
             }
+
+            $this->currentAst = $ast;
 
             // Check models for proper protection
             $classes = $this->parser->findClasses($ast);
@@ -1207,8 +1397,9 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
                 return; // Don't double-report
             }
 
-            // Recursively check for unfiltered request data
-            if ($this->containsRequestData($value)) {
+            // Recursively check for unfiltered request data. Fixed columns count only for a sink
+            // that takes one record; a row list's elements are rows.
+            if ($this->containsRequestData($value, ! in_array(strtolower($method), self::ROW_LIST_METHODS, true))) {
                 $issues[] = $this->createIssueWithSnippet(
                     message: "{$callTypeLabel} {$method}() with unfiltered request data may result in mass assignment vulnerability",
                     filePath: $file,
@@ -1394,8 +1585,15 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
      *
      * This traverses the entire expression tree to find nested request data patterns
      * like: ['name' => $request->all()['name']]
+     *
+     * With $attributeSink, for a sink that fills one record's attributes, a value under a
+     * literal string key is a fixed column, and an operand of `+` that is a closed literal-key
+     * array adds only fixed columns, so neither counts; a spread item and a value under a
+     * dynamic or positional key still do. A relationship sink and a row-list sink such as
+     * insert() pass false, as does anything under an array that is indexed back out: there a
+     * value under a literal key is a pivot attribute, a row, or the indexed item itself.
      */
-    private function containsRequestData(Node $node): bool
+    private function containsRequestData(Node $node, bool $attributeSink = true): bool
     {
         // Direct check: is this node itself request data?
         if ($this->isRequestData($node)) {
@@ -1405,16 +1603,16 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
         // Traverse arrays: check all array items
         if ($node instanceof Node\Expr\Array_) {
             foreach ($node->items as $item) {
-                if ($item === null) {
+                if ($item === null || ($attributeSink && ! $item->unpack && $item->key instanceof Node\Scalar\String_)) {
                     continue;
                 }
 
                 // Check both key and value
-                if ($item->key !== null && $this->containsRequestData($item->key)) {
+                if ($item->key !== null && $this->containsRequestData($item->key, $attributeSink)) {
                     return true;
                 }
 
-                if ($this->containsRequestData($item->value)) {
+                if ($this->containsRequestData($item->value, $attributeSink)) {
                     return true;
                 }
             }
@@ -1422,51 +1620,55 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
 
         // Traverse array dimension access: $request->all()['name']
         if ($node instanceof Node\Expr\ArrayDimFetch) {
-            if ($this->containsRequestData($node->var)) {
+            // An array indexed back out yields its item, whatever its key, however it was built.
+            if ($this->containsRequestData($node->var, false)) {
                 return true;
             }
 
-            if ($node->dim !== null && $this->containsRequestData($node->dim)) {
+            if ($node->dim !== null && $this->containsRequestData($node->dim, $attributeSink)) {
                 return true;
             }
         }
 
         // Traverse ternary expressions: condition ? true : false
         if ($node instanceof Node\Expr\Ternary) {
-            if ($this->containsRequestData($node->cond)) {
+            if ($this->containsRequestData($node->cond, $attributeSink)) {
                 return true;
             }
 
-            if ($node->if !== null && $this->containsRequestData($node->if)) {
+            if ($node->if !== null && $this->containsRequestData($node->if, $attributeSink)) {
                 return true;
             }
 
-            if ($this->containsRequestData($node->else)) {
+            if ($this->containsRequestData($node->else, $attributeSink)) {
                 return true;
             }
         }
 
-        // Traverse binary operations: $a . $b, $a + $b, etc.
+        // Traverse binary operations: $a . $b, $a + $b, etc. An array union with a closed
+        // literal-key array adds only fixed columns, as with array_merge() (see mergedArrays()).
         if ($node instanceof Node\Expr\BinaryOp) {
-            if ($this->containsRequestData($node->left)) {
-                return true;
-            }
+            foreach ([$node->left, $node->right] as $operand) {
+                if ($attributeSink && $node instanceof Node\Expr\BinaryOp\Plus && $this->isClosedLiteralKeyArray($operand)) {
+                    continue;
+                }
 
-            if ($this->containsRequestData($node->right)) {
-                return true;
+                if ($this->containsRequestData($operand, $attributeSink)) {
+                    return true;
+                }
             }
         }
 
         // Traverse cast expressions: (string) $request->all()
         if ($node instanceof Node\Expr\Cast) {
-            if ($this->containsRequestData($node->expr)) {
+            if ($this->containsRequestData($node->expr, $attributeSink)) {
                 return true;
             }
         }
 
         // Traverse key-merging calls: array_merge($request->all(), [...])
         foreach ($this->mergedArrays($node) as $array) {
-            if ($this->containsRequestData($array)) {
+            if ($this->containsRequestData($array, $attributeSink)) {
                 return true;
             }
         }
@@ -1516,6 +1718,25 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * True when a function call provably does not return the request: cache(), config() or a
+     * pure function of PHP's own (see isPureInternalFunction()), given only literals (see
+     * isLiteral()). optional(request()), tap(request()), call_user_func('request') and
+     * session(), which holds the previous request's flashed input, may hand the request back.
+     */
+    private function functionCallProvablyNotRequest(Node\Expr\FuncCall $call): bool
+    {
+        if (! $call->name instanceof Node\Name) {
+            return false;
+        }
+
+        $index = $this->scopeIndex();
+        $function = $this->resolvedFunction($call->name, $index);
+
+        return (in_array($function, self::NON_REQUEST_HELPERS, true) || $this->isPureInternalFunction($function))
+            && $this->argumentsAreLiterals($call, $index);
+    }
+
+    /**
      * Check if a node represents blacklist-filtered request data (except).
      *
      * These methods DO filter, but use blacklist approach which is less safe.
@@ -1543,10 +1764,10 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
                         return true;
                     }
 
-                    // Called on Request facade or type-hinted parameter
+                    // Called on another variable, which may be a FormRequest or Request parameter
+                    // unless it is proven to be something else
                     if ($node->var instanceof Node\Expr\Variable) {
-                        // This could be a FormRequest or Request parameter
-                        return true;
+                        return ! $this->isProvablyNotTheRequest($node->var);
                     }
                 }
             }
@@ -1627,17 +1848,16 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
                         return true;
                     }
 
-                    // IMPORTANT: Catch ANY variable with Request-specific methods
-                    // This handles: function store(Request $r) { User::create($r->all()); }
-                    // Methods like all(), input(), post(), query(), json() are very Request-specific
-                    // so we can safely assume any variable using them is a Request instance
+                    // Called on another variable: function store(Request $r) { User::create($r->all()); }
+                    // Taken for the request unless it is proven to be something else, such as an
+                    // HTTP client response or a collection.
                     if ($node->var instanceof Node\Expr\Variable) {
                         // Same argument filtering logic
                         if (! empty($node->args)) {
                             return false;
                         }
 
-                        return true;
+                        return ! $this->isProvablyNotTheRequest($node->var);
                     }
                 }
 
@@ -1815,7 +2035,7 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
                         continue;
                     }
 
-                    if ($this->containsRequestData($arg->value)) {
+                    if ($this->containsRequestData($arg->value, false)) {
                         $issues[] = $this->createIssueWithSnippet(
                             message: "Relationship {$method}() with unfiltered request data",
                             filePath: $file,
@@ -1893,9 +2113,11 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
      */
     private function hasNestedRequestData(Node $node): bool
     {
-        // Check for patterns like $request->input('user.profile')
+        // Check for patterns like $request->input('user.profile'), on the request: a variable or a
+        // function call not proven to be something else. cache()->get('a.b') is no request.
         if ($node instanceof Node\Expr\MethodCall) {
-            if ($node->var instanceof Node\Expr\Variable || $node->var instanceof Node\Expr\FuncCall) {
+            if (($node->var instanceof Node\Expr\Variable && ! $this->isProvablyNotTheRequest($node->var))
+                || ($node->var instanceof Node\Expr\FuncCall && ! $this->functionCallProvablyNotRequest($node->var))) {
                 if (! empty($node->args)) {
                     $argNode = $node->args[0];
                     $arg = $argNode instanceof Node\Arg ? $argNode->value : null;
@@ -1933,5 +2155,959 @@ class MassAssignmentAnalyzer extends AbstractFileAnalyzer
         }
 
         return false;
+    }
+
+    /**
+     * True when a fully qualified class provably is not the request: a class of Laravel's HTTP
+     * client, PendingRequest included, or a class proven as chainProvablyAvoidsRequest() describes.
+     */
+    private function classProvablyNotRequest(string $fqn): bool
+    {
+        return $this->isHttpClientClass($fqn) || $this->chainProvablyAvoidsRequest($fqn);
+    }
+
+    /**
+     * True when a class in an `extends` chain may make it the request: a request class, a class
+     * under one of REQUEST_BEARING_NAMESPACES, or a name in the global namespace that is not one
+     * of PHP's own classes.
+     */
+    private function mayBeRequest(string $fqn): bool
+    {
+        return $this->isRequestClass($fqn)
+            || $this->inRequestBearingNamespace($fqn)
+            || (! str_contains($fqn, '\\') && ! $this->isInternalClass($fqn));
+    }
+
+    private function inRequestBearingNamespace(string $fqn): bool
+    {
+        foreach (self::REQUEST_BEARING_NAMESPACES as $namespace) {
+            if (str_starts_with(strtolower(ltrim($fqn, '\\')), $namespace)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function isHttpClientClass(string $fqn): bool
+    {
+        return str_starts_with(strtolower(ltrim($fqn, '\\')), self::HTTP_CLIENT_NAMESPACE);
+    }
+
+    /**
+     * True for one of the request classes, or a class whose short name ends in `Request`.
+     */
+    private function isRequestClass(string $fqn): bool
+    {
+        $fqn = strtolower(ltrim($fqn, '\\'));
+
+        return in_array($fqn, self::REQUEST_CLASSES, true) || str_ends_with($fqn, 'request');
+    }
+
+    /**
+     * True for one of PHP's own classes, whose ancestors are PHP's own as well.
+     */
+    private function isInternalClass(string $fqn): bool
+    {
+        return class_exists($fqn, false) && (new \ReflectionClass($fqn))->isInternal();
+    }
+
+    /**
+     * True when a class's `extends` chain is read to its end and nothing in it may make the
+     * class the request. Each App\ link is read from its file under app/, matched by its fully
+     * qualified name, each other link through the installed packages (see VendorClassLocator),
+     * and one of PHP's own classes ends the chain.
+     *
+     * No link may be one mayBeRequest() flags, nor declare __call or __get, itself or through a
+     * trait (see traitsOf()); a trait that cannot be read leaves the class unknown. Only a
+     * class's top-level members are read, never its method bodies.
+     *
+     * Any link that cannot be read leaves the class unknown, so not proven: a file that is
+     * missing or does not parse, a name no installed package maps, an interface, a trait or an
+     * enum, a project without vendor/composer/installed.json, or a chain that loops.
+     *
+     * Memoized per run by class as written: whether a name is an App\ class is decided on its
+     * exact spelling, so the memo key keeps that spelling too, and a verdict never depends on
+     * which spelling the run reaches first.
+     */
+    private function chainProvablyAvoidsRequest(string $fqn): bool
+    {
+        $fqn = ltrim($fqn, '\\');
+
+        return $this->chainVerdicts[$fqn] ??= $this->walkChainAvoidingRequest($fqn);
+    }
+
+    private function walkChainAvoidingRequest(string $fqn): bool
+    {
+        $seen = [];
+
+        while (true) {
+            if ($this->mayBeRequest($fqn) || isset($seen[strtolower($fqn)]) || count($seen) >= self::MAX_CHAIN_LENGTH) {
+                return false;
+            }
+
+            $seen[strtolower($fqn)] = true;
+
+            if ($this->isInternalClass($fqn)) {
+                return true;
+            }
+
+            $found = str_starts_with($fqn, 'App\\') ? $this->projectClassNamed($fqn) : $this->vendorClassNamed($fqn);
+
+            if ($found === null) {
+                return false;
+            }
+
+            [$class, $resolve] = $found;
+
+            // The class's own methods and those its traits bring in, read recursively; a trait
+            // that cannot be read may declare a forwarder.
+            $traits = $this->traitsOf($class, $resolve)[0] ?? null;
+            if ($traits === null) {
+                return false;
+            }
+
+            foreach ([$class, ...$traits] as $member) {
+                foreach (['__call', '__get'] as $forwarder) {
+                    if ($this->declaresMethod($member, $forwarder)) {
+                        return false;
+                    }
+                }
+            }
+
+            if ($class->extends === null) {
+                return true;
+            }
+
+            $fqn = $resolve($class->extends);
+        }
+    }
+
+    /**
+     * The traits a class or trait uses, with the traits those use in turn, each once, and how
+     * many levels deep the deepest of them sits below $node. Each App\ trait is read from its
+     * file under app/, each other through the installed packages, and matched by its fully
+     * qualified name. Null when any of them cannot be read, they use one another in a loop, or
+     * they nest deeper than MAX_CHAIN_LENGTH below the class.
+     *
+     * @param  \Closure(Node\Name): string  $resolve  Resolves the names $node's file writes
+     * @return array{list<Node\Stmt\Trait_>, int}|null
+     */
+    private function traitsOf(Node\Stmt\ClassLike $node, \Closure $resolve, int $depth = 0): ?array
+    {
+        $traits = [];
+        $levels = 0;
+
+        foreach ($node->getTraitUses() as $use) {
+            foreach ($use->traits as $name) {
+                $closure = $this->traitWithItsTraits($resolve($name), $depth);
+                if ($closure === null) {
+                    return null;
+                }
+
+                foreach ($closure[0] as $trait) {
+                    $traits[spl_object_id($trait)] = $trait;
+                }
+
+                $levels = max($levels, $closure[1]);
+            }
+        }
+
+        return [array_values($traits), $levels];
+    }
+
+    /**
+     * A trait with every trait it uses, read as traitsOf() reads them, and how many levels its
+     * closure spans. Memoized per run by the name as written, since whether it is an App\ trait
+     * is decided on that spelling; reserved as unreadable while it is read, so a loop ends
+     * unreadable.
+     *
+     * The depth limit counts from the class, so a closure is reused only where it still fits:
+     * reached at $depth, its deepest trait sits $levels - 1 below. An answer the limit cut short
+     * is not memoized, since it depends on how deep the trait was reached.
+     *
+     * @return array{list<Node\Stmt\Trait_>, int}|null
+     */
+    private function traitWithItsTraits(string $fqn, int $depth): ?array
+    {
+        $key = ltrim($fqn, '\\');
+
+        if (array_key_exists($key, $this->traitClosures)) {
+            $known = $this->traitClosures[$key];
+
+            if ($known === null || $depth + $known[1] <= self::MAX_CHAIN_LENGTH) {
+                return $known;
+            }
+
+            $this->traitDepthCuts++;
+
+            return null;
+        }
+
+        if ($depth >= self::MAX_CHAIN_LENGTH) {
+            $this->traitDepthCuts++;
+
+            return null;
+        }
+
+        $this->traitClosures[$key] = null;
+        $cutsBefore = $this->traitDepthCuts;
+
+        if (str_starts_with($fqn, 'App\\')) {
+            $found = $this->projectDeclarationNamed($fqn);
+        } else {
+            $located = $this->vendorLocator()->findTrait($fqn);
+            $found = $located === null ? null : [$located[0], $this->topLevelResolver($located[0], $located[1])];
+        }
+
+        if ($found === null || ! $found[0] instanceof Node\Stmt\Trait_) {
+            return null;
+        }
+
+        [$trait, $resolve] = $found;
+
+        $inner = $this->traitsOf($trait, $resolve, $depth + 1);
+        $closure = $inner === null ? null : [[$trait, ...$inner[0]], $inner[1] + 1];
+
+        if ($this->traitDepthCuts !== $cutsBefore) {
+            unset($this->traitClosures[$key]);
+
+            return $closure;
+        }
+
+        return $this->traitClosures[$key] = $closure;
+    }
+
+    /**
+     * True when a class or trait declares a method of the name, or brings it in from a trait
+     * under that name as an alias: `use Forwards { forward as __callStatic; }`.
+     */
+    private function declaresMethod(Node\Stmt\ClassLike $member, string $name): bool
+    {
+        if ($member->getMethod($name) !== null) {
+            return true;
+        }
+
+        foreach ($member->getTraitUses() as $use) {
+            foreach ($use->adaptations as $adaptation) {
+                if ($adaptation instanceof Node\Stmt\TraitUseAdaptation\Alias
+                    && $adaptation->newName !== null
+                    && $adaptation->newName->toLowerString() === strtolower($name)) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * An App\ class declared under app/ by exactly this fully qualified name, compared without
+     * case, with a resolver for the names its file writes (see projectDeclarationNamed()).
+     *
+     * @return array{Node\Stmt\Class_, \Closure(Node\Name): string}|null
+     */
+    private function projectClassNamed(string $fqn): ?array
+    {
+        $found = $this->projectDeclarationNamed($fqn);
+
+        return $found !== null && $found[0] instanceof Node\Stmt\Class_ ? [$found[0], $found[1]] : null;
+    }
+
+    /**
+     * The class, interface, trait or enum an App\ name declares in its file under app/, matched
+     * by its fully qualified name, with a resolver for the names that file writes. Only the
+     * file's top-level statements are read (see VendorClassLocator::topLevelDeclarationIn() and
+     * topLevelResolver()), never an expression inside them.
+     *
+     * @return array{Node\Stmt\ClassLike, \Closure(Node\Name): string}|null
+     */
+    private function projectDeclarationNamed(string $fqn): ?array
+    {
+        if (! str_starts_with($fqn, 'App\\')) {
+            return null;
+        }
+
+        $path = $this->buildPath('app/'.str_replace('\\', '/', substr($fqn, 4)).'.php');
+        $ast = is_file($path) ? $this->parser->parseFile($path) : [];
+        $declaration = VendorClassLocator::topLevelDeclarationIn($ast, $fqn);
+
+        return $declaration === null ? null : [$declaration, $this->topLevelResolver($declaration, $ast)];
+    }
+
+    /**
+     * A class an installed package declares under this name (see VendorClassLocator), with a
+     * resolver for the names its file writes, built from the file's top-level statements alone
+     * (see topLevelResolver()).
+     *
+     * @return array{Node\Stmt\Class_, \Closure(Node\Name): string}|null
+     */
+    private function vendorClassNamed(string $fqn): ?array
+    {
+        $located = $this->vendorLocator()->findClass($fqn);
+
+        return $located === null ? null : [$located[0], $this->topLevelResolver($located[0], $located[1])];
+    }
+
+    /**
+     * The resolver for names written in a class or trait declared at the top level of its file,
+     * or of a namespace in it, built by reading only those top-level statements up to the
+     * declaration, never any expression inside them. A vendor file may hold expressions too
+     * deep to walk, such as a long concatenation in a method body.
+     *
+     * @param  array<Node>  $ast
+     * @return \Closure(Node\Name): string
+     */
+    private function topLevelResolver(Node\Stmt\ClassLike $declaration, array $ast): \Closure
+    {
+        $this->startTrackingImports();
+
+        foreach ($ast as $stmt) {
+            $this->trackImports($stmt);
+
+            if ($stmt === $declaration) {
+                break;
+            }
+
+            if ($stmt instanceof Node\Stmt\Namespace_ && in_array($declaration, $stmt->stmts, true)) {
+                foreach ($stmt->stmts as $inner) {
+                    $this->trackImports($inner);
+
+                    if ($inner === $declaration) {
+                        break 2;
+                    }
+                }
+            }
+        }
+
+        return $this->currentClassResolver();
+    }
+
+    private function vendorLocator(): VendorClassLocator
+    {
+        return $this->vendorClassLocator ??= new VendorClassLocator($this->parser, $this->getBasePath());
+    }
+
+    /**
+     * The scope index of the file being read, built on first use, with the per-scope answers
+     * drawn from it.
+     */
+    private function scopeIndex(): FunctionScopeIndex
+    {
+        if ($this->scopeIndex === null || $this->scopeIndexedAst !== $this->currentAst) {
+            $this->scopeIndex = new FunctionScopeIndex($this->currentAst);
+            $this->scopeIndexedAst = $this->currentAst;
+            $this->scopeWildcards = [];
+            $this->occurrenceScans = [];
+            $this->assignedKinds = [];
+            $this->fileGlobals = false;
+        }
+
+        return $this->scopeIndex;
+    }
+
+    /**
+     * True when a variable other than `$request` provably does not hold the request.
+     *
+     * A parameter of the enclosing function, method, closure or arrow function is proven by a
+     * declared scalar type, or a class type that is not the request (see typeProvablyExcludes()),
+     * when nothing in the body touches it but read-only calls (see untouchedAssignments()). A
+     * local variable is proven when its scope assigns it exactly once and the value assigned is
+     * an HTTP client chain (see isHttpClientChain()) or collect() or Collection::make() given
+     * only literals (see isCollectionConstruction()), touched otherwise only by read-only calls,
+     * or `new` of a class that is not the request given only literals, touched no other way at
+     * all (see isLiteralConstruction()).
+     *
+     * Nothing else is proven: an untyped parameter, one typed `array`, a closure's `use`
+     * variable, `$this`, a variable assigned from another variable, from a chain of collection
+     * methods or from any other call, and one assigned more than once.
+     */
+    private function isProvablyNotTheRequest(Node\Expr\Variable $variable): bool
+    {
+        if (! is_string($variable->name) || in_array($variable->name, ['request', 'this'], true)) {
+            return false;
+        }
+
+        $index = $this->scopeIndex();
+        $scope = $index->scopeOf($variable);
+        $function = $scope !== null ? $index->functionOf($scope) : null;
+        $param = $function !== null ? $this->parameterNamed($function, $variable->name) : null;
+
+        // The parameter's type is the cheaper answer, and an unproven type settles it. A
+        // by-reference parameter is bound to the caller's variable, which may change.
+        if ($scope === null
+            || ($param !== null && ($param->byRef || ! $this->typeProvablyExcludes($param->type, fn (string $fqn): bool => $this->classProvablyNotRequest($fqn), $index)))) {
+            return false;
+        }
+
+        $assigned = $this->untouchedAssignments($scope, $variable->name, $index, $variable, 'read');
+
+        if ($assigned === null) {
+            return false;
+        }
+
+        if ($param !== null) {
+            return $assigned === [];
+        }
+
+        if (count($assigned) !== 1 || $this->isClosureUseVariable($function, $variable->name)) {
+            return false;
+        }
+
+        $kind = $this->assignedKinds[$scope.':'.$variable->name] ??= match (true) {
+            $this->isHttpClientChain($assigned[0], $index), $this->isCollectionConstruction($assigned[0], $index) => 'open',
+            $this->isLiteralConstruction($assigned[0], $index) => 'new',
+            default => 'unproven',
+        };
+
+        // Any object may keep what a method is given and hand it back, so a `new` local is
+        // proven only when the read being judged is the one thing done with it.
+        return $kind === 'open'
+            || ($kind === 'new' && $this->untouchedAssignments($scope, $variable->name, $index, $variable, 'strict') !== null);
+    }
+
+    private function isClosureUseVariable(?Node\FunctionLike $function, string $name): bool
+    {
+        if (! $function instanceof Node\Expr\Closure) {
+            return false;
+        }
+
+        foreach ($function->uses as $use) {
+            if ($use->var->name === $name) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function parameterNamed(Node\FunctionLike $function, string $name): ?Node\Param
+    {
+        foreach ($function->getParams() as $param) {
+            if ($param->var instanceof Node\Expr\Variable && $param->var->name === $name) {
+                return $param;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * True when a declared type admits no class $classIsExcluded leaves in: a class it
+     * excludes, a scalar type in OBJECTLESS_TYPES, or a nullable or union type whose every
+     * member is one of those. An absent, intersection or other built-in type, such as `array`,
+     * `object` or `mixed`, is not.
+     *
+     * @param  \Closure(string): bool  $classIsExcluded
+     */
+    private function typeProvablyExcludes(?Node $type, \Closure $classIsExcluded, FunctionScopeIndex $index): bool
+    {
+        if ($type instanceof Node\NullableType) {
+            return $this->typeProvablyExcludes($type->type, $classIsExcluded, $index);
+        }
+
+        if ($type instanceof Node\UnionType) {
+            foreach ($type->types as $member) {
+                if (! $this->typeProvablyExcludes($member, $classIsExcluded, $index)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if ($type instanceof Node\Identifier) {
+            return in_array($type->toLowerString(), self::OBJECTLESS_TYPES, true);
+        }
+
+        if ($type instanceof Node\Name) {
+            $fqn = $index->resolvedClassName($type);
+
+            return $fqn !== null && $classIsExcluded($fqn);
+        }
+
+        return false;
+    }
+
+    /**
+     * True when a scope may write variables the index cannot see by name: a variable variable,
+     * `$GLOBALS`, extract(), compact() or get_defined_vars(), which hand any variable on,
+     * parse_str(), mb_parse_str(), eval(), an include, whose file shares the scope, or a
+     * closure's `use` by reference. Memoized per scope.
+     */
+    private function scopeMayWriteAnyVariable(int $scope, FunctionScopeIndex $index): bool
+    {
+        if (isset($this->scopeWildcards[$scope])) {
+            return $this->scopeWildcards[$scope];
+        }
+
+        foreach ($index->nodesIn($scope) as $node) {
+            if (($node instanceof Node\Expr\Variable && ! is_string($node->name))
+                || ($node instanceof Node\Expr\Variable && $node->name === 'GLOBALS')
+                || $node instanceof Node\Expr\Include_
+                || $node instanceof Node\Expr\Eval_
+                || ($node instanceof Node\ClosureUse && $node->byRef)
+                || ($node instanceof Node\Expr\FuncCall && $node->name instanceof Node\Name
+                    && in_array(strtolower($node->name->getLast()), ['extract', 'compact', 'get_defined_vars', 'parse_str', 'mb_parse_str'], true))) {
+                return $this->scopeWildcards[$scope] = true;
+            }
+        }
+
+        return $this->scopeWildcards[$scope] = false;
+    }
+
+    /**
+     * The expressions a scope assigns to a variable with a plain `=`, when nothing else touches
+     * it. Besides those assignments and a parameter's own declaration, only $queried, the
+     * occurrence being judged, may appear, and, by $mode: with 'read', the receiver of a method
+     * in READ_ONLY_METHODS called with literal arguments (see argumentsAreLiterals()); with
+     * 'strict', nothing else.
+     *
+     * Null for any other touch: an index or property write, a compound, by-reference or
+     * destructuring assignment, a foreach, catch, static or global variable, a closure's `use`,
+     * passing it to any call, any other method call, a read inside an arrow function nested in
+     * the scope, a read that comes before the first assignment, a scope that may write any
+     * variable (see scopeMayWriteAnyVariable()), or, in top-level code, which the file shares
+     * with every function, a `global` statement or `$GLOBALS` access of the name anywhere in
+     * the file (see fileGlobalNames()).
+     *
+     * @param  'strict'|'read'  $mode
+     * @return list<Node\Expr>|null
+     */
+    private function untouchedAssignments(int $scope, string $name, FunctionScopeIndex $index, ?Node\Expr\Variable $queried, string $mode): ?array
+    {
+        $scan = $this->occurrenceScan($scope, $name, $index, $mode);
+
+        if ($scan === null) {
+            return null;
+        }
+
+        [$assigned, $touches, $firstRead, $firstAssignment] = $scan;
+
+        foreach ($touches as $touch) {
+            if ($touch !== $queried) {
+                return null;
+            }
+        }
+
+        return $assigned !== [] && $firstRead < $firstAssignment ? null : $assigned;
+    }
+
+    /**
+     * The occurrences of a variable in a scope, sorted once per scope, name and mode: the
+     * expressions it is assigned, the occurrences that touch it otherwise, and where its first
+     * read and first assignment start. Null when the variable is unreadable as a whole.
+     *
+     * @param  'strict'|'read'  $mode
+     * @return array{list<Node\Expr>, list<Node\Expr\Variable>, int, int}|null
+     */
+    private function occurrenceScan(int $scope, string $name, FunctionScopeIndex $index, string $mode): ?array
+    {
+        $key = $scope.':'.$name.':'.$mode;
+
+        if (array_key_exists($key, $this->occurrenceScans)) {
+            return $this->occurrenceScans[$key];
+        }
+
+        return $this->occurrenceScans[$key] = $this->scanOccurrences($scope, $name, $index, $mode);
+    }
+
+    /**
+     * @param  'strict'|'read'  $mode
+     * @return array{list<Node\Expr>, list<Node\Expr\Variable>, int, int}|null
+     */
+    private function scanOccurrences(int $scope, string $name, FunctionScopeIndex $index, string $mode): ?array
+    {
+        if ($this->scopeMayWriteAnyVariable($scope, $index)) {
+            return null;
+        }
+
+        if ($index->functionOf($scope) === null) {
+            $globals = $this->fileGlobalNames();
+            if ($globals === null || isset($globals[$name])) {
+                return null;
+            }
+        }
+
+        // An arrow function captures the variable and may call anything on it, unless its own
+        // parameter of that name shadows it.
+        foreach ($index->arrowFunctionScopesWithin($scope) as $arrowScope) {
+            $arrow = $index->functionOf($arrowScope);
+
+            if ($index->variablesNamed($arrowScope, $name) !== []
+                && ($arrow === null || $this->parameterNamed($arrow, $name) === null)) {
+                return null;
+            }
+        }
+
+        $assigned = [];
+        $touches = [];
+        $firstRead = PHP_INT_MAX;
+        $firstAssignment = PHP_INT_MAX;
+
+        foreach ($index->variablesNamed($scope, $name) as $occurrence) {
+            $parent = $index->parentOf($occurrence);
+
+            if ($parent instanceof Node\Param) {
+                continue;
+            }
+
+            if ($parent instanceof Node\Expr\Assign && $parent->var === $occurrence) {
+                $assigned[] = $parent->expr;
+                $firstAssignment = min($firstAssignment, $occurrence->getStartFilePos());
+
+                continue;
+            }
+
+            $firstRead = min($firstRead, $occurrence->getStartFilePos());
+
+            $isReceiver = ($parent instanceof Node\Expr\MethodCall || $parent instanceof Node\Expr\NullsafeMethodCall)
+                && $parent->var === $occurrence;
+
+            if ($isReceiver && $mode === 'read'
+                && $parent->name instanceof Node\Identifier
+                && in_array($parent->name->toLowerString(), self::READ_ONLY_METHODS, true)
+                && $this->argumentsAreLiterals($parent, $index)) {
+                continue;
+            }
+
+            $touches[] = $occurrence;
+
+            // More than one touch can never be just the occurrence being judged.
+            if (count($touches) > 1) {
+                return null;
+            }
+        }
+
+        return [$assigned, $touches, $firstRead, $firstAssignment];
+    }
+
+    /**
+     * The names the file's `global` statements and `$GLOBALS['name']` accesses reach, any of
+     * which may change the top-level variable of that name from inside a function. Null when a
+     * `$GLOBALS` access names no literal key, so it may reach any. Read once per file.
+     *
+     * @return array<string, true>|null
+     */
+    private function fileGlobalNames(): ?array
+    {
+        if ($this->fileGlobals !== false) {
+            return $this->fileGlobals;
+        }
+
+        $names = [];
+
+        foreach ((new NodeFinder)->find($this->currentAst, static fn (Node $node): bool => $node instanceof Node\Stmt\Global_
+            || ($node instanceof Node\Expr\Variable && $node->name === 'GLOBALS')) as $node) {
+            if ($node instanceof Node\Stmt\Global_) {
+                foreach ($node->vars as $var) {
+                    if ($var instanceof Node\Expr\Variable && is_string($var->name)) {
+                        $names[$var->name] = true;
+                    }
+                }
+
+                continue;
+            }
+
+            $parent = $this->scopeIndex()->parentOf($node);
+            if (! $parent instanceof Node\Expr\ArrayDimFetch || $parent->var !== $node || ! $parent->dim instanceof Node\Scalar\String_) {
+                return $this->fileGlobals = null;
+            }
+
+            $names[$parent->dim->value] = true;
+        }
+
+        return $this->fileGlobals = $names;
+    }
+
+    /**
+     * True for a chain that builds Laravel's HTTP client or a response from it: a static call on
+     * the Http facade or a class of Laravel's HTTP client, a parameter never touched and typed
+     * as such a class (see parameterIsHttpClient()), or `$this` fetching a property so typed,
+     * followed by any method calls.
+     *
+     * The arguments only choose what is fetched, so any argument counts unless it may be called
+     * back (see anyArgumentMayBeCallback()). A method in CALLBACK_CHAIN_METHODS, such as then()
+     * or retry(), takes only numbers and constants (see argumentsAreInertScalars()), since a
+     * variable, a string or an array may name a callable.
+     */
+    private function isHttpClientChain(Node\Expr $expr, FunctionScopeIndex $index): bool
+    {
+        while ($expr instanceof Node\Expr\MethodCall || $expr instanceof Node\Expr\NullsafeMethodCall) {
+            if (! $expr->name instanceof Node\Identifier
+                || $this->anyArgumentMayBeCallback($expr)
+                || (in_array($expr->name->toLowerString(), self::CALLBACK_CHAIN_METHODS, true) && ! $this->argumentsAreInertScalars($expr))) {
+                return false;
+            }
+
+            $expr = $expr->var;
+        }
+
+        if ($expr instanceof Node\Expr\StaticCall) {
+            $fqn = $expr->class instanceof Node\Name ? strtolower((string) $index->resolvedClassName($expr->class)) : '';
+
+            return (in_array($fqn, self::HTTP_FACADES, true) || $this->isHttpClientClass($fqn))
+                && $expr->name instanceof Node\Identifier
+                && ! str_starts_with($expr->name->toLowerString(), 'getfacade')
+                && ! in_array($expr->name->toLowerString(), self::CALLBACK_CHAIN_METHODS, true)
+                && ! $this->anyArgumentMayBeCallback($expr);
+        }
+
+        if ($expr instanceof Node\Expr\Variable) {
+            return $this->parameterIsHttpClient($expr, $index);
+        }
+
+        return $expr instanceof Node\Expr\PropertyFetch && $this->isThis($expr->var) && $this->thisPropertyIsHttpClient($expr, $index);
+    }
+
+    /**
+     * True when an argument of a call may be called back: it is spread, or holds a closure, an
+     * arrow function, a first-class callable, or a string naming a function.
+     */
+    private function anyArgumentMayBeCallback(Node\Expr\CallLike $call): bool
+    {
+        foreach ($call->getRawArgs() as $arg) {
+            if (! $arg instanceof Node\Arg || $arg->unpack) {
+                return true;
+            }
+
+            $callback = (new NodeFinder)->findFirst($arg->value, static fn (Node $node): bool => $node instanceof Node\Expr\Closure
+                || $node instanceof Node\Expr\ArrowFunction
+                || $node instanceof Node\VariadicPlaceholder
+                || ($node instanceof Node\Scalar\String_ && function_exists($node->value)));
+
+            if ($callback !== null) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * True when every argument of a call is a number, a constant or a class constant other than
+     * `::class`: nothing that can name a callable, as a string or an array can.
+     */
+    private function argumentsAreInertScalars(Node\Expr\CallLike $call): bool
+    {
+        foreach ($call->getRawArgs() as $arg) {
+            $value = $arg instanceof Node\Arg && ! $arg->unpack ? $arg->value : null;
+
+            if ($value instanceof Node\Expr\UnaryMinus || $value instanceof Node\Expr\UnaryPlus) {
+                $value = $value->expr;
+            }
+
+            $inert = $value instanceof Node\Scalar\Int_
+                || $value instanceof Node\Scalar\Float_
+                || $value instanceof Node\Expr\ConstFetch
+                || ($value instanceof Node\Expr\ClassConstFetch && $value->name instanceof Node\Identifier && $value->name->toLowerString() !== 'class');
+
+            if (! $inert) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * True for `new` of a class that is not the request (see classProvablyNotRequest()), given
+     * only literals (see isLiteral()), with no method called on the result.
+     */
+    private function isLiteralConstruction(Node\Expr $expr, FunctionScopeIndex $index): bool
+    {
+        $fqn = $expr instanceof Node\Expr\New_ && $expr->class instanceof Node\Name ? $index->resolvedClassName($expr->class) : null;
+
+        return $expr instanceof Node\Expr\New_ && $fqn !== null && $this->classProvablyNotRequest($fqn) && $this->argumentsAreLiterals($expr, $index);
+    }
+
+    /**
+     * True for collect() or Collection::make() given only literals (see isLiteral()), with no
+     * method called on the result. The collection's own class is not read: it is built from
+     * literals alone.
+     */
+    private function isCollectionConstruction(Node\Expr $expr, FunctionScopeIndex $index): bool
+    {
+        if ($expr instanceof Node\Expr\FuncCall) {
+            return $expr->name instanceof Node\Name
+                && $this->resolvedFunction($expr->name, $index) === 'collect'
+                && $this->argumentsAreLiterals($expr, $index);
+        }
+
+        return $expr instanceof Node\Expr\StaticCall
+            && $expr->class instanceof Node\Name
+            && strtolower((string) $index->resolvedClassName($expr->class)) === self::COLLECTION_CLASS
+            && $expr->name instanceof Node\Identifier
+            && $expr->name->toLowerString() === 'make'
+            && $this->argumentsAreLiterals($expr, $index);
+    }
+
+    /**
+     * True for a literal: a scalar, a constant or class constant, a string built from literals,
+     * an array literal of literals, or config() or env() given only literals. A variable, a
+     * closure and any other call are not literals.
+     */
+    private function isLiteral(Node\Expr $expr, FunctionScopeIndex $index): bool
+    {
+        if ($expr instanceof Node\Scalar\InterpolatedString) {
+            foreach ($expr->parts as $part) {
+                if ($part instanceof Node\Expr && ! $this->isLiteral($part, $index)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        if ($expr instanceof Node\Scalar || $expr instanceof Node\Expr\ConstFetch
+            || ($expr instanceof Node\Expr\ClassConstFetch && $expr->class instanceof Node\Name)) {
+            return true;
+        }
+
+        if ($expr instanceof Node\Expr\BinaryOp\Concat) {
+            return $this->isLiteral($expr->left, $index) && $this->isLiteral($expr->right, $index);
+        }
+
+        if ($expr instanceof Node\Expr\Array_) {
+            foreach ($expr->items as $item) {
+                if ($item === null || $item->byRef || $item->unpack
+                    || ($item->key !== null && ! $this->isLiteral($item->key, $index))
+                    || ! $this->isLiteral($item->value, $index)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return $expr instanceof Node\Expr\FuncCall
+            && $expr->name instanceof Node\Name
+            && in_array($this->resolvedFunction($expr->name, $index), ['config', 'env'], true)
+            && $this->argumentsAreLiterals($expr, $index);
+    }
+
+    /**
+     * True when every argument of a call is a literal (see isLiteral()), none of them spread.
+     */
+    private function argumentsAreLiterals(Node\Expr\CallLike $call, FunctionScopeIndex $index): bool
+    {
+        foreach ($call->getRawArgs() as $arg) {
+            if (! $arg instanceof Node\Arg || $arg->unpack || ! $this->isLiteral($arg->value, $index)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * The lower-cased function a call by this name reaches.
+     */
+    private function resolvedFunction(Node\Name $name, FunctionScopeIndex $index): string
+    {
+        return $index->resolvedFunctionName($name) ?? strtolower($name->toString());
+    }
+
+    /**
+     * True for one of PHP's own functions that only compute a value from their arguments: the
+     * array_, str_ and mb_ families and PURE_INTERNAL_FUNCTIONS, less those that call back
+     * (CALLBACK_FUNCTIONS and the array_u*, array_diff_u* and array_intersect_u* families).
+     * Functions that read input or files, such as file_get_contents() or filter_input_array(),
+     * invoke a callable by name, such as call_user_func(), or read variables, such as
+     * compact(), are not among them.
+     */
+    private function isPureInternalFunction(string $function): bool
+    {
+        $function = strtolower($function);
+
+        return (str_starts_with($function, 'array_') || str_starts_with($function, 'str_') || str_starts_with($function, 'mb_')
+                || in_array($function, self::PURE_INTERNAL_FUNCTIONS, true))
+            && ! in_array($function, self::CALLBACK_FUNCTIONS, true)
+            && ! preg_match('/^array_(u|diff_u|intersect_u)/', $function)
+            && $this->isInternalFunction($function);
+    }
+
+    private function isInternalFunction(string $function): bool
+    {
+        return function_exists($function) && (new \ReflectionFunction($function))->isInternal();
+    }
+
+    private function isThis(Node\Expr $expr): bool
+    {
+        return $expr instanceof Node\Expr\Variable && $expr->name === 'this';
+    }
+
+    /**
+     * True when the variable a method or property chain starts from is a parameter of its
+     * scope's function, never touched in the body, typed only as Laravel's HTTP client. Any
+     * other typed object may hand the request back, as a container's make() or a router's
+     * getCurrentRequest() does.
+     */
+    private function parameterIsHttpClient(Node\Expr\Variable $root, FunctionScopeIndex $index): bool
+    {
+        $scope = $index->scopeOf($root);
+        $function = $scope !== null ? $index->functionOf($scope) : null;
+
+        if ($scope === null || $function === null || ! is_string($root->name)) {
+            return false;
+        }
+
+        $param = $this->parameterNamed($function, $root->name);
+
+        return $param !== null
+            && ! $param->byRef
+            && $this->untouchedAssignments($scope, $root->name, $index, $root, 'read') === []
+            && $this->typeProvablyExcludes($param->type, fn (string $fqn): bool => $this->isHttpClientClass($fqn), $index);
+    }
+
+    /**
+     * True when `$this->name` fetches a property the enclosing class declares, as a property or
+     * a promoted constructor parameter, typed only as Laravel's HTTP client. An untyped
+     * property, one a trait or a parent declares, and a dynamic name are not proven.
+     */
+    private function thisPropertyIsHttpClient(Node\Expr\PropertyFetch $fetch, FunctionScopeIndex $index): bool
+    {
+        return $this->typeProvablyExcludes($this->declaredPropertyType($fetch, $index), fn (string $fqn): bool => $this->isHttpClientClass($fqn), $index);
+    }
+
+    /**
+     * The type the enclosing class declares for the property `$this->name` fetches, as a
+     * property or a promoted constructor parameter. Null for an untyped or static property, one
+     * a trait or a parent declares, one fetched by a dynamic name, or a fetch outside a named or
+     * anonymous class.
+     */
+    private function declaredPropertyType(Node\Expr\PropertyFetch $fetch, FunctionScopeIndex $index): ?Node
+    {
+        if (! $fetch->name instanceof Node\Identifier) {
+            return null;
+        }
+
+        $class = $index->parentOf($fetch);
+        while ($class !== null && ! $class instanceof Node\Stmt\ClassLike) {
+            $class = $index->parentOf($class);
+        }
+
+        if (! $class instanceof Node\Stmt\Class_) {
+            return null;
+        }
+
+        $name = $fetch->name->toString();
+        $type = null;
+
+        foreach ($class->getProperties() as $property) {
+            foreach ($property->isStatic() ? [] : $property->props as $prop) {
+                if ($prop->name->toString() === $name) {
+                    $type = $property->type;
+                }
+            }
+        }
+
+        foreach ($class->getMethod('__construct')?->getParams() ?? [] as $param) {
+            if ($param->flags !== 0 && $param->var instanceof Node\Expr\Variable && $param->var->name === $name) {
+                $type = $param->type;
+            }
+        }
+
+        return $type;
     }
 }

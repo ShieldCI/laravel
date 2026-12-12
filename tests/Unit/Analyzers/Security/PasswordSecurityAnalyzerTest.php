@@ -13147,6 +13147,331 @@ PHP;
         }
     }
 
+    // ==================== Directory Rules Match the Project Path ====================
+
+    /**
+     * A directory rule such as "skip tests/" describes the project's own layout, so a
+     * checkout that sits below a directory of that name is still analyzed.
+     *
+     * @dataProvider findingUnderParentDirectoryProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('findingUnderParentDirectoryProvider')]
+    public function test_reports_finding_of_a_project_under_a_parent_directory(string $parent, array $files, string $message): void
+    {
+        $result = $this->analyzeProjectUnder($parent, $files, ['app']);
+
+        $this->assertHasIssueContaining($message, $result);
+    }
+
+    /**
+     * @return array<string, array{string, array<string, string>, string}>
+     */
+    public static function findingUnderParentDirectoryProvider(): array
+    {
+        $weakHash = [
+            'app/Http/Controllers/AccountController.php' => self::weakHashController(),
+        ];
+        $shortRule = [
+            'app/Http/Requests/SignupRequest.php' => self::shortPasswordRuleClass('App\\Http\\Requests', 'SignupRequest'),
+        ];
+        $shortRuleInController = [
+            'app/Http/Controllers/SignupController.php' => self::shortPasswordRuleClass('App\\Http\\Controllers', 'SignupController'),
+        ];
+        $noDefaults = [
+            'app/Providers/AppServiceProvider.php' => self::emptyServiceProvider(),
+            'app/Http/Controllers/SessionController.php' => self::loginController(),
+        ];
+        $rehashOff = [
+            'config/hashing.php' => '<?php return ["driver" => "bcrypt", "bcrypt" => ["rounds" => 12], "rehash_on_login" => false];',
+            'app/Http/Controllers/SessionController.php' => self::loginController(),
+        ];
+
+        $md5 = 'Weak hashing function md5() used for password';
+        $min = 'Password validation requires only 6 characters';
+        $defaults = 'No Password::defaults() configured in service providers';
+        $rehash = 'Password rehashing on login is disabled';
+
+        return [
+            'weak hash, neutral parent' => ['srv/web', $weakHash, $md5],
+            'weak hash under tests' => ['srv/tests', $weakHash, $md5],
+            'weak hash under Tests' => ['srv/Tests', $weakHash, $md5],
+            'weak hash under vendor' => ['srv/vendor', $weakHash, $md5],
+            'weak hash under database/seeders' => ['srv/database/seeders', $weakHash, $md5],
+            'weak hash under database/factories' => ['srv/database/factories', $weakHash, $md5],
+            'short rule in a request, neutral parent' => ['srv/web', $shortRule, $min],
+            'short rule in a controller, neutral parent' => ['srv/web', $shortRuleInController, $min],
+            'short rule under tests' => ['srv/tests', $shortRule, $min],
+            'short rule under Tests' => ['srv/Tests', $shortRule, $min],
+            'short rule under vendor' => ['srv/vendor', $shortRule, $min],
+            'short rule in a controller under tests' => ['srv/tests', $shortRuleInController, $min],
+            'no defaults, neutral parent' => ['srv/web', $noDefaults, $defaults],
+            'no defaults under tests' => ['srv/tests', $noDefaults, $defaults],
+            'no defaults under Tests' => ['srv/Tests', $noDefaults, $defaults],
+            'no defaults under vendor' => ['srv/vendor', $noDefaults, $defaults],
+            'rehash off, neutral parent' => ['srv/web', $rehashOff, $rehash],
+            'rehash off under tests' => ['srv/tests', $rehashOff, $rehash],
+            'rehash off under Tests' => ['srv/Tests', $rehashOff, $rehash],
+            'rehash off under vendor' => ['srv/vendor', $rehashOff, $rehash],
+        ];
+    }
+
+    /**
+     * Only the project's own Requests/ and Controllers/ directories hold validation rules,
+     * so a checkout below a directory of that name does not make every file a rule file.
+     *
+     * @dataProvider noFindingUnderParentDirectoryProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('noFindingUnderParentDirectoryProvider')]
+    public function test_parent_directory_does_not_make_a_service_a_rule_file(string $parent, array $files, string $message): void
+    {
+        $result = $this->analyzeProjectUnder($parent, $files, ['app']);
+
+        $this->assertNoIssueContaining($message, $result);
+    }
+
+    /**
+     * @return array<string, array{string, array<string, string>, string}>
+     */
+    public static function noFindingUnderParentDirectoryProvider(): array
+    {
+        $shortRule = [
+            'app/Services/PasswordRules.php' => self::shortPasswordRuleClass('App\\Services', 'PasswordRules'),
+        ];
+        $passwordKey = [
+            'app/Providers/AppServiceProvider.php' => self::emptyServiceProvider(),
+            'app/Services/PasswordRules.php' => "<?php\n\nnamespace App\\Services;\n\nclass PasswordRules\n{\n    public function rules(): array\n    {\n        return ['password' => 'required'];\n    }\n}\n",
+        ];
+
+        $min = 'Password validation requires only';
+        $defaults = 'No Password::defaults() configured';
+
+        return [
+            'short rule, neutral parent' => ['srv/web', $shortRule, $min],
+            'short rule under Controllers' => ['srv/Controllers', $shortRule, $min],
+            'short rule under Requests' => ['srv/Requests', $shortRule, $min],
+            'password key, neutral parent' => ['srv/web', $passwordKey, $defaults],
+            'password key under Controllers' => ['srv/Controllers', $passwordKey, $defaults],
+            'password key under Requests' => ['srv/Requests', $passwordKey, $defaults],
+        ];
+    }
+
+    /**
+     * The project's own tests, vendor, seeders and factories are still skipped.
+     *
+     * @dataProvider ownSkippedDirectoryProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('ownSkippedDirectoryProvider')]
+    public function test_still_skips_the_projects_own_directory(array $files, string $message): void
+    {
+        $result = $this->analyzeProjectUnder('srv/web', $files, ['']);
+
+        $this->assertNoIssueContaining($message, $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, string}>
+     */
+    public static function ownSkippedDirectoryProvider(): array
+    {
+        $cases = [];
+
+        foreach (['tests', 'Tests', 'vendor', 'database/seeders', 'database/factories'] as $directory) {
+            $cases["weak hash in own {$directory}"] = [
+                [$directory.'/Http/Controllers/AccountController.php' => self::weakHashController()],
+                'Weak hashing function md5()',
+            ];
+        }
+
+        foreach (['tests', 'Tests', 'vendor'] as $directory) {
+            $cases["short rule in own {$directory}"] = [
+                [$directory.'/Http/Requests/SignupRequest.php' => self::shortPasswordRuleClass('App\\Http\\Requests', 'SignupRequest')],
+                'Password validation requires only',
+            ];
+            $cases["login flow in own {$directory}, no defaults"] = [
+                [
+                    'app/Providers/AppServiceProvider.php' => self::emptyServiceProvider(),
+                    $directory.'/Http/Controllers/SessionController.php' => self::loginController(),
+                ],
+                'No Password::defaults() configured',
+            ];
+            $cases["login flow in own {$directory}, rehash off"] = [
+                [
+                    'config/hashing.php' => '<?php return ["driver" => "bcrypt", "bcrypt" => ["rounds" => 12], "rehash_on_login" => false];',
+                    $directory.'/Http/Controllers/SessionController.php' => self::loginController(),
+                ],
+                'Password rehashing on login is disabled',
+            ];
+        }
+
+        return $cases;
+    }
+
+    public function test_own_directory_skip_is_not_vacuous(): void
+    {
+        // Same layout as the skipped cases, with the file moved into app/: it is reported.
+        $result = $this->analyzeProjectUnder('srv/web', [
+            'app/Http/Controllers/AccountController.php' => self::weakHashController(),
+        ], ['']);
+
+        $this->assertHasIssueContaining('Weak hashing function md5()', $result);
+    }
+
+    /**
+     * Provider and sibling-page lookups list a directory under the base path, so a base
+     * path holding glob metacharacters such as brackets must not hide its files.
+     *
+     * @dataProvider globMetacharacterParentProvider
+     */
+    #[DataProvider('globMetacharacterParentProvider')]
+    public function test_finds_password_defaults_in_another_provider_under_any_base_path(string $parent): void
+    {
+        $result = $this->analyzeProjectUnder($parent, [
+            'app/Providers/AppServiceProvider.php' => self::emptyServiceProvider(),
+            'app/Providers/PolicyServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\ServiceProvider;\nuse Illuminate\\Validation\\Rules\\Password;\n\nclass PolicyServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        Password::defaults(fn () => Password::min(12));\n    }\n}\n",
+            'app/Http/Controllers/SessionController.php' => self::loginController(),
+        ], ['app']);
+
+        $this->assertNoIssueContaining('No Password::defaults() configured', $result);
+    }
+
+    /**
+     * @dataProvider globMetacharacterParentProvider
+     */
+    #[DataProvider('globMetacharacterParentProvider')]
+    public function test_finds_hashing_sibling_page_under_any_base_path(string $parent): void
+    {
+        $createPage = <<<'PHP'
+<?php
+
+namespace App\Filament\Resources\Staff\Pages;
+
+use App\Models\User;
+use Filament\Resources\Pages\CreateRecord;
+use Illuminate\Database\Eloquent\Model;
+
+class CreateStaffMember extends CreateRecord
+{
+    protected function handleRecordCreation(array $data): Model
+    {
+        $user = new User;
+        $user->password = $data['password'];
+        $user->save();
+
+        return $user;
+    }
+}
+PHP;
+
+        $editPage = <<<'PHP'
+<?php
+
+namespace App\Filament\Resources\Staff\Pages;
+
+use Filament\Forms;
+use Filament\Resources\Pages\EditRecord;
+use Filament\Schemas\Schema;
+use Illuminate\Support\Facades\Hash;
+
+class EditStaffMember extends EditRecord
+{
+    public function form(Schema $schema): Schema
+    {
+        return $schema->schema([
+            Forms\Components\TextInput::make('password')
+                ->dehydrateStateUsing(fn (string $state): string => Hash::make($state)),
+        ]);
+    }
+}
+PHP;
+
+        $result = $this->analyzeProjectUnder($parent, [
+            'app/Filament/Resources/Staff/Pages/CreateStaffMember.php' => $createPage,
+            'app/Filament/Resources/Staff/Pages/EditStaffMember.php' => $editPage,
+        ], ['app']);
+
+        $this->assertNotSame(Status::Error, $result->getStatus());
+        $this->assertNull($this->findIssueByType($result, 'plain_text_password'));
+    }
+
+    public function test_create_page_without_hashing_sibling_is_reported_under_a_bracketed_base_path(): void
+    {
+        // Control for the sibling case: without the EditRecord page the write is reported.
+        $result = $this->analyzeProjectUnder('srv/[client]', [
+            'app/Filament/Resources/Staff/Pages/CreateStaffMember.php' => "<?php\n\nnamespace App\\Filament\\Resources\\Staff\\Pages;\n\nuse App\\Models\\User;\nuse Filament\\Resources\\Pages\\CreateRecord;\nuse Illuminate\\Database\\Eloquent\\Model;\n\nclass CreateStaffMember extends CreateRecord\n{\n    protected function handleRecordCreation(array \$data): Model\n    {\n        \$user = new User;\n        \$user->password = \$data['password'];\n        \$user->save();\n\n        return \$user;\n    }\n}\n",
+        ], ['app']);
+
+        $this->assertNotNull($this->findIssueByType($result, 'plain_text_password'));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function globMetacharacterParentProvider(): array
+    {
+        return [
+            'neutral parent' => ['srv/client'],
+            'bracketed parent' => ['srv/[client]'],
+            'bracketed range parent' => ['srv/[a-z]'],
+        ];
+    }
+
+    /**
+     * @param  array<string, string>  $files  paths inside the project
+     * @param  array<int, string>  $paths
+     */
+    private function analyzeProjectUnder(string $parent, array $files, array $paths): ResultInterface
+    {
+        $files += ['config/hashing.php' => '<?php return ["driver" => "bcrypt", "bcrypt" => ["rounds" => 12]];'];
+
+        $prefixed = [];
+        foreach ($files as $path => $contents) {
+            $prefixed[$parent.'/shop/'.$path] = $contents;
+        }
+
+        $tempDir = $this->createTempDirectory($prefixed);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$parent.'/shop');
+        $analyzer->setPaths($paths);
+
+        return $analyzer->analyze();
+    }
+
+    private function assertNoIssueContaining(string $text, ResultInterface $result): void
+    {
+        $this->assertNotSame(Status::Error, $result->getStatus());
+
+        foreach ($result->getIssues() as $issue) {
+            $this->assertStringNotContainsString($text, $issue->message, 'Unexpected issue at '.$issue->location);
+        }
+    }
+
+    private static function weakHashController(): string
+    {
+        return "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass AccountController\n{\n    public function store(\$request)\n    {\n        \$password = md5(\$request->password);\n    }\n}\n";
+    }
+
+    private static function shortPasswordRuleClass(string $namespace, string $class): string
+    {
+        return "<?php\n\nnamespace {$namespace};\n\nclass {$class}\n{\n    public function rules(): array\n    {\n        return ['password' => 'required|min:6'];\n    }\n}\n";
+    }
+
+    private static function emptyServiceProvider(): string
+    {
+        return "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\ServiceProvider;\n\nclass AppServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n    }\n}\n";
+    }
+
+    private static function loginController(): string
+    {
+        return "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Illuminate\\Support\\Facades\\Auth;\n\nclass SessionController\n{\n    public function store(\$request)\n    {\n        return Auth::attempt(\$request->only('email', 'password'));\n    }\n}\n";
+    }
+
     private function analyzePasswordHashCall(string $call): ResultInterface
     {
         $code = "<?php\n\nnamespace App\\Services;\n\nclass HashService\n{\n    public function hash(string \$password): string\n    {\n        return {$call};\n    }\n}\n";

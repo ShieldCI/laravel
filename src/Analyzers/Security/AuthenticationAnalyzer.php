@@ -294,8 +294,19 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
     public function shouldRun(): bool
     {
-        $routePath = $this->buildPath('routes');
-        $hasRoutes = is_dir($routePath) && ! empty($this->getRouteFiles());
+        // Any route file not excluded, at any depth: which nested files a load reaches is
+        // known only once the analysis runs
+        try {
+            $routeFiles = (new BootstrapRouteParser($this->getBasePath(), $this->parser))->phpFilesUnder('routes');
+        } catch (\UnexpectedValueException) {
+            // A directory under routes/ that cannot be opened: run when a graded file lists
+            // directly under routes/, so the analysis reports it as this analyzer's error
+            // instead of it escaping the whole run
+            $routeFiles = null;
+        }
+        $hasRoutes = $routeFiles === null
+            ? $this->getGradedRouteFiles() !== []
+            : array_filter($routeFiles, fn (string $file): bool => ! $this->isExcludedPath($file)) !== [];
 
         // Check if there are any PHP files to analyze (controllers)
         $hasPhpFiles = ! empty($this->getPhpFiles());
@@ -378,14 +389,15 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         $issues = [];
 
-        // First pass: Build map of public controller methods from routes
+        // First pass: Build map of public controller methods from routes, excluded files
+        // included, as their routes still run and reach the controllers graded below
         $routeFiles = $this->getRouteFiles();
         foreach ($routeFiles as $file) {
             $this->buildPublicControllerMap($file);
         }
 
         // Check route files
-        foreach ($routeFiles as $file) {
+        foreach ($this->getGradedRouteFiles() as $file) {
             $this->checkRouteFile($file, $issues);
         }
 
@@ -1242,10 +1254,11 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         }
 
         // A file listed twice, such as through a symbolic link into a subdirectory, is graded
-        // where it is first listed, a file directly under routes/ before any nested one
+        // where it is first listed, a file directly under routes/ before any nested one. A
+        // listing excluded_paths takes out is not graded, so it leaves the file to the next
         $graded = [];
         foreach ($routeFiles as $path) {
-            if (! $listedNested($path)) {
+            if (! $listedNested($path) && ! $this->isExcludedPath($path)) {
                 $graded[$normalized($path)] = true;
             }
         }
@@ -1254,7 +1267,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             if (isset($graded[$normalized($path)])) {
                 continue;
             }
-            $graded[$normalized($path)] = true;
+            if (! $this->isExcludedPath($path)) {
+                $graded[$normalized($path)] = true;
+            }
             $registrations = $this->reachingRegistrations($normalized($path), $edges, [], $memo);
             $layers = [];
             $prefixes = [];
@@ -7004,6 +7019,18 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         // A file in a subdirectory is read only when a readable load reaches it
         return [...$files, ...$this->nestedRouteFiles];
+    }
+
+    /**
+     * The route files graded: those {@see self::getRouteFiles()} lists that excluded_paths
+     * does not exclude. The map of controller methods still reads every route file, as an
+     * excluded file's routes still run and reach the controllers they name.
+     *
+     * @return array<string>
+     */
+    private function getGradedRouteFiles(): array
+    {
+        return array_values(array_filter($this->getRouteFiles(), fn (string $file): bool => ! $this->isExcludedPath($file)));
     }
 
     /**

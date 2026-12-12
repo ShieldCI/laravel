@@ -8853,4 +8853,503 @@ foreach (['web'] as $guard) {
 }
 PHP]));
     }
+
+    /**
+     * @dataProvider overCapChainDepthProvider
+     */
+    #[DataProvider('overCapChainDepthProvider')]
+    public function test_a_login_route_under_a_chain_of_distinct_registrations_is_reported(int $depth): void
+    {
+        $result = $this->analyzeRoutesOnly($this->chainFiles($depth));
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Login route "/login" lacks rate limiting protection', $result);
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function overCapChainDepthProvider(): array
+    {
+        return [
+            'under the cap' => [3],
+            'twenty files deep' => [20],
+            'twenty-four files deep' => [24],
+        ];
+    }
+
+    public function test_a_throttle_around_a_chain_at_the_registration_cap_covers_its_login_route(): void
+    {
+        // l8 is reached by exactly 256 distinct registrations
+        $this->assertPassed($this->analyzeRoutesOnly($this->chainFiles(8, throttleL0: true)));
+    }
+
+    public function test_a_throttle_around_a_chain_past_the_registration_cap_covers_its_login_route(): void
+    {
+        // l9 onward hold their registrations scope-free, and every one carries the throttle
+        $this->assertPassed($this->analyzeRoutesOnly($this->chainFiles(20, throttleL0: true)));
+    }
+
+    /**
+     * @dataProvider prefixedRegistrationCountProvider
+     */
+    #[DataProvider('prefixedRegistrationCountProvider')]
+    public function test_a_throttle_around_many_prefixed_registrations_of_one_file_covers_its_login_route(int $count): void
+    {
+        $this->assertPassed($this->analyzeRoutesOnly($this->prefixedRegistrations($count, unthrottled: null)));
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function prefixedRegistrationCountProvider(): array
+    {
+        return [
+            'at the cap' => [256],
+            'past the cap' => [257],
+        ];
+    }
+
+    public function test_one_unthrottled_registration_among_many_prefixed_ones_is_reported(): void
+    {
+        $result = $this->analyzeRoutesOnly($this->prefixedRegistrations(257, unthrottled: 256));
+
+        $this->assertFailed($result);
+        $this->assertSame(['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+        $this->assertStringEndsWith('shared.php', $this->issueFiles($result)[0]);
+    }
+
+    public function test_a_file_loaded_by_a_file_past_the_registration_cap_gets_the_registration_that_passed_it(): void
+    {
+        // The unthrottled registration is shared.php's 257th, read after child.php has its
+        // first 256, all throttled
+        $files = $this->prefixedRegistrations(257, unthrottled: 256);
+        $files['routes/shared.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::prefix('in')->group(function () { require __DIR__.'/child.php'; });\n";
+        $files['routes/child.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+
+        $result = $this->analyzeRoutesOnly($files);
+
+        $this->assertFailed($result);
+        $this->assertSame(['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+        $this->assertStringEndsWith('child.php', $this->issueFiles($result)[0]);
+    }
+
+    /**
+     * @dataProvider providerRegistrationProvider
+     */
+    #[DataProvider('providerRegistrationProvider')]
+    public function test_many_provider_registrations_that_never_name_the_web_group_are_reported(string $registration, int $count): void
+    {
+        // The web group throttles, but none of the registrations names it
+        $registrations = '';
+        for ($i = 0; $i < $count; $i++) {
+            $registrations .= '            '.str_replace('{i}', (string) $i, $registration)."\n";
+        }
+
+        $result = $this->analyzeRoutesOnly([
+            'app/Http/Kernel.php' => self::appKernel("protected \$middlewareGroups = ['web' => ['throttle:60,1', \\Illuminate\\Session\\Middleware\\StartSession::class]];"),
+            'app/Providers/RouteServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Foundation\\Support\\Providers\\RouteServiceProvider as ServiceProvider;\nuse Illuminate\\Support\\Facades\\Route;\n\n"
+                ."class RouteServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        \$this->routes(function () {\n{$registrations}        });\n    }\n}\n",
+            'routes/shared.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertSame(['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+        $this->assertStringEndsWith('shared.php', $this->issueFiles($result)[0]);
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function providerRegistrationProvider(): array
+    {
+        return [
+            'one middleware under many prefixes, past the cap' => ["Route::middleware('auth')->prefix('loc{i}')->group(base_path('routes/shared.php'));", 257],
+            'a middleware of its own each' => ["Route::middleware('m{i}')->group(base_path('routes/shared.php'));", 33],
+        ];
+    }
+
+    public function test_many_throttled_registrations_with_distinct_middleware_pass(): void
+    {
+        $registrations = '';
+        for ($i = 0; $i < 33; $i++) {
+            $registrations .= "Route::middleware(['throttle:5,1', 'm{$i}'])->group(base_path('routes/shared.php'));\n";
+        }
+
+        $this->assertPassed($this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$registrations,
+            'routes/shared.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n",
+        ]));
+    }
+
+    public function test_many_throttled_registrations_with_distinct_controllers_pass(): void
+    {
+        $registrations = '';
+        for ($i = 0; $i < 33; $i++) {
+            $registrations .= "Route::middleware('throttle:5,1')->controller(C{$i}::class)->group(base_path('routes/shared.php'));\n";
+        }
+
+        $this->assertPassed($this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$registrations,
+            'routes/shared.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n",
+        ]));
+    }
+
+    /**
+     * @dataProvider sharedPrefixCountProvider
+     */
+    #[DataProvider('sharedPrefixCountProvider')]
+    public function test_a_throttled_registration_sharing_a_prefix_with_an_unthrottled_one_covers_it(int $prefixes): void
+    {
+        // The last registration under 'dup' throttles, as each one under its own prefix does
+        $registrations = '';
+        for ($i = 0; $i < $prefixes; $i++) {
+            $registrations .= "Route::middleware('throttle:10,1')->prefix('loc{$i}')->group(base_path('routes/shared.php'));\n";
+        }
+        $registrations .= "Route::middleware('x')->prefix('dup')->group(base_path('routes/shared.php'));\n"
+            ."Route::middleware('throttle:10,1')->prefix('dup')->group(base_path('routes/shared.php'));\n";
+
+        $this->assertPassed($this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$registrations,
+            'routes/shared.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n",
+        ]));
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function sharedPrefixCountProvider(): array
+    {
+        return [
+            '32 registrations' => [30],
+            '33 registrations' => [31],
+            '34 registrations' => [32],
+        ];
+    }
+
+    /**
+     * @dataProvider cycleDepthProvider
+     */
+    #[DataProvider('cycleDepthProvider')]
+    public function test_an_unthrottled_path_through_a_load_cycle_is_reported(int $depth, bool $directLoadFirst): void
+    {
+        // f2 strips the throttle web.php gives f0 before it loads f3; f3 reaches f2 again
+        // through a chain of m files that each load the next twice
+        $header = "<?php\nuse Illuminate\\Support\\Facades\\Route;\n";
+        $prefixed = "Route::prefix('d')->group(function () { require __DIR__.'/f3.php'; });\n";
+        $direct = "require __DIR__.'/f1.php';\n";
+        $files = [
+            'routes/web.php' => $header."Route::middleware('throttle:5,1')->group(function () { require __DIR__.'/f0.php'; });\n",
+            'routes/f0.php' => $header.($directLoadFirst ? $direct.$prefixed : $prefixed.$direct),
+            'routes/f3.php' => $header."Route::post('/login', fn () => 1);\nrequire __DIR__.'/m0.php';\n",
+            'routes/f1.php' => $header."require __DIR__.'/f2.php';\n",
+            'routes/f2.php' => $header."Route::withoutMiddleware('throttle:5,1')->group(function () { require __DIR__.'/f3.php'; });\n",
+        ];
+        for ($k = 0; $k < $depth; $k++) {
+            $next = $k + 1 === $depth ? 'f1' : 'm'.($k + 1);
+            $files["routes/m{$k}.php"] = $header."Route::prefix('a')->group(function () { require __DIR__.'/{$next}.php'; });\nRoute::prefix('b')->group(function () { require __DIR__.'/{$next}.php'; });\n";
+        }
+
+        $result = $this->analyzeRoutesOnly($files);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Login route "/login" lacks rate limiting protection', $result);
+    }
+
+    /**
+     * @return array<string, array{int, bool}>
+     */
+    public static function cycleDepthProvider(): array
+    {
+        return [
+            'depth 5' => [5, false],
+            'depth 6' => [6, false],
+            'depth 6, direct load first' => [6, true],
+        ];
+    }
+
+    public function test_a_throttle_on_the_load_from_a_file_past_the_registration_cap_covers_the_loaded_file(): void
+    {
+        $files = $this->chainFiles(9);
+        $files['routes/l9.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::middleware('throttle:5,1')->group(function () { require __DIR__.'/z.php'; });\n";
+        $files['routes/z.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+
+        $this->assertPassed($this->analyzeRoutesOnly($files));
+    }
+
+    public function test_a_controller_group_on_the_load_from_a_file_past_the_registration_cap_covers_the_loaded_file(): void
+    {
+        $files = $this->chainFiles(9);
+        $files['app/Http/Controllers/Auth/SessionGate.php'] = $this->selfThrottlingController('App\\Http\\Controllers\\Auth', 'SessionGate');
+        $files['routes/l9.php'] = "<?php\nuse App\\Http\\Controllers\\Auth\\SessionGate;\nuse Illuminate\\Support\\Facades\\Route;\nRoute::controller(SessionGate::class)->group(function () { require __DIR__.'/z.php'; });\n";
+        $files['routes/z.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/signin', 'store');\n";
+
+        $this->assertPassed($this->analyzeApp($files));
+    }
+
+    /**
+     * @dataProvider loadOrderProvider
+     */
+    #[DataProvider('loadOrderProvider')]
+    public function test_a_file_reached_only_through_throttled_loads_is_not_reported_in_either_load_order(bool $reversed): void
+    {
+        // f1 is loaded only through groups that throttle, and the others through ones that
+        // do not; f2, f4, f5, f7 and f8 register no login route.
+        $graph = [
+            0 => [[8, 'c', false], [7, 'c', false], [3, 'a', false], 'login'],
+            1 => [[7, 'a', false], [7, '', false], [8, 'c', false], 'login'],
+            2 => [[7, 'b', false], [4, '', false]],
+            3 => [[5, 'c', false], [8, 'c', false], [1, 'c', true], 'login'],
+            4 => [[4, '', false], [4, 'c', false], [7, 'b', false]],
+            5 => [[4, 'd', false], [3, 'b', false], [5, 'c', false]],
+            6 => [[4, 'b', false], [4, 'c', false], 'login'],
+            7 => [[8, 'a', true], [2, 'a', false], [5, 'a', false], [5, 'd', false]],
+            8 => [[6, '', false], [1, '', true]],
+        ];
+        $files = ['routes/web.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nrequire __DIR__.'/f0.php';\n"];
+        foreach ($graph as $file => $entries) {
+            $login = in_array('login', $entries, true);
+            $loads = array_values(array_filter($entries, 'is_array'));
+            if ($reversed) {
+                $loads = array_reverse($loads);
+            }
+            $body = '';
+            foreach ($loads as [$target, $prefix, $throttled]) {
+                $middleware = $throttled ? 'throttle:5,1' : 'x';
+                $body .= "Route::middleware('{$middleware}')->prefix('{$prefix}')->group(function () { require __DIR__.'/f{$target}.php'; });\n";
+            }
+            if ($login) {
+                $body .= "Route::post('/login', fn () => 1);\n";
+            }
+            $files["routes/f{$file}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$body;
+        }
+
+        $reported = array_map('basename', $this->issueFiles($this->analyzeRoutesOnly($files)));
+        sort($reported);
+
+        $this->assertSame(['f0.php', 'f3.php', 'f6.php'], $reported);
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function loadOrderProvider(): array
+    {
+        return [
+            'loads in listed order' => [false],
+            'loads reversed' => [true],
+        ];
+    }
+
+    public function test_a_file_loaded_only_by_a_file_past_the_middleware_cap_keeps_none_of_its_registrations(): void
+    {
+        // Each file excludes a middleware of its own on each of its two loads, so l9 is
+        // reached with 512 distinct exclusions, more than it can hold even scope-free. Every
+        // registration it reads before that comes through the throttled load in l0, under
+        // prefix 'a'; the unthrottled ones, under prefix 'b', come later. z.php, loaded once
+        // per registration of l9, stays under the cap itself, but keeping the throttled
+        // share would hide the unthrottled path.
+        $files = $this->exclusionChainFiles(9, throttleFirstLoad: true);
+        $files['routes/l9.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::prefix('c')->group(function () { require __DIR__.'/z.php'; });\n";
+        $files['routes/z.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+
+        $result = $this->analyzeRoutesOnly($files);
+
+        $this->assertFailed($result);
+        $this->assertSame(['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+        $this->assertStringEndsWith('z.php', $this->issueFiles($result)[0]);
+    }
+
+    public function test_a_route_file_nothing_loads_passing_the_middleware_cap_leaves_a_registered_file_as_it_is(): void
+    {
+        // l0 is loaded by nothing and taken to load in the web group; l9 passes the cap
+        // even scope-free. z.php, which l9 loads too, is registered by routes/web.php under
+        // a throttle, and a route file nothing loads never uncovers a registered one.
+        $files = $this->exclusionChainFiles(9);
+        $files['routes/l9.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::prefix('c')->group(function () { require __DIR__.'/z.php'; });\n";
+        $files['routes/z.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+        $files['routes/web.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::middleware('throttle:5,1')->group(function () { require __DIR__.'/z.php'; });\n";
+
+        $this->assertPassed($this->analyzeRoutesOnly($files));
+    }
+
+    public function test_an_unthrottled_registration_after_a_scope_free_file_fills_up_is_reported(): void
+    {
+        // shared.php turns scope-free at its 257th registration, holds 256 throttled ones
+        // once it fills up, and the unthrottled one comes last
+        $registrations = '';
+        for ($i = 0; $i < 257; $i++) {
+            $registrations .= "Route::middleware('throttle:10,1')->prefix('loc{$i}')->group(base_path('routes/shared.php'));\n";
+        }
+        for ($i = 0; $i < 255; $i++) {
+            $registrations .= "Route::middleware(['throttle:10,1', 'm{$i}'])->group(base_path('routes/shared.php'));\n";
+        }
+        $registrations .= "Route::prefix('open')->group(base_path('routes/shared.php'));\n";
+
+        $result = $this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$registrations,
+            'routes/shared.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertSame(['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    public function test_registrations_reaching_an_unknown_file_later_are_not_recorded(): void
+    {
+        // l9 becomes unknown on the unthrottled 'a' branch, before the throttled 'b' branch
+        // reaches it, so z.php is judged with the web group alone
+        $files = [];
+        for ($k = 0; $k < 9; $k++) {
+            $next = $k + 1;
+            $first = $k === 0 ? "Route::prefix('a')->" : 'Route::';
+            $second = $k === 0 ? "Route::prefix('b')->middleware('throttle:5,1')->" : 'Route::';
+            $files["routes/l{$k}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\n"
+                ."{$first}withoutMiddleware('a{$k}')->group(function () { require __DIR__.'/l{$next}.php'; });\n"
+                ."{$second}withoutMiddleware('b{$k}')->group(function () { require __DIR__.'/l{$next}.php'; });\n";
+        }
+        $files['routes/l9.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::prefix('c')->group(function () { require __DIR__.'/z.php'; });\n";
+        $files['routes/z.php'] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+
+        $result = $this->analyzeRoutesOnly($files);
+
+        $this->assertFailed($result);
+        $this->assertSame(['z.php'], array_map('basename', $this->issueFiles($result)));
+    }
+
+    /**
+     * @dataProvider meshSizeProvider
+     */
+    #[DataProvider('meshSizeProvider')]
+    public function test_api_files_loading_each_other_past_the_registration_cap_keep_the_api_group_throttle(int $size): void
+    {
+        $this->assertPassed($this->analyzeRoutesOnly($this->meshFiles($size, "Route::middleware('api')->prefix('api')")));
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function meshSizeProvider(): array
+    {
+        return [
+            'three files' => [3],
+            'ten files' => [10],
+            'twelve files' => [12],
+        ];
+    }
+
+    public function test_files_loading_each_other_under_a_throttled_registration_pass(): void
+    {
+        // Six files reach each one by 65 distinct paths, under the registration cap
+        $this->assertPassed($this->analyzeRoutesOnly($this->meshFiles(6, "Route::middleware('throttle:5,1')->prefix('auth')")));
+    }
+
+    public function test_api_files_loading_each_other_past_a_load_that_strips_the_api_throttle_are_reported(): void
+    {
+        // Six files reach each one by 65 distinct paths, under the registration cap
+        $result = $this->analyzeRoutesOnly($this->meshFiles(6, "Route::middleware('api')->prefix('api')", "Route::prefix('open')->withoutMiddleware('throttle:api')"));
+
+        $this->assertFailed($result);
+        $this->assertCount(5, $result->getIssues());
+    }
+
+    /**
+     * Route files f0 to f{$size - 1}, each registering /login and loading every other one
+     * in a group that excludes a middleware of its own, with f0 registered by a
+     * RouteServiceProvider as $registration and the Kernel's api group throttling.
+     * $firstLoad, when given, replaces the group f0 loads f1 in.
+     *
+     * @return array<string, string>
+     */
+    private function meshFiles(int $size, string $registration, ?string $firstLoad = null): array
+    {
+        $files = [
+            'app/Http/Kernel.php' => $this->stockKernel("'throttle:api'"),
+            'app/Providers/RouteServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Foundation\\Support\\Providers\\RouteServiceProvider as ServiceProvider;\nuse Illuminate\\Support\\Facades\\Route;\n\n"
+                ."class RouteServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        \$this->routes(function () {\n            {$registration}->group(base_path('routes/f0.php'));\n        });\n    }\n}\n",
+        ];
+        for ($i = 0; $i < $size; $i++) {
+            $body = "Route::post('/login', fn () => 1);\n";
+            for ($j = 0; $j < $size; $j++) {
+                if ($j !== $i) {
+                    $group = $i === 0 && $j === 1 && $firstLoad !== null ? $firstLoad : "Route::withoutMiddleware('a{$i}_{$j}')";
+                    $body .= "{$group}->group(function () { require __DIR__.'/f{$j}.php'; });\n";
+                }
+            }
+            $files["routes/f{$i}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$body;
+        }
+
+        return $files;
+    }
+
+    /**
+     * routes/web.php registering routes/shared.php, which holds /login, under $count
+     * distinct prefixes, each inside a throttle except the one numbered $unthrottled.
+     *
+     * @return array<string, string>
+     */
+    private function prefixedRegistrations(int $count, ?int $unthrottled): array
+    {
+        $registrations = '';
+        for ($i = 0; $i < $count; $i++) {
+            $registrations .= $i === $unthrottled
+                ? "Route::prefix('loc{$i}')->group(base_path('routes/shared.php'));\n"
+                : "Route::middleware('throttle:10,1')->prefix('loc{$i}')->group(base_path('routes/shared.php'));\n";
+        }
+
+        return [
+            'routes/web.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$registrations,
+            'routes/shared.php' => "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n",
+        ];
+    }
+
+    /**
+     * Route files l0 to l{$n}, each loading the next through two groups that each exclude a
+     * middleware of their own, so l{$k} is reached with 2^k distinct exclusions; l{$n}
+     * registers /login. l0's two loads sit under prefixes 'a' and 'b', so each must cover
+     * the route, and with $throttleFirstLoad the first throttles.
+     *
+     * @return array<string, string>
+     */
+    private function exclusionChainFiles(int $n, bool $throttleFirstLoad = false): array
+    {
+        $files = [];
+        for ($k = 0; $k < $n; $k++) {
+            $next = $k + 1;
+            $first = $k === 0 ? "Route::prefix('a')->" : 'Route::';
+            $second = $k === 0 ? "Route::prefix('b')->" : 'Route::';
+            if ($k === 0 && $throttleFirstLoad) {
+                $first .= "middleware('throttle:5,1')->";
+            }
+            $files["routes/l{$k}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\n"
+                ."{$first}withoutMiddleware('a{$k}')->group(function () { require __DIR__.'/l{$next}.php'; });\n"
+                ."{$second}withoutMiddleware('b{$k}')->group(function () { require __DIR__.'/l{$next}.php'; });\n";
+        }
+        $files["routes/l{$n}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+
+        return $files;
+    }
+
+    /**
+     * Route files l0 to l{$n}, each loading the next through two groups with distinct
+     * prefixes, so l{$k} is reached by 2^k distinct registrations; l{$n} registers /login.
+     *
+     * @return array<string, string>
+     */
+    private function chainFiles(int $n, bool $throttleL0 = false): array
+    {
+        $files = [];
+        for ($k = 0; $k < $n; $k++) {
+            $next = $k + 1;
+            $body = "Route::prefix('a')->group(function () { require __DIR__.'/l{$next}.php'; });\n"
+                ."Route::prefix('b')->group(function () { require __DIR__.'/l{$next}.php'; });\n";
+            if ($k === 0 && $throttleL0) {
+                $body = "Route::middleware('throttle:5,1')->group(function () {\n{$body}});\n";
+            }
+            $files["routes/l{$k}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\n".$body;
+        }
+        $files["routes/l{$n}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
+
+        return $files;
+    }
 }

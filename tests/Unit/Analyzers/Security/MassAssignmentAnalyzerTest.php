@@ -5121,4 +5121,694 @@ PHP;
 
         $this->assertPassed($analyzer->analyze());
     }
+
+    private const FIXTURE_COMPOSER = ['composer.json' => '{"autoload": {"psr-4": {"App\\\\": "app/"}}}'];
+
+    /**
+     * Vendor classes the fixture installs, as fully qualified name => declaration.
+     */
+    private const VENDOR_CLASSES = [
+        'Illuminate\\Support\\Traits\\Macroable' => 'trait Macroable { public static function __callStatic($method, $parameters) {} public function __call($method, $parameters) {} }',
+        'Illuminate\\Support\\Traits\\Conditionable' => 'trait Conditionable {}',
+        'Illuminate\\Support\\Traits\\EnumeratesValues' => 'trait EnumeratesValues { use Conditionable; public function __get($key) {} }',
+        'Illuminate\\Support\\Fluent' => 'class Fluent { use Traits\\Conditionable, Traits\\Macroable { __call as macroCall; } public function __call($method, $parameters) {} public function __get($key) {} }',
+        'Illuminate\\Support\\Collection' => 'class Collection { use Traits\\EnumeratesValues, Traits\\Macroable; }',
+        'Acme\\Payments\\ApiResource' => 'abstract class ApiResource {}',
+        'Acme\\Payments\\Customer' => 'class Customer extends ApiResource {}',
+        'Acme\\Payments\\Gateway' => 'interface Gateway {}',
+        'Spatie\\LaravelData\\Data' => 'abstract class Data {}',
+        'Illuminate\\Container\\Container' => 'class Container {}',
+        'Illuminate\\Routing\\Router' => 'class Router {}',
+        'Illuminate\\Routing\\UrlGenerator' => 'class UrlGenerator {}',
+        'Illuminate\\Routing\\Events\\RouteMatched' => 'class RouteMatched {}',
+        'Symfony\\Component\\HttpFoundation\\ParameterBag' => 'class ParameterBag {}',
+        'Symfony\\Component\\HttpFoundation\\InputBag' => 'final class InputBag extends ParameterBag {}',
+        'Acme\\Payments\\Formats' => 'trait Formats { public function format(): string { return ""; } }',
+        'Acme\\Payments\\Statement' => 'class Statement { use Formats; }',
+        'Acme\\Payments\\Ledger' => 'class Ledger { use \\Acme\\Support\\Missing; }',
+        'Illuminate\\Session\\SymfonySessionDecorator' => 'class SymfonySessionDecorator {}',
+        'Livewire\\Form' => 'class Form extends Features\\SupportFormObjects\\Form {}',
+        'Livewire\\Features\\SupportFormObjects\\Form' => 'class Form { use \\Livewire\\Features\\SupportValidation\\HandlesValidation; use \\Livewire\\Concerns\\InteractsWithProperties; public function all() { return []; } }',
+        'Livewire\\Features\\SupportValidation\\HandlesValidation' => 'trait HandlesValidation {}',
+        'Livewire\\Concerns\\InteractsWithProperties' => 'trait InteractsWithProperties {}',
+        'Acme\\Payments\\Envelope' => 'class Envelope { public function __get($key) {} public function __call($method, $parameters) {} }',
+    ];
+
+    /**
+     * A vendor directory holding the given classes in one installed package mapped from the
+     * root namespace, plus any further installed.json package entries.
+     *
+     * @param  array<string, string>  $classes  Fully qualified name => declaration, written in its namespace
+     * @param  list<array<string, mixed>>  $extraPackages
+     * @return array<string, string>
+     */
+    private static function vendorFixture(array $classes, array $extraPackages = []): array
+    {
+        $files = [
+            'vendor/composer/installed.json' => (string) json_encode(['packages' => [
+                ['name' => 'fixture/vendor', 'install-path' => '../fixture/vendor', 'autoload' => ['psr-4' => ['' => 'src/']]],
+                ...$extraPackages,
+            ]]),
+        ];
+
+        foreach ($classes as $fqn => $declaration) {
+            $namespace = substr($fqn, 0, (int) strrpos($fqn, '\\'));
+            $files['vendor/fixture/vendor/src/'.str_replace('\\', '/', $fqn).'.php'] = "<?php\n\nnamespace {$namespace};\n\n{$declaration}\n";
+        }
+
+        return $files;
+    }
+
+    private const PLAIN_PROJECT_CLASSES = [
+        'app/Support/Preferences.php' => "<?php\n\nnamespace App\\Support;\n\nclass Preferences\n{\n    public function fill(array \$data): void {}\n}\n",
+        'app/Data/ProfileForm.php' => "<?php\n\nnamespace App\\Data;\n\nclass ProfileForm\n{\n    public function except(string ...\$keys): array { return []; }\n}\n",
+        'app/Data/ProfileData.php' => "<?php\n\nnamespace App\\Data;\n\nuse Spatie\\LaravelData\\Data;\n\nclass ProfileData extends Data\n{\n}\n",
+    ];
+
+    /**
+     * A sink whose data provably does not come from the request: the receiver it is read from
+     * is proven not to be the request, or the relationship sink no longer counts.
+     *
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function provablyNotTheRequestProvider(): array
+    {
+        return [
+            'json() on an HTTP client response' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "public function import()\n{\n    \$payload = Http::get('https://example.test/parts');\n    Gadget::create(\$payload->json());\n}",
+            ],
+            'json() on a response from an HTTP client chain' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "public function import()\n{\n    \$payload = Http::acceptJson()->get('https://example.test/parts');\n    Gadget::create(\$payload->json());\n}",
+            ],
+            'all() on a collection of literals' => [
+                '',
+                "public function seed()\n{\n    \$batch = collect([['label' => 'a']]);\n    Gadget::insert(\$batch->all());\n}",
+            ],
+            'except() on a project data object parameter' => [
+                'use App\\Data\\ProfileForm;',
+                "public function update(ProfileForm \$form, Gadget \$gadget)\n{\n    \$gadget->update(\$form->except('id'));\n}",
+            ],
+            'except() on a project data object extending a vendor class' => [
+                'use App\\Data\\ProfileData;',
+                "public function update(ProfileData \$data, Gadget \$gadget)\n{\n    \$gadget->update(\$data->except('id'));\n}",
+            ],
+            'detach() with a request id' => [
+                '',
+                "public function destroy(Gadget \$gadget)\n{\n    \$gadget->parts()->detach(request('part_id'));\n}",
+            ],
+            'json() on a response from an HTTP client configured from config' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "public function import()\n{\n    \$payload = Http::withToken(config('services.parts.token'))->get(config('services.parts.url'));\n    Gadget::create(\$payload->json());\n}",
+            ],
+            'except() on a data object beside a closed literal-key array' => [
+                'use App\\Data\\ProfileForm;',
+                "public function update(ProfileForm \$form, Gadget \$gadget)\n{\n    \$gadget->update(\$form->except('id') + ['meta' => request('meta')]);\n}",
+            ],
+            'except() on a vendor parameter without magic methods' => [
+                'use Acme\\Payments\\Customer;',
+                "public function update(Customer \$customer, Gadget \$gadget)\n{\n    \$gadget->update(\$customer->except('id'));\n}",
+            ],
+            'all() on a nullable vendor parameter of an arrow function' => [
+                'use Acme\\Payments\\Customer;',
+                "public function store()\n{\n    return fn (?Customer \$customer) => Gadget::create(\$customer->all());\n}",
+            ],
+            'spread of a data object filter beside a literal-key request value' => [
+                'use App\\Data\\ProfileForm;',
+                "public function update(ProfileForm \$dto, Gadget \$gadget)\n{\n    \$gadget->update([...\$dto->except('id'), 'meta' => request('meta')]);\n}",
+            ],
+            'json() on a response fetched from a string parameter URL' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "public function import(string \$url)\n{\n    \$res = Http::get(\$url);\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a response a configured client fetches from a string parameter URL' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "public function import(string \$url)\n{\n    \$res = Http::acceptJson()->get(\$url);\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a response to a post of an array parameter' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "public function push(array \$payload)\n{\n    \$res = Http::post('https://example.test/parts', \$payload);\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a response fetched from an interpolated property URL' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "private string \$base = 'https://example.test';\n\npublic function import()\n{\n    \$res = Http::get(\"{\$this->base}/items\");\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a response fetched with a token property' => [
+                'use Illuminate\\Support\\Facades\\Http;',
+                "private string \$token = 'secret';\n\npublic function import()\n{\n    \$res = Http::withToken(\$this->token)->get('https://example.test/items');\n    Gadget::create(\$res->json());\n}",
+            ],
+            'all() on a vendor class parameter whose trait declares no forwarder' => [
+                'use Acme\\Payments\\Statement;',
+                "public function store(Statement \$statement)\n{\n    Gadget::create(\$statement->all());\n}",
+            ],
+            'associate() with a request id' => [
+                '',
+                "public function store(Gadget \$gadget)\n{\n    \$gadget->owner()->associate(request('user_id'));\n}",
+            ],
+            'dotted key read from the cache' => [
+                '',
+                "public function reset(Gadget \$gadget)\n{\n    \$gadget->update(cache()->get('gadget.defaults'));\n}",
+            ],
+            'json() on a response from a pending request property' => [
+                'use Illuminate\\Http\\Client\\PendingRequest;',
+                "private PendingRequest \$client;\n\npublic function import()\n{\n    \$res = \$this->client->get('x');\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a response from a pending request parameter' => [
+                'use Illuminate\\Http\\Client\\PendingRequest;',
+                "public function import(PendingRequest \$http)\n{\n    \$res = \$http->get('x');\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a client response parameter' => [
+                'use Illuminate\\Http\\Client\\Response;',
+                "private function persist(Response \$response)\n{\n    Gadget::create(\$response->json());\n}",
+            ],
+            'json() on a response from a typed client property' => [
+                'use Illuminate\\Http\\Client\\Factory;',
+                "private Factory \$client;\n\npublic function import()\n{\n    \$res = \$this->client->get('parts');\n    Gadget::create(\$res->json());\n}",
+            ],
+            'json() on a response from a promoted client property' => [
+                'use Illuminate\\Http\\Client\\Factory;',
+                "public function __construct(private Factory \$http) {}\n\npublic function import()\n{\n    \$res = \$this->http->get('parts');\n    Gadget::create(\$res->json());\n}",
+            ],
+        ];
+    }
+
+    /** @dataProvider provablyNotTheRequestProvider */
+    #[DataProvider('provablyNotTheRequestProvider')]
+    public function test_passes_when_the_data_provably_does_not_come_from_the_request(string $uses, string $method): void
+    {
+        $this->assertPassed($this->analyzeFixtureController($method, $uses, self::PLAIN_PROJECT_CLASSES));
+    }
+
+    /**
+     * True positives beside the narrowings above: the request under another name, a receiver
+     * nothing proves either way, and sinks whose verdict stays as on master.
+     *
+     * @return array<string, array{0: string, 1: string, 2: array<string, string|null>, 3: string, 4: Severity}>
+     */
+    public static function stillTheRequestProvider(): array
+    {
+        $unfiltered = 'with unfiltered request data may result in mass assignment vulnerability';
+        $blacklist = 'uses blacklist filtering (except) which may allow unintended fields';
+        $gadgetForm = ['app/Http/Forms/GadgetForm.php' => "<?php\n\nnamespace App\\Http\\Forms;\n\nuse Illuminate\\Foundation\\Http\\FormRequest;\n\nclass GadgetForm extends FormRequest\n{\n}\n"];
+
+        return [
+            'static create() on a project model' => ['', "public function store(Request \$request)\n{\n    Gadget::create(\$request->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a renamed request parameter' => ['', "public function store(Request \$r)\n{\n    Gadget::create(\$r->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a form request parameter' => ['use App\\Http\\Requests\\StoreGadgetRequest;', "public function store(StoreGadgetRequest \$form)\n{\n    Gadget::create(\$form->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a project class extending FormRequest' => ['use App\\Http\\Forms\\GadgetForm;', "public function store(GadgetForm \$form)\n{\n    Gadget::create(\$form->all());\n}", $gadgetForm, "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a union of a request and a non-request' => ['use Illuminate\\Support\\Fluent;', "public function store(Request|Fluent \$input)\n{\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'json() on an untyped parameter' => ['', "public function store(\$payload)\n{\n    Gadget::create(\$payload->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable holding the request' => ['', "public function store(Request \$request)\n{\n    \$input = \$request;\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable holding the request helper' => ['', "public function store()\n{\n    \$input = request();\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'json() on a variable also assigned the request' => ['use Illuminate\\Support\\Facades\\Http;', "public function store(Request \$request)\n{\n    \$payload = Http::get('https://example.test/parts');\n    \$payload = \$request;\n    Gadget::create(\$payload->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection built from the request' => ['', "public function store(Request \$request)\n{\n    \$batch = collect(\$request->all());\n    Gadget::insert(\$batch->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'json() on a closure use variable' => ['use Illuminate\\Support\\Facades\\Http;', "public function store()\n{\n    \$payload = Http::get('https://example.test/parts');\n    return function () use (\$payload) { Gadget::create(\$payload->json()); };\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a closure use variable the closure later reassigns' => ['', "public function store(Request \$request)\n{\n    \$input = \$request;\n    return function () use (\$input) {\n        Gadget::create(\$input->all());\n        \$input = collect([]);\n    };\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a parameter reassigned in the body' => ['use Illuminate\\Support\\Fluent;', "public function store(Request \$request, Fluent \$attributes)\n{\n    \$attributes = \$request;\n    Gadget::create(\$attributes->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'except() on the request' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update(\$request->except('id'));\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'except() on a project class extending a vendor request' => ['use App\\Http\\Forms\\ProfileForm;', "public function update(ProfileForm \$form, Gadget \$gadget)\n{\n    \$gadget->update(\$form->except('id'));\n}", ['app/Http/Forms/ProfileForm.php' => "<?php\n\nnamespace App\\Http\\Forms;\n\nuse Acme\\Http\\JsonRequest;\n\nclass ProfileForm extends JsonRequest\n{\n}\n"], "Instance call to update() {$blacklist}", Severity::High],
+            'except() beside all() on a vendor parameter with magic methods' => ['use Illuminate\\Support\\Fluent;', "public function update(Request \$request, Fluent \$settings, Gadget \$gadget)\n{\n    \$gadget->update(\$request->except('id') + \$settings->all());\n}", [], "Instance call to update() {$unfiltered}", Severity::Critical],
+            'all() on a new collection' => ['use Illuminate\\Support\\Collection;', "public function seed()\n{\n    \$batch = new Collection([['label' => 'a']]);\n    Gadget::insert(\$batch->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'except() on a vendor parameter with magic methods' => ['use Illuminate\\Support\\Fluent;', "public function update(Fluent \$attributes, Gadget \$gadget)\n{\n    \$gadget->update(\$attributes->except('id'));\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'all() on a nullable vendor parameter with magic methods of an arrow function' => ['use Illuminate\\Support\\Fluent;', "public function store()\n{\n    return fn (?Fluent \$attributes) => Gadget::create(\$attributes->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'fill() on a model parameter' => ['', "public function save(Request \$request, Gadget \$gadget)\n{\n    \$gadget->fill(\$request->all());\n}", [], "Instance call to fill() {$unfiltered}", Severity::Critical],
+            'fill() on an untyped parameter' => ['', "public function save(Request \$request, \$model)\n{\n    \$model->fill(\$request->all());\n}", [], "Instance call to fill() {$unfiltered}", Severity::Critical],
+            'json() on a variable also written by a foreach' => ['', "public function store(array \$pages)\n{\n    \$payload = collect([]);\n    foreach (\$pages as \$payload) {\n        Gadget::create(\$payload->json());\n    }\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'json() on a variable also written by destructuring' => ['use Illuminate\\Support\\Facades\\Http;', "public function store(array \$pair)\n{\n    \$payload = Http::get('https://example.test/parts');\n    [\$payload] = \$pair;\n    Gadget::create(\$payload->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'json() on a variable bound by reference' => ['use Illuminate\\Support\\Facades\\Http;', "public function store(array \$pair)\n{\n    \$payload = Http::get('https://example.test/parts');\n    \$alias = &\$payload;\n    Gadget::create(\$payload->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'json() in a scope that calls extract()' => ['use Illuminate\\Support\\Facades\\Http;', "public function store(array \$vars)\n{\n    \$payload = Http::get('https://example.test/parts');\n    extract(\$vars);\n    Gadget::create(\$payload->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable resolved from the container facade' => ['use Illuminate\\Support\\Facades\\App;', "public function store()\n{\n    \$input = App::make('request');\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable resolved with app()' => ['', "public function store()\n{\n    \$input = app('request');\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a new request' => ['', "public function store()\n{\n    \$input = new Request();\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a new project class extending FormRequest' => ['use App\\Http\\Forms\\GadgetForm;', "public function store()\n{\n    \$input = new GadgetForm();\n    Gadget::create(\$input->all());\n}", $gadgetForm, "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable whose chain starts on a variable' => ['', "public function store(\$client)\n{\n    \$input = \$client->current();\n    Gadget::create(\$input->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'attach() with the request bag' => ['', "public function store(Gadget \$gadget)\n{\n    \$gadget->parts()->attach(request()->all());\n}", [], 'Relationship attach() with unfiltered request data', Severity::High],
+            'all() on a collection of a variable holding the request bag' => ['', "public function store(Request \$request)\n{\n    \$data = \$request->all();\n    \$batch = collect(\$data);\n    Gadget::insert(\$batch->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection of a variable holding a renamed request input' => ['', "public function store(Request \$r)\n{\n    \$data = \$r->input();\n    \$batch = collect(\$data);\n    Gadget::insert(\$batch->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'except() on a collection of a variable holding the request bag' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$all = \$request->all();\n    \$data = collect(\$all);\n    \$gadget->update(\$data->except('id'));\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'all() on a Symfony input bag parameter' => ['use Symfony\\Component\\HttpFoundation\\InputBag;', "private function persist(InputBag \$bag)\n{\n    Gadget::create(\$bag->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a Symfony parameter bag parameter' => ['use Symfony\\Component\\HttpFoundation\\ParameterBag;', "private function persist(ParameterBag \$bag)\n{\n    Gadget::create(\$bag->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a new project class whose file is missing' => ['use App\\Http\\Forms\\GadgetForm;', "public function store()\n{\n    \$in = new GadgetForm();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a new project class extending a class under another project root' => ['use App\\Http\\Forms\\StoreGadget;', "public function store()\n{\n    \$in = new StoreGadget();\n    Gadget::create(\$in->all());\n}", ['composer.json' => '{"autoload": {"psr-4": {"App\\\\": "app/", "Support\\\\": "support/"}}}', 'app/Http/Forms/StoreGadget.php' => "<?php\n\nnamespace App\\Http\\Forms;\n\nuse Support\\Http\\BaseForm;\n\nclass StoreGadget extends BaseForm\n{\n}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'nested key read from the request filling a model' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update(\$request->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the request helper filling a model' => ['', "public function store(Gadget \$gadget)\n{\n    \$gadget->update(request()->input('a.b'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'json() on a response from an untyped client property' => ['', "private \$client;\n\npublic function import()\n{\n    \$res = \$this->client->get('parts');\n    Gadget::create(\$res->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value a container parameter makes' => ['use Illuminate\\Foundation\\Application;', "public function store(Application \$app)\n{\n    \$in = \$app->make('request');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value an untyped parameter returns' => ['', "public function store(\$client)\n{\n    \$in = \$client->get('x');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a vendor interface parameter' => ['use Acme\\Payments\\Gateway;', "public function store(Gateway \$gateway)\n{\n    Gadget::create(\$gateway->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value a container contract parameter makes' => ['use Illuminate\\Contracts\\Foundation\\Application;', "public function store(Application \$app)\n{\n    \$in = \$app->make('request');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value a container class parameter makes' => ['use Illuminate\\Container\\Container;', "public function store(Container \$container)\n{\n    \$in = \$container->make('request');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value a promoted container property makes' => ['use Illuminate\\Container\\Container;', "public function __construct(private Container \$container) {}\n\npublic function store()\n{\n    \$in = \$this->container->make('request');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the request a router parameter returns' => ['use Illuminate\\Routing\\Router;', "public function store(Router \$router)\n{\n    \$in = \$router->getCurrentRequest();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the request an event parameter holds' => ['use Illuminate\\Routing\\Events\\RouteMatched;', "public function handle(RouteMatched \$event)\n{\n    \$in = \$event->request;\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the request a URL generator parameter returns' => ['use Illuminate\\Routing\\UrlGenerator;', "public function store(UrlGenerator \$url)\n{\n    \$in = \$url->getRequest();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value the facade application makes' => ['', "public function store()\n{\n    \$in = \\Illuminate\\Support\\Facades\\Facade::getFacadeApplication()->make('request');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of the request app() resolves' => ['', "public function store()\n{\n    \$data = collect(app('request')->all());\n    Gadget::insert(\$data->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'except() on a new collection of the request the App facade makes' => ["use Illuminate\\Support\\Collection;\nuse Illuminate\\Support\\Facades\\App;", "public function update(Gadget \$gadget)\n{\n    \$data = new Collection(App::make('request')->all());\n    \$gadget->update(\$data->except('id'));\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'all() on a collection of the request resolve() returns' => ['', "public function store()\n{\n    \$data = collect(resolve(Request::class)->input());\n    Gadget::insert(\$data->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection made from the request app() resolves' => ['use Illuminate\\Support\\Collection;', "public function store()\n{\n    \$data = Collection::make(app('request')->all());\n    Gadget::insert(\$data->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on the request tapped from app()' => ['', "public function store()\n{\n    \$data = tap(app('request'));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'nested key read from the request app() resolves' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(app('request')->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the request helper in another case' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(Request()->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'all() on the request the Route facade returns' => ['use Illuminate\\Support\\Facades\\Route;', "public function store()\n{\n    \$in = Route::getCurrentRequest();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the request the global Route alias returns' => ['', "public function store()\n{\n    \$in = \\Route::getCurrentRequest();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the request the URL facade returns' => ['use Illuminate\\Support\\Facades\\URL;', "public function store()\n{\n    \$in = URL::getRequest();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the request url() returns' => ['', "public function store()\n{\n    \$in = url()->getRequest();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the value a user helper returns' => ['', "public function store()\n{\n    \$in = current_request();\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a form request captured statically' => ['use App\\Http\\Forms\\GadgetForm;', "public function store()\n{\n    \$in = GadgetForm::capture();\n    Gadget::create(\$in->all());\n}", $gadgetForm, "Static call to create() {$unfiltered}", Severity::Critical],
+            'nested key read from the request through optional()' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(optional(request())->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the request through tap()' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(tap(request())->input('a.b'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the request through with()' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update(with(\$request)->input('a.b'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the request an internal function hands back' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(current([request()])->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the value a user helper returns' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(current_request()->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'all() on a collection of the request the Route facade returns' => ['', "public function store()\n{\n    \$data = collect(\\Illuminate\\Support\\Facades\\Route::getCurrentRequest()->all());\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of the raw request body' => ['', "public function store()\n{\n    \$data = collect(json_decode(file_get_contents('php://input'), true));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of the filtered post input' => ['', "public function store()\n{\n    \$data = collect(filter_input_array(INPUT_POST));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of a user helper value' => ['', "public function store()\n{\n    \$data = collect(payload_from_request());\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection merged with the request' => ['', "public function store()\n{\n    \$rows = collect([]);\n    \$rows = \$rows->merge(\\Route::getCurrentRequest()->all());\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a new fluent of the request' => ['use Illuminate\\Support\\Fluent;', "public function store()\n{\n    \$fluent = new Fluent(\\Route::getCurrentRequest()->all());\n    Gadget::create(\$fluent->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection made statically from the request' => ['', "public function store()\n{\n    \$data = \\Illuminate\\Support\\Collection::make(\\Route::getCurrentRequest()->all());\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the first element of a collection' => ['', "public function store()\n{\n    \$req = collect([\\Route::getCurrentRequest()])->first();\n    Gadget::create(\$req->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on the default a collection element read falls back to' => ['', "public function store()\n{\n    \$req = collect([])->first(null, fn () => request());\n    Gadget::create(\$req->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of values a helper named as a callable reads' => ['', "public function store()\n{\n    \$data = collect(array_map('request', ['label']));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of an array-typed parameter' => ['', "private function seed(array \$items)\n{\n    \$rows = collect(\$items);\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a parameter of a class with magic accessors' => ['use Acme\\Payments\\Envelope;', "public function store(Envelope \$envelope)\n{\n    Gadget::create(\$envelope->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'except() beside all() on a local collection in a union' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$rows = collect([['label' => 'a']]);\n    \$gadget->update(\$request->except('id') + \$rows->all());\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'except() beside all() on a local collection in array_merge' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$rows = collect([['label' => 'a']]);\n    \$gadget->update(array_merge(\$request->except('id'), \$rows->all()));\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'all() on the request call_user_func() returns' => ['', "public function store()\n{\n    \$req = call_user_func('request');\n    Gadget::create(\$req->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'nested key read from the request call_user_func() returns' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(['a' => call_user_func('request')->input('a.b')]);\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'all() on a variable an eval() may write' => ['', "public function store()\n{\n    \$req = collect();\n    eval('\$req = request();');\n    Gadget::create(\$req->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable passed to a method that may write it' => ['', "public function store()\n{\n    \$req = collect();\n    \$this->bind(\$req);\n    Gadget::create(\$req->all());\n}\n\nprivate function bind(&\$out)\n{\n    \$out = request();\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection filled from the request by index' => ['', "public function store(Request \$request)\n{\n    \$data = collect();\n    foreach (\$request->all() as \$key => \$value) {\n        \$data[\$key] = \$value;\n    }\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection filled from the request with put()' => ['', "public function store(Request \$request)\n{\n    \$data = collect();\n    foreach (\$request->all() as \$key => \$value) {\n        \$data->put(\$key, \$value);\n    }\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection flat-mapped through a closure reading the request' => ['', "public function store(Request \$request)\n{\n    \$data = collect(['label'])->flatMap(fn (\$key) => \$request->input(\$key));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection of what a reducing closure returns' => ['', "public function store()\n{\n    \$data = collect(array_reduce([1], fn () => request(), null));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection mapped through a facade method callable' => ['use Illuminate\\Support\\Facades\\Request as In;', "public function store()\n{\n    \$data = collect(array_map([In::class, 'input'], ['label']));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection mapped through an input-reading callable' => ['', "public function store()\n{\n    \$data = collect(array_map('filter_input_array', [INPUT_POST]));\n    Gadget::create(\$data->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a collection reassigned from itself' => ['', "public function seed()\n{\n    \$rows = collect([['a' => 1]]);\n    \$rows = \$rows->filter();\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection getOrPut() fills from the request' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    \$rows->getOrPut(0, \$request->all());\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection a when() callback fills' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    \$rows->when(true, fn (\$c) => \$c->push(\$request->all()));\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection a tap() callback fills' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    \$rows->tap(function (\$c) use (\$request) { \$c->push(\$request->all()); });\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection a pipe() callback fills' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    \$rows->pipe(fn (\$c) => \$c->push(\$request->all()));\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection an arrow function fills' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    \$add = fn () => \$rows->push(\$request->all());\n    \$add();\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection reached through compact()' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    \$vars = compact('rows');\n    \$vars['rows']->push(\$request->all());\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection reached through get_defined_vars()' => ['', "public function store(Request \$request)\n{\n    \$rows = collect([]);\n    get_defined_vars()['rows']->push(\$request->all());\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection another collection\'s each() fills' => ['', "public function store(Request \$request)\n{\n    \$rows = collect();\n    collect(\$request->input('items'))->each(fn (\$item) => \$rows->push(\$item));\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a collection a macro may fill' => ['', "public function store()\n{\n    \$rows = collect([]);\n    \$rows->fromRequest();\n    Gadget::insert(\$rows->all());\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'all() on a new object a read-named method loads from the request' => ['use App\\Support\\Bag;', "public function store()\n{\n    \$bag = new Bag();\n    \$bag->input();\n    Gadget::create(\$bag->all());\n}", ['app/Support/Bag.php' => "<?php\n\nnamespace App\\Support;\n\nclass Bag\n{\n    private array \$data = [];\n\n    public function input(): void { \$this->data = request()->all(); }\n\n    public function all(): array { return \$this->data; }\n}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a new object a method loads from the request' => ['use App\\Support\\Bag;', "public function store(Request \$request)\n{\n    \$bag = new Bag();\n    \$bag->load(\$request->all());\n    Gadget::create(\$bag->all());\n}", ['app/Support/Bag.php' => "<?php\n\nnamespace App\\Support;\n\nclass Bag\n{\n    private array \$data = [];\n\n    public function load(array \$data): void { \$this->data = \$data; }\n\n    public function all(): array { return \$this->data; }\n}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'except() on the request beside a closed literal-key array' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update(\$request->except('id') + ['meta' => request('meta')]);\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'all() on the request beside a closed literal-key array' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update(\$request->all() + ['k' => 1]);\n}", [], "Instance call to update() {$unfiltered}", Severity::Critical],
+            'a closed literal-key array beside all() on the request' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update(['k' => request('k')] + \$request->all());\n}", [], "Instance call to update() {$unfiltered}", Severity::Critical],
+            'updateOrCreate() with a data object filter and a request value' => ['use App\\Data\\ProfileForm;', "public function store(ProfileForm \$form)\n{\n    Gadget::updateOrCreate(\$form->except('id'), request('payload'));\n}", [], "Static call to updateOrCreate() {$unfiltered}", Severity::Critical],
+            'all() on a parameter aliasing a trait method as __get' => ['use App\\Directory\\Carrier;', "public function store(Carrier \$carrier)\n{\n    Gadget::create(\$carrier->all());\n}", ['app/Directory/Carrier.php' => "<?php\n\nnamespace App\\Directory;\n\nclass Carrier\n{\n    use Peeks { peek as __get; }\n}\n", 'app/Directory/Peeks.php' => "<?php\n\nnamespace App\\Directory;\n\ntrait Peeks\n{\n    public function peek(\$key) {}\n}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'nested key read from what array_reduce() calls back' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(array_reduce([1], 'request')->input('user.profile'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'nested key read from the flashed old input' => ['', "public function update(Gadget \$gadget)\n{\n    \$gadget->update(session()->get('_old_input.user'));\n}", [], 'Nested mass assignment detected - may expose relationship data unintentionally', Severity::High],
+            'relationship sync() with request data beside a kept array' => ['', "public function store(Request \$request, Gadget \$gadget, array \$keep)\n{\n    \$gadget->parts()->sync(['5' => \$request->all()] + \$keep);\n}", [], 'Relationship sync() with unfiltered request data', Severity::High],
+            'all() on a collection read before its only assignment' => ['', "public function seed()\n{\n    Gadget::insert(\$rows->all());\n    \$rows = collect([]);\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'spread of the request beside a literal-key value' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update([...\$request->all(), 'k' => 1]);\n}", [], "Instance call to update() {$unfiltered}", Severity::Critical],
+            'the request under a dynamic key' => ['', "public function update(Request \$request, Gadget \$gadget, \$column)\n{\n    \$gadget->update([\$column => \$request->all()]);\n}", [], "Instance call to update() {$unfiltered}", Severity::Critical],
+            'spread of the request filter beside a literal-key request value' => ['', "public function update(Request \$request, Gadget \$gadget)\n{\n    \$gadget->update([...\$request->except('id'), 'meta' => request('meta')]);\n}", [], "Instance call to update() {$blacklist}", Severity::High],
+            'all() on what a response promise callback returns' => ['use Illuminate\\Support\\Facades\\Http;', "public function import()\n{\n    \$res = Http::get('https://example.test/items')->then(fn (\$response) => request());\n    Gadget::create(\$res->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on what a response promise callback held in a variable returns' => ['use Illuminate\\Support\\Facades\\Http;', "public function import(\$callback)\n{\n    \$res = Http::get('https://example.test/items')->then(\$callback);\n    Gadget::create(\$res->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'json() on a response a faked client builds from the request' => ['use Illuminate\\Support\\Facades\\Http;', "public function import()\n{\n    \$res = Http::fake(fn () => Http::response(request()->all()))->get('https://example.test/items');\n    Gadget::create(\$res->json());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a session store parameter' => ['use Illuminate\\Session\\SymfonySessionDecorator;', "public function restore(SymfonySessionDecorator \$session)\n{\n    Gadget::create(\$session->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'create() on the request indexed back out of a literal array' => ['', "public function store(Request \$request)\n{\n    Gadget::create(['attrs' => \$request->all()]['attrs']);\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a by-reference non-request parameter' => ['use Acme\\Payments\\Customer;', "public function store(Customer &\$customer)\n{\n    Gadget::create(\$customer->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'static create() on a vendor SDK class keeps master\'s verdict' => ['use Acme\\Payments\\Customer;', "public function store(Request \$request)\n{\n    Customer::create(\$request->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'fill() on a plain project class parameter keeps master\'s verdict' => ['use App\\Support\\Preferences;', "public function save(Request \$request, Preferences \$prefs)\n{\n    \$prefs->fill(\$request->all());\n}", [], "Instance call to fill() {$unfiltered}", Severity::Critical],
+            'fill() on a plain project class built inline keeps master\'s verdict' => ['use App\\Support\\Preferences;', "public function save(Request \$request)\n{\n    (new Preferences())->fill(\$request->all());\n}", [], "Instance call to fill() {$unfiltered}", Severity::Critical],
+            'all() on a vendor class parameter whose trait cannot be read' => ['use Acme\\Payments\\Ledger;', "public function store(Ledger \$ledger)\n{\n    Gadget::create(\$ledger->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a vendor class parameter only a classmap provides' => ['use Acme\\Legacy\\Customer;', "public function store(Customer \$customer)\n{\n    Gadget::create(\$customer->all());\n}", ['vendor/composer/installed.json' => '{"packages": [{"name": "acme/legacy", "install-path": "../acme/legacy", "autoload": {"classmap": ["src/"]}}]}', 'vendor/acme/legacy/src/Customer.php' => "<?php\n\nnamespace Acme\\Legacy;\n\nclass Customer {}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a vendor class parameter with a malformed installed.json' => ['use Acme\\Payments\\Customer;', "public function store(Customer \$customer)\n{\n    Gadget::create(\$customer->all());\n}", ['vendor/composer/installed.json' => '{"packages": '], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a vendor class parameter with no installed.json' => ['use Acme\\Payments\\Customer;', "public function store(Customer \$customer)\n{\n    Gadget::create(\$customer->all());\n}", ['vendor/composer/installed.json' => null], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a form request sharing its file with a same-named plain class' => ['use App\\Billing\\Ledger;', "public function store(Ledger \$ledger)\n{\n    Gadget::create(\$ledger->all());\n}", ['app/Billing/Ledger.php' => "<?php\n\nnamespace App\\Billing\\Legacy {\n    class Ledger {}\n}\n\nnamespace App\\Billing {\n    use Illuminate\\Foundation\\Http\\FormRequest;\n\n    class Ledger extends FormRequest {}\n}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'insert() of a row list with the request as a keyed row' => ['', "public function store(Request \$request, array \$rows)\n{\n    Gadget::insert([...\$rows, 'new' => \$request->all()]);\n}", [], "Static call to insert() {$unfiltered}", Severity::Critical],
+            'builder insert() of a row list with the request as a keyed row' => ['use Illuminate\\Support\\Facades\\DB;', "public function store(Request \$request, array \$rows)\n{\n    DB::table('gadgets')->insert([...\$rows, 'new' => \$request->all()]);\n}", [], "Query builder call to insert() {$unfiltered}", Severity::Critical],
+            'the request indexed back out of an array union' => ['', "public function store(Request \$request)\n{\n    Gadget::create((['a' => \$request->all()] + [])['a']);\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'the request indexed back out of a ternary' => ['', "public function store(Request \$request, bool \$flag)\n{\n    Gadget::create((\$flag ? ['a' => \$request->all()] : [])['a']);\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on what a client when() callback given as an array callable returns' => ['use Illuminate\\Support\\Facades\\Http;', "public function store()\n{\n    \$in = Http::withToken('t')->when(true, [Request::class, 'capture']);\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on what a client when() callback given as a string callable returns' => ['use Illuminate\\Support\\Facades\\Http;', "public function store()\n{\n    \$in = Http::withToken('t')->when(true, 'Illuminate\\\\Http\\\\Request::capture');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a Livewire form parameter' => ['use App\\Livewire\\Forms\\PostForm;', "public function save(PostForm \$form)\n{\n    Gadget::create(\$form->all());\n}", ['app/Livewire/Forms/PostForm.php' => "<?php\n\nnamespace App\\Livewire\\Forms;\n\nuse Livewire\\Form;\n\nclass PostForm extends Form\n{\n}\n"], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a variable only ever assigned from itself' => ['', "public function store()\n{\n    \$rows = \$rows->filter();\n    Gadget::create(\$rows->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on variables that only reassign each other' => ['', "public function store()\n{\n    \$a = collect([]);\n    \$b = \$a->values();\n    \$a = \$b->values();\n    \$b = request();\n    Gadget::create(\$a->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'all() on a value the container property makes' => ['use Illuminate\\Foundation\\Application;', "private Application \$app;\n\npublic function store()\n{\n    \$in = \$this->app->make('request');\n    Gadget::create(\$in->all());\n}", [], "Static call to create() {$unfiltered}", Severity::Critical],
+            'sync() with the request bag' => ['', "public function store(Request \$request, Gadget \$gadget)\n{\n    \$gadget->parts()->sync(\$request->all());\n}", [], 'Relationship sync() with unfiltered request data', Severity::High],
+        ];
+    }
+
+    /**
+     * @dataProvider stillTheRequestProvider
+     *
+     * @param  array<string, string|null>  $files
+     */
+    #[DataProvider('stillTheRequestProvider')]
+    public function test_still_detects_the_request_reaching_a_sink(string $uses, string $method, array $files, string $message, Severity $severity): void
+    {
+        $result = $this->analyzeFixtureController($method, $uses, [...self::PLAIN_PROJECT_CLASSES, ...$files]);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertSame($message, $result->getIssues()[0]->message);
+        $this->assertSame($severity, $result->getIssues()[0]->severity);
+    }
+
+    public function test_still_detects_an_unqualified_class_in_the_global_namespace(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => "<?php\n\nRoute::post('/widgets', function () {\n    Widget::create(request()->all());\n});\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+        $this->assertSame('Static call to create() with unfiltered request data may result in mass assignment vulnerability', $result->getIssues()[0]->message);
+    }
+
+    public function test_passes_a_collection_of_literals_assigned_in_top_level_code(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Models/Gadget.php' => '<?php namespace App\\Models; use Illuminate\\Database\\Eloquent\\Model; class Gadget extends Model { protected $fillable = ["label"]; }',
+            'database/seed.php' => "<?php\n\nuse App\\Models\\Gadget;\n\n\$batch = collect([['label' => 'a']]);\nGadget::insert(\$batch->all());\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    public function test_a_class_spelled_in_two_cases_gets_the_same_verdict_in_either_file_order(): void
+    {
+        $controller = static fn (string $name, string $type): string => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse App\\Models\\Gadget;\n\nclass {$name}\n{\n    public function save({$type} \$prefs)\n    {\n        Gadget::create(\$prefs->all());\n    }\n}\n";
+        $counts = [];
+
+        foreach ([['\\app\\Support\\Preferences', '\\App\\Support\\Preferences'], ['\\App\\Support\\Preferences', '\\app\\Support\\Preferences']] as [$first, $second]) {
+            $tempDir = $this->createTempDirectory([
+                ...self::PLAIN_PROJECT_CLASSES,
+                'app/Http/Controllers/A.php' => $controller('A', $first),
+                'app/Http/Controllers/B.php' => $controller('B', $second),
+            ]);
+
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($tempDir);
+            $analyzer->setPaths(['.']);
+
+            $counts[] = count($analyzer->analyze()->getIssues());
+        }
+
+        $this->assertSame($counts[0], $counts[1]);
+    }
+
+    public function test_a_long_chain_gets_the_same_verdict_whatever_other_sinks_read_it(): void
+    {
+        $chain = "    \$v0 = collect([]);\n";
+        for ($i = 1; $i <= 12; $i++) {
+            $chain .= "    \$v{$i} = collect(\$v".($i - 1).");\n";
+        }
+        $insert = "    Gadget::insert(\$v12->all());\n";
+        $create = "    Gadget::create(\$v6->all());\n";
+
+        $inserts = [];
+        foreach (['', $create.$insert, $insert.$create] as $sinks) {
+            $sinks = $sinks === '' ? $insert : $sinks;
+            $result = $this->analyzeFixtureController("public function seed()\n{\n{$chain}{$sinks}}");
+            $inserts[] = count(array_filter($result->getIssues(), static fn ($issue): bool => str_contains($issue->message, 'insert()')));
+        }
+
+        $this->assertSame([$inserts[0], $inserts[0], $inserts[0]], $inserts);
+    }
+
+    public function test_reads_a_deep_diamond_of_traits_in_bounded_time(): void
+    {
+        $files = [
+            'app/Diamond/Svc.php' => "<?php\n\nnamespace App\\Diamond;\n\nclass Svc\n{\n    use L0A, L0B;\n}\n",
+        ];
+        for ($i = 0; $i <= 18; $i++) {
+            foreach (['A', 'B'] as $side) {
+                $uses = $i < 18 ? '    use L'.($i + 1).'A, L'.($i + 1)."B;\n" : '';
+                $files["app/Diamond/L{$i}{$side}.php"] = "<?php\n\nnamespace App\\Diamond;\n\ntrait L{$i}{$side}\n{\n{$uses}}\n";
+            }
+        }
+
+        $before = getrusage();
+        $result = $this->analyzeFixtureController("public function store(Svc \$svc)\n{\n    Gadget::create(\$svc->all());\n}", 'use App\\Diamond\\Svc;', $files);
+        $after = getrusage();
+
+        $this->assertIsArray($before);
+        $this->assertIsArray($after);
+        $cpu = ($after['ru_utime.tv_sec'] - $before['ru_utime.tv_sec']) + ($after['ru_utime.tv_usec'] - $before['ru_utime.tv_usec']) / 1e6;
+
+        $this->assertPassed($result);
+        $this->assertLessThan(2.0, $cpu);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function topLevelGlobalProvider(): array
+    {
+        return [
+            'written through global in a function the script calls' => ["<?php\n\nuse App\\Models\\Gadget;\n\nfunction load_rows(): void\n{\n    global \$rows;\n    \$rows = request();\n}\n\n\$rows = collect([]);\nload_rows();\nGadget::insert(\$rows->all());\n"],
+            'written through \$GLOBALS in a function' => ["<?php\n\nuse App\\Models\\Gadget;\n\nfunction load_rows(): void\n{\n    \$GLOBALS['rows'] = request();\n}\n\n\$rows = collect([]);\nload_rows();\nGadget::insert(\$rows->all());\n"],
+            'read before its only assignment' => ["<?php\n\nuse App\\Models\\Gadget;\n\nGadget::insert(\$rows->all());\n\$rows = collect([]);\n"],
+        ];
+    }
+
+    /** @dataProvider topLevelGlobalProvider */
+    #[DataProvider('topLevelGlobalProvider')]
+    public function test_still_detects_a_top_level_variable_others_may_set(string $script): void
+    {
+        $result = $this->analyzeFixtureController("public function noop()\n{\n}", '', ['scripts/rows.php' => $script]);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertSame('Static call to insert() with unfiltered request data may result in mass assignment vulnerability', $result->getIssues()[0]->message);
+    }
+
+    public function test_a_trait_spelled_in_two_cases_gets_the_same_verdict_in_either_file_order(): void
+    {
+        $class = static fn (string $name, string $trait): string => "<?php\n\nnamespace App\\Billing;\n\nclass {$name}\n{\n    use {$trait};\n}\n";
+        $controller = static fn (string $name, string $type): string => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse App\\Models\\Gadget;\n\nclass {$name}\n{\n    public function save(\\App\\Billing\\{$type} \$target)\n    {\n        Gadget::create(\$target->all());\n    }\n}\n";
+        $counts = [];
+
+        foreach ([['Lower', 'Upper'], ['Upper', 'Lower']] as [$first, $second]) {
+            $tempDir = $this->createTempDirectory([
+                'app/Billing/Quiet.php' => "<?php\n\nnamespace App\\Billing;\n\ntrait Quiet\n{\n}\n",
+                'app/Billing/Lower.php' => $class('Lower', '\\app\\Billing\\Quiet'),
+                'app/Billing/Upper.php' => $class('Upper', '\\App\\Billing\\Quiet'),
+                'app/Http/Controllers/A.php' => $controller('A', $first),
+                'app/Http/Controllers/B.php' => $controller('B', $second),
+            ]);
+
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($tempDir);
+            $analyzer->setPaths(['.']);
+
+            $counts[] = count($analyzer->analyze()->getIssues());
+        }
+
+        $this->assertSame($counts[0], $counts[1]);
+    }
+
+    public function test_many_reads_of_one_variable_are_judged_in_bounded_time(): void
+    {
+        $reads = str_repeat("    Gadget::create(\$row->all());\n", 6000);
+
+        $before = getrusage();
+        $result = $this->analyzeFixtureController("public function seed(\$row)\n{\n{$reads}}");
+        $after = getrusage();
+
+        $this->assertIsArray($before);
+        $this->assertIsArray($after);
+        $cpu = ($after['ru_utime.tv_sec'] - $before['ru_utime.tv_sec']) + ($after['ru_utime.tv_usec'] - $before['ru_utime.tv_usec']) / 1e6;
+
+        $this->assertIssueCount(6000, $result);
+        $this->assertLessThan(15.0, $cpu);
+    }
+
+    public function test_many_reads_of_one_local_collection_are_judged_in_bounded_time(): void
+    {
+        $reads = str_repeat("    Gadget::create(\$row->all());\n", 6000);
+
+        $before = getrusage();
+        $result = $this->analyzeFixtureController("public function seed()\n{\n    \$row = collect(['label' => 'a']);\n{$reads}}");
+        $after = getrusage();
+
+        $this->assertIsArray($before);
+        $this->assertIsArray($after);
+        $cpu = ($after['ru_utime.tv_sec'] - $before['ru_utime.tv_sec']) + ($after['ru_utime.tv_usec'] - $before['ru_utime.tv_usec']) / 1e6;
+
+        $this->assertPassed($result);
+        $this->assertLessThan(15.0, $cpu);
+    }
+
+    public function test_case_variant_request_helper_keeps_masters_verdict(): void
+    {
+        // This pins master's behaviour, not correctness: Request() and REQUEST() are the
+        // request helper, which master's case-sensitive match also misses.
+        $this->assertPassed($this->analyzeFixtureController("public function store()\n{\n    Gadget::create(Request()->toArray());\n}"));
+        $this->assertPassed($this->analyzeFixtureController("public function store()\n{\n    Gadget::create(REQUEST()->collect()->all());\n}"));
+    }
+
+    public function test_a_long_chain_of_traits_is_analyzed_and_leaves_the_class_unknown(): void
+    {
+        $files = [
+            'app/Directory/Deep.php' => "<?php\n\nnamespace App\\Directory;\n\nclass Deep\n{\n    use T0;\n}\n",
+        ];
+        for ($i = 0; $i < 400; $i++) {
+            $uses = $i < 399 ? '    use T'.($i + 1).";\n" : '';
+            $files["app/Directory/T{$i}.php"] = "<?php\n\nnamespace App\\Directory;\n\ntrait T{$i}\n{\n{$uses}}\n";
+        }
+
+        $result = $this->analyzeFixtureController("public function store(Request \$request, Deep \$deep)\n{\n    Gadget::create(\$deep->all());\n    Gadget::create(\$request->all());\n}", 'use App\\Directory\\Deep;', $files);
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(2, $result);
+    }
+
+    public function test_many_reads_of_a_large_literal_collection_are_judged_in_bounded_time(): void
+    {
+        $rows = implode(', ', array_fill(0, 2000, "['label' => 'a']"));
+        $reads = str_repeat("    Gadget::create(\$rows->all());\n", 2000);
+
+        $before = getrusage();
+        $result = $this->analyzeFixtureController("public function seed()\n{\n    \$rows = collect([{$rows}]);\n{$reads}}");
+        $after = getrusage();
+
+        $this->assertIsArray($before);
+        $this->assertIsArray($after);
+        $cpu = ($after['ru_utime.tv_sec'] - $before['ru_utime.tv_sec']) + ($after['ru_utime.tv_usec'] - $before['ru_utime.tv_usec']) / 1e6;
+
+        $this->assertPassed($result);
+        $this->assertLessThan(7.5, $cpu);
+    }
+
+    public function test_a_deep_trait_reached_at_two_depths_gets_the_same_verdict_in_either_call_order(): void
+    {
+        $files = [
+            'app/Directory/Near.php' => "<?php\n\nnamespace App\\Directory;\n\nclass Near\n{\n    use T10;\n}\n",
+            'app/Directory/Far.php' => "<?php\n\nnamespace App\\Directory;\n\nclass Far\n{\n    use T0;\n}\n",
+        ];
+        for ($i = 0; $i <= 40; $i++) {
+            $uses = $i < 40 ? '    use T'.($i + 1).";\n" : '';
+            $files["app/Directory/T{$i}.php"] = "<?php\n\nnamespace App\\Directory;\n\ntrait T{$i}\n{\n{$uses}}\n";
+        }
+
+        $counts = [];
+        foreach ([['n', 'f'], ['f', 'n']] as [$first, $second]) {
+            $method = "public function save(Near \$n, Far \$f)\n{\n    Gadget::create(\${$first}->all());\n    Gadget::create(\${$second}->all());\n}";
+            $counts[] = count($this->analyzeFixtureController($method, "use App\\Directory\\Far;\nuse App\\Directory\\Near;", $files)->getIssues());
+        }
+
+        $this->assertSame($counts[0], $counts[1]);
+    }
+
+    public function test_a_vendor_class_with_a_deep_expression_in_a_method_body_is_read_without_error(): void
+    {
+        $concat = implode(' . ', array_fill(0, 600, "'a'"));
+        $files = self::vendorFixture([...self::VENDOR_CLASSES, 'Acme\\Payments\\Concatenator' => "class Concatenator\n{\n    public function label(): string\n    {\n        return {$concat};\n    }\n}"]);
+
+        $tempDir = $this->createTempDirectory([
+            'app/Models/Gadget.php' => '<?php namespace App\\Models; use Illuminate\\Database\\Eloquent\\Model; class Gadget extends Model { protected $fillable = ["label"]; }',
+            'app/Http/Controllers/FixtureController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse Acme\\Payments\\Concatenator;\nuse App\\Models\\Gadget;\n\nclass FixtureController\n{\n    public function store(Concatenator \$concatenator)\n    {\n        Gadget::create(\$concatenator->all());\n    }\n}\n",
+            ...$files,
+        ]);
+
+        // vendor/ is excluded as the published config excludes it, so only the chain walk
+        // reads the vendor class.
+        $analyzer = new MassAssignmentAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+        $analyzer->setExcludePatterns(['vendor/*']);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function deepProjectDeclarationProvider(): array
+    {
+        $concat = implode(' . ', array_fill(0, 600, "'a'"));
+
+        return [
+            'a request class' => [[
+                'app/Support/Deep.php' => "<?php\n\nnamespace App\\Support;\n\nuse Illuminate\\Foundation\\Http\\FormRequest;\n\nclass Deep extends FormRequest\n{\n    public function label(): string\n    {\n        return {$concat};\n    }\n}\n",
+            ]],
+            'a class whose trait reads magic properties' => [[
+                'app/Support/Deep.php' => "<?php\n\nnamespace App\\Support;\n\nclass Deep\n{\n    use DeepAccess;\n}\n",
+                'app/Support/DeepAccess.php' => "<?php\n\nnamespace App\\Support;\n\ntrait DeepAccess\n{\n    public function __get(\$key)\n    {\n        return {$concat};\n    }\n}\n",
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider deepProjectDeclarationProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('deepProjectDeclarationProvider')]
+    public function test_a_project_declaration_with_a_deep_expression_is_read_without_error(array $files): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Models/Gadget.php' => '<?php namespace App\\Models; use Illuminate\\Database\\Eloquent\\Model; class Gadget extends Model { protected $fillable = ["label"]; }',
+            'app/Http/Controllers/FixtureController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse App\\Models\\Gadget;\nuse App\\Support\\Deep;\nuse Illuminate\\Http\\Request;\n\nclass FixtureController\n{\n    public function store(Deep \$deep, Request \$request)\n    {\n        Gadget::create(\$deep->all());\n        Gadget::create(\$request->all());\n    }\n}\n",
+            ...$files,
+        ]);
+
+        // Only the chain walk reads app/Support; the analyzed paths leave it out.
+        $analyzer = new MassAssignmentAnalyzer($this->parser);
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app/Http', 'app/Models']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(2, $result);
+    }
+
+    public function test_a_long_chain_of_aliased_variables_is_analyzed_and_stays_flagged(): void
+    {
+        $lines = ['    $v0 = collect([]);'];
+        for ($i = 1; $i <= 150; $i++) {
+            $lines[] = "    \$v{$i} = \$v".($i - 1).';';
+        }
+        $lines[] = '    Gadget::create($v150->all());';
+
+        $result = $this->analyzeFixtureController("public function seed()\n{\n".implode("\n", $lines)."\n}");
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertSame('Static call to create() with unfiltered request data may result in mass assignment vulnerability', $result->getIssues()[0]->message);
+    }
+
+    /**
+     * The fixture declares App\ as its only PSR-4 root unless $files replaces composer.json, or
+     * removes it with null.
+     *
+     * @param  array<string, string|null>  $files
+     */
+    private function analyzeFixtureController(string $method, string $uses = '', array $files = []): ResultInterface
+    {
+        $code = "<?php\n\nnamespace App\\Http\\Controllers;\n\nuse App\\Models\\Gadget;\nuse Illuminate\\Http\\Request;\n{$uses}\n\nclass FixtureController\n{\n{$method}\n}\n";
+
+        $tempDir = $this->createTempDirectory(array_filter([
+            'app/Models/Gadget.php' => '<?php namespace App\\Models; use Illuminate\\Database\\Eloquent\\Model; class Gadget extends Model { protected $fillable = ["label"]; public function parts() { return $this->belongsToMany(Part::class); } }',
+            'app/Http/Controllers/FixtureController.php' => $code,
+            ...self::FIXTURE_COMPOSER,
+            ...self::vendorFixture(self::VENDOR_CLASSES),
+            ...$files,
+        ], static fn (?string $contents): bool => $contents !== null));
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        return $analyzer->analyze();
+    }
 }

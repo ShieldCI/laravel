@@ -85,6 +85,21 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
      */
     private const MAX_HELD_RUNS = 64;
 
+    /**
+     * The most distinct registrations fileGroupMiddleware() records for one route file as
+     * written. Past it the file holds its registrations scope-free, one per distinct
+     * middleware, exclusions and controller (see SCOPE_FREE); past it again, the file and
+     * every file it loads are judged as files no registration reaches.
+     */
+    private const MAX_REGISTRATIONS_PER_FILE = 256;
+
+    /**
+     * What starts the scope of a registration held scope-free: the rest is its middleware,
+     * exclusions and controller, so registrations that differ in any of them sit in scopes
+     * of their own and each must cover a route (see registrationsCover()).
+     */
+    private const SCOPE_FREE = "\0scope-free:";
+
     public function __construct(
         private AstParser $parser
     ) {}
@@ -995,6 +1010,19 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
      * reaches, so a route file nothing loads never uncovers a registered one. A file also
      * joins $apiFiles when a file in it loads it.
      *
+     * Paths through files that each load the next in more than one group multiply, mostly
+     * by prefix, so a file reached by more than MAX_REGISTRATIONS_PER_FILE distinct
+     * registrations holds them scope-free instead (see followLoads()): one per distinct
+     * middleware, exclusions and controller, each of which must cover a route by itself.
+     * Past the cap, the verdict on such a file approximates the one its registrations as
+     * written would give. A file with more than MAX_REGISTRATIONS_PER_FILE of those keeps
+     * none: it is judged as a file no registration reaches, with the 'api' group's
+     * middleware if it is an api file and the 'web' group's otherwise. So is every file it
+     * loads, down chains of any depth, so no file keeps the share of its registrations
+     * that happened to be read first. A route file no path reaches still passes its 'web'
+     * registration only to files no other path reaches, and makes none of the others
+     * unknown.
+     *
      * @param  array<string, true>  $apiFiles  Files in the 'api' group, by normalized path
      * @return array<string, list<RouteGroup>>
      */
@@ -1008,10 +1036,12 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         }
 
         $groups = [];
+        $scopeFree = [];
+        $unknown = [];
         $external = [];
         foreach ($bootstrapParser->getGroupRegisteredRouteFiles(routeFiles: false) as $registration) {
             $external[$registration['file']] = true;
-            $this->followLoads($registration['file'], $this->registrationGroup($registration['source'], $registration['calls'], $bootstrapParser), [], $loads, $groups);
+            $this->followLoads($registration['file'], $this->registrationGroup($registration['source'], $registration['calls'], $bootstrapParser), [], $loads, $groups, $scopeFree, $unknown);
         }
 
         $unregistered = ['start' => 1, 'end' => PHP_INT_MAX, 'middleware' => [], 'excluded' => [], 'controller' => null, 'registration' => true, 'scope' => ''];
@@ -1030,14 +1060,14 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         }
         foreach ($this->frameworkRegisteredFiles($bootstrapParser) as $file => $api) {
             if (! isset($external[$file])) {
-                $this->followLoads($file, $api ? [...$unregistered, 'scope' => $this->apiPrefixScope()] : $web, [], $loads, $groups);
+                $this->followLoads($file, $api ? [...$unregistered, 'scope' => $this->apiPrefixScope()] : $web, [], $loads, $groups, $scopeFree, $unknown);
             }
         }
 
         $reached = $groups;
         foreach (array_keys($loads) as $source) {
             if (! isset($reached[$source]) && ! isset($loaded[$source])) {
-                $this->followLoads($source, str_ends_with($source, '/routes/api.php') ? $unregistered : $web, $reached, $loads, $groups);
+                $this->followLoads($source, str_ends_with($source, '/routes/api.php') ? $unregistered : $web, $reached, $loads, $groups, $scopeFree, $unknown);
             }
         }
 
@@ -1058,38 +1088,144 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
 
     /**
      * Records $group as a registration of $file and passes it down every load $file
-     * makes, merged with the groups around the load, skipping files already on this path
-     * and files in $frozen. A registration already recorded for a file is not followed
-     * again, which keeps a graph of many paths linear; only a require cycle can then
-     * depend on the order the registrations are read in.
+     * makes, merged with the groups around the load, skipping files already on this path,
+     * files in $frozen and unknown files. A registration already recorded for a file is
+     * not followed again, so each file passes on each distinct registration once; only a
+     * require cycle can then depend on the order the registrations are read in.
+     *
+     * Distinct registrations still multiply down a chain of files that each load the next
+     * in more than one group. A file that would hold more than MAX_REGISTRATIONS_PER_FILE
+     * turns scope-free, once: the registrations it holds and every one it gets later lose
+     * their scope to one their middleware, exclusions and controller name (see
+     * SCOPE_FREE), so those that differ only in scope collapse, and it passes them down its
+     * loads again. A file loaded from a scope-free registration gets scope-free ones, and
+     * turns scope-free itself only past the cap. The scoped registrations it got before
+     * demand nothing a scope-free one with the same middleware does not demand already. A
+     * scope-free file that would hold more than MAX_REGISTRATIONS_PER_FILE becomes
+     * unknown, with every file it loads (see markUnknown()).
      *
      * @param  RouteGroup  $group
      * @param  array<string, mixed>  $frozen  Files this pass leaves as they are
      * @param  array<string, list<array{file: string, group: RouteGroup}>>  $loads
      * @param  array<string, array<string, RouteGroup>>  $groups
+     * @param  array<string, true>  $scopeFree  Files whose registrations are held scope-free
+     * @param  array<string, true>  $unknown  Files whose registrations are not read
      * @param  array<string, true>  $path  Files on the path that reached $file
      */
-    private function followLoads(string $file, array $group, array $frozen, array $loads, array &$groups, array $path = []): void
+    private function followLoads(string $file, array $group, array $frozen, array $loads, array &$groups, array &$scopeFree, array &$unknown, array $path = []): void
     {
-        $key = $this->groupKey($group);
-        if (isset($frozen[$file]) || isset($groups[$file][$key])) {
+        if (isset($frozen[$file]) || isset($unknown[$file])) {
             return;
         }
-        $groups[$file][$key] = $group;
+        if (isset($scopeFree[$file])) {
+            $group = $this->scopeFreeGroup($group);
+        }
+        $key = $this->groupKey($group);
+        if (isset($groups[$file][$key])) {
+            return;
+        }
+
+        if (count($groups[$file] ?? []) < self::MAX_REGISTRATIONS_PER_FILE) {
+            $groups[$file][$key] = $group;
+            $this->passDown($file, $group, $frozen, $loads, $groups, $scopeFree, $unknown, $path);
+
+            return;
+        }
+        if (isset($scopeFree[$file])) {
+            $this->markUnknown($file, $frozen, $loads, $groups, $unknown);
+
+            return;
+        }
+
+        $scopeFree[$file] = true;
+        $held = [];
+        foreach ([...array_values($groups[$file] ?? []), $group] as $registration) {
+            $registration = $this->scopeFreeGroup($registration);
+            $held[$this->groupKey($registration)] = $registration;
+        }
+        if (count($held) > self::MAX_REGISTRATIONS_PER_FILE) {
+            $this->markUnknown($file, $frozen, $loads, $groups, $unknown);
+
+            return;
+        }
+        $groups[$file] = $held;
+        foreach ($held as $registration) {
+            if (isset($unknown[$file])) {
+                return;
+            }
+            $this->passDown($file, $registration, $frozen, $loads, $groups, $scopeFree, $unknown, $path);
+        }
+    }
+
+    /**
+     * Passes $group, a registration of $file, down every load $file makes (see
+     * followLoads()). A scope-free registration passes on scope-free ones, as a prefix
+     * nested in one that is not read is not read either.
+     *
+     * @param  RouteGroup  $group
+     * @param  array<string, mixed>  $frozen
+     * @param  array<string, list<array{file: string, group: RouteGroup}>>  $loads
+     * @param  array<string, array<string, RouteGroup>>  $groups
+     * @param  array<string, true>  $scopeFree
+     * @param  array<string, true>  $unknown
+     * @param  array<string, true>  $path
+     */
+    private function passDown(string $file, array $group, array $frozen, array $loads, array &$groups, array &$scopeFree, array &$unknown, array $path): void
+    {
         $path[$file] = true;
+        $free = str_starts_with($group['scope'], self::SCOPE_FREE);
 
         foreach ($loads[$file] ?? [] as $load) {
             if (isset($path[$load['file']])) {
                 continue;
             }
 
-            $this->followLoads($load['file'], [
+            $nested = [
                 ...$group,
                 'middleware' => array_values(array_unique([...$group['middleware'], ...$load['group']['middleware']])),
                 'excluded' => array_values(array_unique([...$group['excluded'], ...$load['group']['excluded']])),
                 'controller' => $load['group']['controller'] ?? $group['controller'],
-                'scope' => self::nestedScope($group['scope'], $load['group']['scope']),
-            ], $frozen, $loads, $groups, $path);
+                'scope' => $free ? '' : self::nestedScope($group['scope'], $load['group']['scope']),
+            ];
+            $this->followLoads($load['file'], $free ? $this->scopeFreeGroup($nested) : $nested, $frozen, $loads, $groups, $scopeFree, $unknown, $path);
+        }
+    }
+
+    /**
+     * $group with its scope replaced by one its middleware, exclusions and controller name
+     * (see SCOPE_FREE).
+     *
+     * @param  RouteGroup  $group
+     * @return RouteGroup
+     */
+    private function scopeFreeGroup(array $group): array
+    {
+        return [...$group, 'scope' => self::SCOPE_FREE.$this->groupKey([...$group, 'scope' => ''])];
+    }
+
+    /**
+     * Drops the registrations of $file and of every file it loads, down chains of any
+     * depth, and marks them unknown, so none keeps the registrations read before $file
+     * passed the cap and none gains one later. Files in $frozen keep theirs.
+     *
+     * @param  array<string, mixed>  $frozen  Files this pass leaves as they are
+     * @param  array<string, list<array{file: string, group: RouteGroup}>>  $loads
+     * @param  array<string, array<string, RouteGroup>>  $groups
+     * @param  array<string, true>  $unknown
+     */
+    private function markUnknown(string $file, array $frozen, array $loads, array &$groups, array &$unknown): void
+    {
+        $pending = [$file];
+        while ($pending !== []) {
+            $next = array_pop($pending);
+            if (isset($frozen[$next]) || isset($unknown[$next])) {
+                continue;
+            }
+            $unknown[$next] = true;
+            unset($groups[$next]);
+            foreach ($loads[$next] ?? [] as $load) {
+                $pending[] = $load['file'];
+            }
         }
     }
 
@@ -1660,7 +1796,9 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         // Registrations with the same domain and prefix register the same routes, and the
         // last one replaces the others, or only one of them runs, so any of them covers
         // the routes; registrations with a different domain or prefix, a computed one
-        // included, each register their own, and each must.
+        // included, each register their own, and each must. A registration held scope-free
+        // (see SCOPE_FREE) shares its scope only with those of the same middleware,
+        // exclusions and controller.
         $scopes = [];
         foreach ($registrations as $registration) {
             $scopes[$registration['scope']][] = $registration;

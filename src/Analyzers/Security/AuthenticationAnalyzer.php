@@ -103,6 +103,28 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     private ?array $routerDefinedGroups = null;
 
     /**
+     * The groups and aliases defined under a literal name that may make a name resolve
+     * otherwise than its shape says (see self::literalDefinitions()). Null until read.
+     *
+     * @var array{groups: array<string, true>, aliases: array<string, true>}|null
+     */
+    private ?array $literalDefinitions = null;
+
+    /**
+     * Whether each middleware group read so far has a single definition nothing else may
+     * change (see self::settledGroup()), by name.
+     *
+     * @var array<string, bool>
+     */
+    private array $settledGroups = [];
+
+    /**
+     * Whether any middleware group may change where the analysis does not read it (see
+     * self::groupsMayChangeUnread()). Null until read.
+     */
+    private ?bool $groupsMayChangeUnread = null;
+
+    /**
      * The classes any alias source maps guest to (see self::guestAliasTargets()). Null until
      * read.
      *
@@ -332,6 +354,9 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $this->middlewareAliasMap = null;
         $this->onApplicationBuilder = null;
         $this->routerDefinedGroups = null;
+        $this->literalDefinitions = null;
+        $this->settledGroups = [];
+        $this->groupsMayChangeUnread = null;
         $this->guestAliasTargets = null;
         $this->middlewareGroupMap = null;
         $this->publicControllerMethods = [];
@@ -3833,14 +3858,22 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     {
         foreach ($middleware as $mw) {
             // A group member counts as authentication only by a strict signal (see
-            // self::isStrictAuthMiddleware()), and not at all once the route excludes auth in
-            // any form: Router::resolveMiddleware() compares both sides as the classes they
-            // resolve to, subclasses included. An authorization member, such as can:<ability>,
-            // counts as it does on a route: Authorize runs the gate for every request the group
-            // takes, and a route excluding it by name has already taken it out of the members
+            // self::isStrictAuthMiddleware()), and once the route excludes auth in any form,
+            // only where the exclusions provably leave it in place (see
+            // self::excludedAsResolved()): Router::resolveMiddleware() compares both sides as
+            // the strings they resolve to, parameters included, and a bare class as its
+            // subclasses too. An authorization member, such as can:<ability>, counts as it does
+            // on a route: Authorize runs the gate for every request the group takes, and a
+            // route excluding it by name has already taken it out of the members
             if ($expanded !== []) {
                 if ($this->isStrictAuthMiddleware($mw)) {
-                    if (! $this->excludesAuth($removed)) {
+                    // MiddlewareNameResolver drops a group member's parameter of 0, as falsy
+                    $parts = explode(':', $mw, 2);
+                    // Beside an exclusion of auth, only where every group on the way is read
+                    // from a single definition nothing else may change
+                    if (! $this->excludesAuth($removed)
+                        || (array_filter(array_keys($expanded), fn (string $group): bool => ! $this->settledGroup($group)) === []
+                            && ! $this->excludedAsResolved(($parts[1] ?? null) === '0' ? $parts[0] : $mw, $removed))) {
                         return true;
                     }
 
@@ -4418,7 +4451,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             // One the visitor attaches to the routes it covers, whose names alone withhold the
             // registration from each of them (see self::visitRouteFile()), takes the
             // registration's auth from those routes only
-            if (isset($scoped[spl_object_id($call)]) && $this->removesAuthInAnyForm($names) && ! $this->authSurvivesEveryLoad($loads, $names)) {
+            if (isset($scoped[spl_object_id($call)]) && $this->removesAuthInAnyForm($names) && ($this->excludesAuth($names) || ! $this->authSurvivesEveryLoad($loads, $names))) {
                 continue;
             }
             array_push($excluded, ...$names);
@@ -4440,7 +4473,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
             }
             $read++;
             // As a withoutMiddleware() call the visitor attaches to its route alone
-            if (isset($scoped[spl_object_id($item)]) && $this->removesAuthInAnyForm($names) && ! $this->authSurvivesEveryLoad($loads, $names)) {
+            if (isset($scoped[spl_object_id($item)]) && $this->removesAuthInAnyForm($names) && ($this->excludesAuth($names) || ! $this->authSurvivesEveryLoad($loads, $names))) {
                 continue;
             }
             array_push($excluded, ...$names);
@@ -6942,26 +6975,377 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      */
     private function provablyNamesNoGroup(string $name): bool
     {
-        if (! in_array(explode(':', $name, 2)[0], ['auth', 'auth.basic'], true)) {
-            return false;
+        return in_array(explode(':', $name, 2)[0], ['auth', 'auth.basic'], true) && ! $this->mayNameGroup($name);
+    }
+
+    /**
+     * Whether a middleware group is read from a single definition nothing else may change:
+     * its kernel entry or one configurator call in bootstrap/app.php, a statement of the
+     * withMiddleware() callback's own, and no other call of the configurator or the kernel
+     * that sets or changes it, web() and api() included, or that names a group any other
+     * way; nor one a route file,
+     * bootstrap/app.php or a file in app/ makes on the router (see
+     * self::routerDefinedGroups() and self::literalDefinitions()), and none left unread or
+     * changed where the analysis does not read it (see self::groupsMayChangeUnread()).
+     */
+    private function settledGroup(string $group): bool
+    {
+        if (isset($this->settledGroups[$group])) {
+            return $this->settledGroups[$group];
         }
+        $this->resolveMiddlewareGroups();
+        $defined = $this->routerDefinedGroups();
+        if ($this->groupsMayChangeUnread() || isset($this->unreadMiddlewareGroups[$group]) || isset($this->unreadMiddlewareGroups['*'])
+            || isset($defined['names'][$group]) || $defined['unread'] || isset($this->literalDefinitions()['groups'][$group])) {
+            return $this->settledGroups[$group] = false;
+        }
+
+        $kernel = $this->buildPath('app/Http/Kernel.php');
+        $definitions = isset($this->extractKernelGroupMap($kernel)[$group]) ? 1 : 0;
+        foreach ($this->parser->findNodes(is_file($kernel) ? $this->parser->parseFile($kernel) : [], Node\Expr\CallLike::class) as $call) {
+            if (($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall || $call instanceof Node\Expr\StaticCall)
+                && $call->name instanceof Node\Identifier && str_contains($call->name->toLowerString(), 'middlewaretogroup')) {
+                return $this->settledGroups[$group] = false;
+            }
+        }
+
+        // The calls each withMiddleware() callback makes in a statement of its own
+        $bootstrap = $this->buildPath('bootstrap/app.php');
+        $ast = is_file($bootstrap) ? $this->parser->parseFile($bootstrap) : [];
+        $top = [];
+        foreach ($this->parser->findMethodCalls($ast, 'withMiddleware') as $with) {
+            $callback = $with instanceof Node\Expr\MethodCall ? $this->callArgument($with, 0, 'callback') : null;
+            $exprs = $callback instanceof Node\Expr\ArrowFunction ? [$callback->expr] : [];
+            foreach ($callback instanceof Node\Expr\Closure ? $callback->stmts : [] as $statement) {
+                if ($statement instanceof Node\Stmt\Expression) {
+                    $exprs[] = $statement->expr;
+                }
+            }
+            foreach ($exprs as $expr) {
+                for (; $expr instanceof Node\Expr\MethodCall; $expr = $expr->var) {
+                    $top[spl_object_id($expr)] = true;
+                }
+            }
+        }
+        foreach ($this->middlewareConfiguratorCalls($ast) as $call) {
+            $method = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
+            if (in_array($method, ['group', 'appendtogroup', 'prependtogroup', 'removefromgroup', 'replaceingroup'], true)) {
+                $name = $call->isFirstClassCallable() ? null : $this->callArgument($call, 0, 'group');
+                if (! $name instanceof Node\Scalar\String_) {
+                    return $this->settledGroups[$group] = false;
+                }
+                if ($name->value !== $group) {
+                    continue;
+                }
+            } elseif ($method === $group && in_array($method, ['web', 'api'], true)) {
+                // web() and api() change a group the configurator defines already
+                return $this->settledGroups[$group] = false;
+            } else {
+                continue;
+            }
+            $definitions++;
+            if (! isset($top[spl_object_id($call)])) {
+                return $this->settledGroups[$group] = false;
+            }
+        }
+
+        return $this->settledGroups[$group] = $definitions === 1;
+    }
+
+    /**
+     * Whether any middleware group may change where the analysis does not read it, read by
+     * the shape of the code alone:
+     *
+     * - a file under bootstrap/, config/, routes/ or app/ that mentions removing a group's
+     *   members, flushing the groups or setting them on the router or the kernel; that calls
+     *   call_user_func() and mentions middleware; or that makes a call by a dynamic method
+     *   name and mentions a group, the router or the kernel
+     * - a file under bootstrap/, other than bootstrap/app.php, or config/ that mentions
+     *   defining or adding to a group, which nothing else reads
+     * - a configurator group call in bootstrap/app.php made on anything other than the
+     *   withMiddleware() callback's own parameter or the Route facade, or the parameter used
+     *   any way other than as the receiver of a call by a literal method name, such as passed
+     *   on, put in an array, assigned or captured
+     * - a withMiddleware() callback other than a closure, or one including a file, or
+     *   calling compact(), func_get_arg(), func_get_args(), get_defined_vars() or extract(),
+     *   which may hand the parameter on
+     * - bootstrap/app.php binding the HTTP kernel contract to a class other than
+     *   App\Http\Kernel, or any app class other than App\Http\Kernel extending a kernel
+     * - the kernel assigning its groups or aliases outside their defaults, declaring
+     *   syncMiddlewareToRouter(), bootstrap() or a constructor that touches a group,
+     *   extending anything other than the framework's kernel, or using a trait
+     */
+    private function groupsMayChangeUnread(): bool
+    {
+        if ($this->groupsMayChangeUnread !== null) {
+            return $this->groupsMayChangeUnread;
+        }
+
+        $routeParser = new BootstrapRouteParser($this->getBasePath(), $this->parser);
+        $bootstrap = $this->buildPath('bootstrap/app.php');
+        $unscanned = [...$routeParser->phpFilesUnder('bootstrap'), ...$routeParser->phpFilesUnder('config')];
+        foreach ([...$unscanned, ...$routeParser->phpFilesUnder('routes'), ...$routeParser->phpFilesUnder('app')] as $file) {
+            $content = strtolower(FileParser::readFile($file) ?? '');
+            $mentions = static function (array $needles) use ($content): bool {
+                foreach ($needles as $needle) {
+                    if (str_contains($content, $needle)) {
+                        return true;
+                    }
+                }
+
+                return false;
+            };
+            if ($mentions(['removemiddlewarefromgroup', 'flushmiddlewaregroups', 'setmiddlewaregroups'])
+                || (str_contains($content, 'call_user_func') && str_contains($content, 'middleware'))
+                || ($mentions(['->$', '->{']) && $mentions(['middlewaregroup', 'togroup', 'fromgroup', 'router', 'kernel']))
+                || ($file !== $bootstrap && in_array($file, $unscanned, true) && $mentions(['middlewaregroup', 'middlewaretogroup', 'togroup(']))) {
+                return $this->groupsMayChangeUnread = true;
+            }
+        }
+
+        $ast = is_file($bootstrap) ? $this->resolveNamesForMatching($this->parser->parseFile($bootstrap)) : [];
+        // The configurator parameter only ever receives a call by a literal method name
+        foreach ($this->parser->findMethodCalls($ast, 'withMiddleware') as $with) {
+            $callback = $with instanceof Node\Expr\MethodCall ? $this->callArgument($with, 0, 'callback') : null;
+            // A callback other than a closure runs code the analysis does not read
+            if (! ($callback === null || $callback instanceof Node\Expr\Closure || $callback instanceof Node\Expr\ArrowFunction)) {
+                return $this->groupsMayChangeUnread = true;
+            }
+            $body = $callback instanceof Node\Expr\ArrowFunction ? [$callback->expr] : ($callback instanceof Node\Expr\Closure ? $callback->stmts : []);
+            // A file it includes, or a call that hands on its arguments or variables, may reach
+            // the parameter
+            if ($this->parser->findNodes($body, Node\Expr\Include_::class) !== []) {
+                return $this->groupsMayChangeUnread = true;
+            }
+            foreach ($this->parser->findNodes($body, Node\Expr\FuncCall::class) as $call) {
+                if ($call instanceof Node\Expr\FuncCall && $call->name instanceof Node\Name
+                    && in_array(strtolower($call->name->getLast()), ['compact', 'func_get_arg', 'func_get_args', 'get_defined_vars', 'extract'], true)) {
+                    return $this->groupsMayChangeUnread = true;
+                }
+            }
+            $param = $callback !== null ? ($callback->params[0]->var ?? null) : null;
+            if (! $param instanceof Node\Expr\Variable || ! is_string($param->name)) {
+                continue;
+            }
+            $receivers = [];
+            foreach ($this->parser->findNodes($body, Node\Expr\CallLike::class) as $call) {
+                if (($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall) && $call->name instanceof Node\Identifier
+                    && $call->var instanceof Node\Expr\Variable && $call->var->name === $param->name) {
+                    $receivers[spl_object_id($call->var)] = true;
+                }
+            }
+            foreach ($this->parser->findNodes($body, Node\Expr\Variable::class) as $variable) {
+                if ($variable instanceof Node\Expr\Variable && $variable->name === $param->name && ! isset($receivers[spl_object_id($variable)])) {
+                    return $this->groupsMayChangeUnread = true;
+                }
+            }
+        }
+
+        // The HTTP kernel is App\Http\Kernel: bootstrap/app.php binds the contract to no
+        // other class, and no other app class extends a kernel
+        foreach ($this->parser->findNodes($ast, Node\Expr\MethodCall::class) as $call) {
+            if (! $call instanceof Node\Expr\MethodCall || ! $call->name instanceof Node\Identifier
+                || ! in_array($call->name->toLowerString(), ['singleton', 'bind', 'instance', 'scoped', 'singletonif', 'bindif'], true)
+                || $call->isFirstClassCallable()) {
+                continue;
+            }
+            $named = fn (?Node\Expr $value): string => $value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name
+                ? $this->resolvedName($value->class) : ($value instanceof Node\Scalar\String_ ? ltrim($value->value, '\\') : '');
+            $abstract = strtolower($named($call->getArgs()[0]->value ?? null));
+            if ((str_contains($abstract, 'http\\kernel') || str_contains($abstract, 'httpkernel'))
+                && strcasecmp($named($call->getArgs()[1]->value ?? null), 'App\\Http\\Kernel') !== 0) {
+                return $this->groupsMayChangeUnread = true;
+            }
+        }
+        foreach ($routeParser->phpFilesUnder('app') as $file) {
+            $content = strtolower(FileParser::readFile($file) ?? '');
+            if (! str_contains($content, 'kernel') || ! str_contains($content, 'extends')) {
+                continue;
+            }
+            foreach ($this->parser->findClasses($this->resolveNamesForMatching($this->parser->parseFile($file))) as $class) {
+                $name = isset($class->namespacedName) ? $class->namespacedName->toString() : '';
+                if ($class->extends !== null && strcasecmp($name, 'App\\Http\\Kernel') !== 0
+                    && in_array(strtolower($this->resolvedName($class->extends)), ['illuminate\\foundation\\http\\kernel', 'app\\http\\kernel'], true)) {
+                    return $this->groupsMayChangeUnread = true;
+                }
+            }
+        }
+
+        // The kernel's groups and aliases are read from their defaults alone
+        $kernel = $this->buildPath('app/Http/Kernel.php');
+        $kernelAst = is_file($kernel) ? $this->resolveNamesForMatching($this->parser->parseFile($kernel)) : [];
+        foreach ($this->parser->findNodes($kernelAst, Node\Expr::class) as $node) {
+            if (! ($node instanceof Node\Expr\Assign || $node instanceof Node\Expr\AssignRef || $node instanceof Node\Expr\AssignOp)) {
+                continue;
+            }
+            $target = $node->var;
+            while ($target instanceof Node\Expr\ArrayDimFetch) {
+                $target = $target->var;
+            }
+            if ($target instanceof Node\Expr\PropertyFetch && $target->name instanceof Node\Identifier
+                && in_array($target->name->toString(), ['middlewareGroups', 'middlewareAliases', 'routeMiddleware'], true)) {
+                return $this->groupsMayChangeUnread = true;
+            }
+        }
+        foreach ($this->parser->findClasses($kernelAst) as $class) {
+            // A parent other than the framework's kernel, or a trait, may change them unread
+            if ($class->extends === null || strcasecmp($this->resolvedName($class->extends), 'Illuminate\\Foundation\\Http\\Kernel') !== 0
+                || $class->getTraitUses() !== []) {
+                return $this->groupsMayChangeUnread = true;
+            }
+            foreach (['syncMiddlewareToRouter', 'bootstrap', '__construct'] as $method) {
+                foreach ($this->parser->findNodes($class->getMethod($method)->stmts ?? [], Node\Identifier::class) as $identifier) {
+                    if ($identifier instanceof Node\Identifier && str_contains($identifier->toLowerString(), 'group')) {
+                        return $this->groupsMayChangeUnread = true;
+                    }
+                }
+            }
+        }
+        $configurator = [];
+        foreach ($this->middlewareConfiguratorCalls($ast) as $call) {
+            $configurator[spl_object_id($call)] = true;
+        }
+        foreach ($this->parser->findNodes($ast, Node\Expr\CallLike::class) as $call) {
+            if (! ($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall) || ! $call->name instanceof Node\Identifier
+                || ! in_array($call->name->toLowerString(), ['group', 'appendtogroup', 'prependtogroup', 'removefromgroup', 'replaceingroup', 'web', 'api'], true)
+                || isset($configurator[spl_object_id($call)])) {
+                continue;
+            }
+            $root = $call->var;
+            while ($root instanceof Node\Expr\MethodCall || $root instanceof Node\Expr\NullsafeMethodCall) {
+                $root = $root->var;
+            }
+            if (! $root instanceof Node\Expr\StaticCall) {
+                return $this->groupsMayChangeUnread = true;
+            }
+        }
+
+        return $this->groupsMayChangeUnread = false;
+    }
+
+    /**
+     * Whether a name, read whole, may name a middleware group, which MiddlewareNameResolver
+     * expands before reading it as an alias or a class: a group the analysis reads (see
+     * self::resolveMiddlewareGroups()), one left unread, one defined by a route file or
+     * bootstrap/app.php on any path (see self::routerDefinedGroups()), or one a file in app/,
+     * such as a provider, defines under that literal name (see self::literalDefinitions()).
+     */
+    private function mayNameGroup(string $name): bool
+    {
+        $groups = $this->resolveMiddlewareGroups();
         $defined = $this->routerDefinedGroups();
 
-        return ! isset($this->resolveMiddlewareGroups()[$name])
-            && ! isset($this->unreadMiddlewareGroups[$name]) && ! isset($this->unreadMiddlewareGroups['*'])
-            && ! isset($defined['names'][$name]) && ! $defined['unread'];
+        return isset($groups[$name])
+            || isset($this->unreadMiddlewareGroups[$name]) || isset($this->unreadMiddlewareGroups['*'])
+            || isset($defined['names'][$name]) || $defined['unread']
+            || isset($this->literalDefinitions()['groups'][$name]);
+    }
+
+    /**
+     * Whether an alias, the part of a name before its parameters, may resolve to a value
+     * carrying parameters of its own, which MiddlewareNameResolver joins to the name's: an
+     * alias the app maps, under that literal name, to such a value or to one the analysis
+     * cannot read (see self::literalDefinitions()). A class name is no alias.
+     */
+    private function aliasMayCarryParameters(string $name): bool
+    {
+        $alias = explode(':', $name, 2)[0];
+
+        return ! str_contains($alias, '\\') && isset($this->literalDefinitions()['aliases'][$alias]);
+    }
+
+    /**
+     * Definitions under a literal name that may make a name resolve otherwise than its shape
+     * says, read without crediting any: the groups a file in app/, such as a provider, listed
+     * or not, defines by middlewareGroup(), pushMiddlewareToGroup() or
+     * prependMiddlewareToGroup() on any path, and the aliases mapped to a string holding a
+     * colon or to anything other than a string or a ::class constant, by the kernel's
+     * $middlewareAliases or $routeMiddleware, a $middleware->alias() list in
+     * bootstrap/app.php, or an aliasMiddleware() call in bootstrap/app.php, a route file or
+     * app/. A name, or a list, given any other way, such as a variable in a loop, is not read.
+     *
+     * @return array{groups: array<string, true>, aliases: array<string, true>}
+     */
+    private function literalDefinitions(): array
+    {
+        if ($this->literalDefinitions !== null) {
+            return $this->literalDefinitions;
+        }
+
+        $groups = [];
+        $aliases = [];
+        $plain = static fn (?Node\Expr $value): bool => ($value instanceof Node\Scalar\String_ && ! str_contains($value->value, ':'))
+            || ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name && $value->name instanceof Node\Identifier
+                && $value->name->toLowerString() === 'class');
+        $readList = function (?Node\Expr $list) use (&$aliases, $plain): void {
+            foreach ($list instanceof Node\Expr\Array_ ? $list->items : [] as $item) {
+                if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_ && ! $plain($item->value)) {
+                    $aliases[$item->key->value] = true;
+                }
+            }
+        };
+
+        $kernel = $this->buildPath('app/Http/Kernel.php');
+        foreach ($this->parser->findClasses(is_file($kernel) ? $this->parser->parseFile($kernel) : []) as $class) {
+            foreach ($class->stmts as $stmt) {
+                foreach ($stmt instanceof Node\Stmt\Property ? $stmt->props : [] as $property) {
+                    if (in_array($property->name->toString(), ['middlewareAliases', 'routeMiddleware'], true)) {
+                        $readList($property->default);
+                    }
+                }
+            }
+        }
+
+        $bootstrap = $this->buildPath('bootstrap/app.php');
+        foreach ($this->middlewareConfiguratorCalls(is_file($bootstrap) ? $this->parser->parseFile($bootstrap) : []) as $call) {
+            if ($call->name instanceof Node\Identifier && $call->name->toLowerString() === 'alias' && ! $call->isFirstClassCallable()) {
+                $readList($this->callArgument($call, 0, 'aliases'));
+            }
+        }
+
+        $routeParser = new BootstrapRouteParser($this->getBasePath(), $this->parser);
+        foreach ([$bootstrap, ...$routeParser->phpFilesUnder('routes'), ...$routeParser->phpFilesUnder('app')] as $file) {
+            $content = strtolower(FileParser::readFile($file) ?? '');
+            $inApp = str_starts_with($file, $this->buildPath('app').DIRECTORY_SEPARATOR);
+            if (! str_contains($content, 'aliasmiddleware') && ! ($inApp && (str_contains($content, 'middlewaregroup') || str_contains($content, 'middlewaretogroup')))) {
+                continue;
+            }
+            foreach ($this->parser->findNodes($this->parser->parseFile($file), Node\Expr\CallLike::class) as $call) {
+                if (! ($call instanceof Node\Expr\MethodCall || $call instanceof Node\Expr\NullsafeMethodCall || $call instanceof Node\Expr\StaticCall)
+                    || ! $call->name instanceof Node\Identifier || $call->isFirstClassCallable()) {
+                    continue;
+                }
+                $method = $call->name->toLowerString();
+                if ($method === 'aliasmiddleware') {
+                    $alias = $this->callArgument($call, 0, 'name');
+                    if ($alias instanceof Node\Scalar\String_ && ! $plain($this->callArgument($call, 1, 'class'))) {
+                        $aliases[$alias->value] = true;
+                    }
+                } elseif ($inApp && in_array($method, ['middlewaregroup', 'pushmiddlewaretogroup', 'prependmiddlewaretogroup'], true)) {
+                    $group = $this->callArgument($call, 0, $method === 'middlewaregroup' ? 'name' : 'group');
+                    if ($group instanceof Node\Scalar\String_) {
+                        $groups[$group->value] = true;
+                    }
+                }
+            }
+        }
+
+        return $this->literalDefinitions = ['groups' => $groups, 'aliases' => $aliases];
     }
 
     /**
      * Whether a route's exclusions take out a middleware, read without trusting which alias
      * map runs.
      *
-     * Where they take out authentication in some form (see self::excludesAuth()), a member
-     * without parameters never survives them, as master reads it, and one with parameters,
-     * such as Authenticate::class.':api', survives only exclusions that are all auth or
-     * auth.basic, provably naming no group (see self::provablyNamesNoGroup()), none with the
-     * member's parameters: Router::resolveMiddleware() compares the strings, and a bare alias
-     * never equals a class with parameters.
+     * Where they take out authentication in some form (see self::excludesAuth()), a member,
+     * such as auth or Authenticate::class.':api', survives only exclusions that are all auth
+     * or auth.basic, provably naming no group (see self::provablyNamesNoGroup()), none with
+     * the member's parameters, both none or the same: Router::resolveMiddleware() compares
+     * the strings, parameters included, so auth:web never takes out Authenticate, and a bare
+     * alias never equals a class with parameters. Neither name may name a group (see
+     * self::mayNameGroup()), nor, unless both start with the same alias, start with an alias
+     * mapped to a value that may carry parameters (see self::aliasMayCarryParameters()), and
+     * a member with an empty parameter list never survives them.
      *
      * Given $unreadExcludes false, as guest middleware is read, an exclusion takes out a
      * member whose parameters it shares, both none or the same, as self::guestExcluded()
@@ -6980,11 +7364,16 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     {
         $own = explode(':', $middleware, 2)[1] ?? null;
         if ($unreadExcludes && $expanded === [] && $this->excludesAuth($removed)) {
-            if ($own === null || $own === '') {
+            if ($own === '' || $this->mayNameGroup($middleware)) {
                 return true;
             }
             foreach ($removed as $excluded) {
-                if (! $this->provablyNamesNoGroup($excluded) || (explode(':', $excluded, 2)[1] ?? null) === $own) {
+                // Two names starting with the same alias resolve to its value with their own
+                // parameters, which differ unless the parameters do
+                $sameAlias = explode(':', $excluded, 2)[0] === explode(':', $middleware, 2)[0];
+                if (! $this->provablyNamesNoGroup($excluded)
+                    || (! $sameAlias && ($this->aliasMayCarryParameters($middleware) || $this->aliasMayCarryParameters($excluded)))
+                    || (explode(':', $excluded, 2)[1] ?? null) === $own) {
                     return true;
                 }
             }

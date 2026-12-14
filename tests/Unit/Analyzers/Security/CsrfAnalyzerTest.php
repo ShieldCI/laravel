@@ -596,6 +596,870 @@ BLADE;
         $this->assertSame(3, $result->getIssues()[1]->location?->line);
     }
 
+    /**
+     * @param  array<string, string>  $views  Each view's path under resources/views and its contents.
+     * @param  list<array{string, int}>  $expected  The file under resources/views and the line of each issue.
+     *
+     * @dataProvider bladeViewSetProvider
+     */
+    #[DataProvider('bladeViewSetProvider')]
+    public function test_judges_forms_across_components_and_included_views(array $views, array $expected): void
+    {
+        $result = $this->analyzeBladeViews($views);
+
+        // A crash would also leave no issues, so the status is asserted as well
+        $expected === [] ? $this->assertPassed($result) : $this->assertFailed($result);
+
+        $reported = array_map(
+            static fn ($issue): array => [(string) $issue->location?->file, (int) $issue->location?->line],
+            $result->getIssues(),
+        );
+        $expected = array_map(
+            static fn (array $issue): array => ['resources/views/'.$issue[0], $issue[1]],
+            $expected,
+        );
+
+        $this->assertSame($expected, $reported);
+
+        foreach ($result->getIssues() as $issue) {
+            $this->assertSame('Form without CSRF protection - missing @csrf directive', $issue->message);
+            $this->assertSame(Severity::High, $issue->severity);
+        }
+    }
+
+    /**
+     * @return array<string, array{array<string, string>, list<array{string, int}>}>
+     */
+    public static function bladeViewSetProvider(): array
+    {
+        $slotForm = "<form method=\"POST\" {{ \$attributes }}>\n    {{ \$slot }}\n</form>";
+        $partial = "<div>\n    @csrf\n</div>";
+
+        return [
+            'component form echoing the slot, caller holds the token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'profile.blade.php' => "<x-form action=\"/profile\">\n    @csrf\n    <button>Save</button>\n</x-form>",
+                ],
+                [],
+            ],
+            'component form echoing the slot, caller lacks the token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'profile.blade.php' => "<div>\n    <x-form action=\"/profile\">\n        <button>Save</button>\n    </x-form>\n</div>",
+                ],
+                [['profile.blade.php', 2]],
+            ],
+            'component form echoing a raw slot with spacing, one caller of two lacks the token' => [
+                [
+                    'components/form.blade.php' => "<form method=\"PUT\">\n    {!!\$slot!!}\n</form>",
+                    'a.blade.php' => "<x-form>\n    @csrf\n</x-form>\n<x-form>\n    <button>Save</button>\n</x-form>",
+                ],
+                [['a.blade.php', 4]],
+            ],
+            'self-closing usage of a component form echoing the slot' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'profile.blade.php' => "<p>Edit</p>\n<x-form action=\"/profile\" />",
+                ],
+                [['profile.blade.php', 2]],
+            ],
+            'unused component form echoing the slot' => [
+                ['components/form.blade.php' => $slotForm],
+                [['components/form.blade.php', 1]],
+            ],
+            'component form holding its own token and the slot' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    @csrf\n    {{ \$slot }}\n</form>",
+                    'profile.blade.php' => "<x-form>\n    <button>Save</button>\n</x-form>",
+                ],
+                [],
+            ],
+            'longer component name starting with the slot component name' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'profile.blade.php' => "<x-form-input name=\"email\">\n    <span>Email</span>\n</x-form-input>\n<x-form-input name=\"phone\" />",
+                ],
+                [['components/form.blade.php', 1]],
+            ],
+            'slot echoed only inside a Blade comment' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    {{-- {{ \$slot }} --}}\n</form>",
+                    'profile.blade.php' => "<x-form>\n    @csrf\n</x-form>",
+                ],
+                [['components/form.blade.php', 1]],
+            ],
+            'slot form outside the components directory' => [
+                ['partials/form.blade.php' => $slotForm],
+                [['partials/form.blade.php', 1]],
+            ],
+            'nested component name with a dot' => [
+                [
+                    'components/forms/post.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-forms.post>\n    @csrf\n</x-forms.post>\n<x-forms.post>\n</x-forms.post>\n<x-forms>\n</x-forms>",
+                ],
+                [['a.blade.php', 4]],
+            ],
+            'directory index component' => [
+                [
+                    'components/forms/index.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-forms>\n    @csrf\n</x-forms>\n<x-forms.post>\n</x-forms.post>\n<x-forms />",
+                ],
+                [['a.blade.php', 6]],
+            ],
+            'directory component named after its directory' => [
+                [
+                    'components/forms/forms.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-forms>\n</x-forms>\n<x-forms>\n    @csrf\n</x-forms>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'view named after the tag shadows a directory index' => [
+                [
+                    'components/forms.blade.php' => '<div>{{ $slot }}</div>',
+                    'components/forms/index.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-forms>\n</x-forms>",
+                ],
+                [['components/forms/index.blade.php', 1]],
+            ],
+            'usage that is never closed' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-form>\n    @csrf",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'usage inside a Blade comment' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "{{-- <x-form></x-form> --}}\n<x-form>\n    @csrf\n</x-form>",
+                ],
+                [],
+            ],
+            'caller slot including a partial that holds the token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'partials/token.blade.php' => $partial,
+                    'profile.blade.php' => "<x-form>\n    @include('partials.token')\n</x-form>",
+                ],
+                [],
+            ],
+            'token held in an included partial' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\" action=\"/orders\">\n    @include('partials.token')\n    <button>Order</button>\n</form>",
+                ],
+                [],
+            ],
+            'token held in a partial included with double quotes and data' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include( \"partials.token\", ['a' => 1])\n</form>",
+                ],
+                [],
+            ],
+            'token held in a partial included with includeIf' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    @includeIf('partials.token')\n</form>",
+                ],
+                [],
+            ],
+            'token held in a nested include' => [
+                [
+                    'partials/outer.blade.php' => "<div>\n    @include('partials.inner')\n</div>",
+                    'partials/inner.blade.php' => '<input type="hidden" name="_token" value="{{ csrf_token() }}">',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.outer')\n</form>",
+                ],
+                [],
+            ],
+            'included partial without a token' => [
+                [
+                    'partials/fields.blade.php' => '<input name="qty">',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.fields')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'included view that does not exist' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    @include('partials.token')\n</form>"],
+                [['orders.blade.php', 1]],
+            ],
+            'include of a partial holding the token, commented out' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    {{-- @include('partials.token') --}}\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'included partial whose token is commented out' => [
+                [
+                    'partials/token.blade.php' => "{{-- @csrf --}}\n<!-- <input name=\"_token\"> -->",
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.token')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'include of a namespaced view' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('shop::partials.token')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'partials that include each other without a token' => [
+                [
+                    'partials/a.blade.php' => "@include('partials.b')",
+                    'partials/b.blade.php' => "@include('partials.a')",
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.a')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'partials that include each other, one including the token' => [
+                [
+                    'partials/a.blade.php' => "@include('partials.b')\n@include('partials.token')",
+                    'partials/b.blade.php' => "@include('partials.a')",
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.b')\n</form>\n<form method=\"POST\">\n    @include('partials.a')\n</form>",
+                ],
+                [],
+            ],
+            'upper-case csrf directive' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    @CSRF\n</form>\n<form method=\"POST\">\n    @Csrf()\n</form>"],
+                [],
+            ],
+            'token input with an arrow inside a quoted attribute' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    <input data-x=\"a>b\" type=\"hidden\" name=\"_token\" value=\"{{ csrf_token() }}\">\n</form>"],
+                [],
+            ],
+            'token named only inside another attribute value' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    <input data-x=\"a>name='_token'\" name=\"qty\">\n</form>"],
+                [['orders.blade.php', 1]],
+            ],
+            'closing tag inside an echo before the token' => [
+                ['orders.blade.php' => "<form method=\"POST\">{{ '</form>' }} @csrf</form>"],
+                [],
+            ],
+            'closing tag inside an echo, no token' => [
+                ['orders.blade.php' => "<form method=\"POST\">{{ '</form>' }}</form>"],
+                [['orders.blade.php', 1]],
+            ],
+            'slot forwarded through a wrapper component, caller holds the token' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    {{ \$slot }}\n</form>",
+                    'components/modal-form.blade.php' => "<div class=\"modal\">\n<x-form>\n{{ \$slot }}\n</x-form>\n</div>",
+                    'a.blade.php' => "<x-modal-form>\n@csrf\n</x-modal-form>",
+                ],
+                [],
+            ],
+            'slot forwarded through a wrapper component, caller lacks the token' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    {{ \$slot }}\n</form>",
+                    'components/modal-form.blade.php' => "<div class=\"modal\">\n<x-form>\n{{ \$slot }}\n</x-form>\n</div>",
+                    'a.blade.php' => "<x-modal-form>\n<button>Save</button>\n</x-modal-form>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'components forwarding the slot to each other' => [
+                [
+                    'components/ping.blade.php' => "<x-pong>\n{{ \$slot }}\n</x-pong>",
+                    'components/pong.blade.php' => "<x-ping>\n{{ \$slot }}\n</x-ping>",
+                    'a.blade.php' => "<x-ping>\n</x-ping>",
+                ],
+                [],
+            ],
+            'token supplied by a component inside the slot' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'components/token.blade.php' => '@csrf',
+                    'a.blade.php' => "<x-form>\n<x-token />\n</x-form>",
+                ],
+                [],
+            ],
+            'token supplied by a component inside the form body' => [
+                [
+                    'components/token.blade.php' => '@csrf',
+                    'a.blade.php' => '<form method="POST"><x-token/></form>',
+                ],
+                [],
+            ],
+            'component without a token inside the form body' => [
+                [
+                    'components/field.blade.php' => '<input name="qty">',
+                    'a.blade.php' => '<form method="POST"><x-field/></form>',
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'colon spelling of a usage that lacks the token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x:form>\n</x:form>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'colon spelling of a usage that holds the token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x:form>\n@csrf\n</x-form>",
+                ],
+                [],
+            ],
+            'component directive block without a token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<p>Edit</p>\n@component('components.form')\n<button>Save</button>\n@endcomponent",
+                ],
+                [['a.blade.php', 2]],
+            ],
+            'component directive block holding the token' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "@component('components.form', ['a' => 1])\n@csrf\n@endcomponent",
+                ],
+                [],
+            ],
+            'include inside a verbatim block' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n@verbatim\n@include('partials.token')\n@endverbatim\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'include printed by an echo' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n{{ \"@include('partials.token')\" }}\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'escaped include directive' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n@@include('partials.token')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'slot echo inside a verbatim block' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n@verbatim\n{{ \$slot }}\n@endverbatim\n</form>",
+                    'a.blade.php' => "<x-form>\n@csrf\n</x-form>",
+                ],
+                [['components/form.blade.php', 1]],
+            ],
+            'escaped slot echo' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n@{{ \$slot }}\n</form>",
+                    'a.blade.php' => "<x-form>\n@csrf\n</x-form>",
+                ],
+                [['components/form.blade.php', 1]],
+            ],
+            'closing tag printed by a raw echo before the token' => [
+                ['orders.blade.php' => "<form method=\"POST\">{!! '</form>' !!}\n@csrf"],
+                [['orders.blade.php', 1]],
+            ],
+            'token twelve includes deep' => [
+                self::includeChain(12),
+                [],
+            ],
+            'slot echo with a null-coalescing default' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    {{ \$slot ?? '' }}\n</form>",
+                    'a.blade.php' => "<x-form>\n@csrf\n</x-form>",
+                ],
+                [],
+            ],
+            'raw slot echo with a null-coalescing default' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    {!! \$slot ?? '' !!}\n</form>",
+                    'a.blade.php' => "<x-form>\n@csrf\n</x-form>",
+                ],
+                [],
+            ],
+            'token held in an included plain PHP view' => [
+                [
+                    'partials/token.php' => '<?php echo csrf_field(); ?>',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.token')\n</form>",
+                ],
+                [],
+            ],
+            'token input with an attribute bag echo' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    <input type=\"hidden\" {{ \$attributes->merge(['class' => 'x']) }} name=\"_token\" value=\"{{ csrf_token() }}\">\n</form>"],
+                [],
+            ],
+            'first existing view of an includeFirst holds the token' => [
+                [
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    @includeFirst(['partials.missing', 'partials.token'])\n</form>",
+                ],
+                [],
+            ],
+            'first existing view of an includeFirst lacks the token' => [
+                [
+                    'partials/fields.blade.php' => '<input name="qty">',
+                    'partials/token.blade.php' => $partial,
+                    'orders.blade.php' => "<form method=\"POST\">\n    @includeFirst(['partials.fields', 'partials.token'])\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'csrf directive name inside an email address' => [
+                ['orders.blade.php' => '<form method="POST"><p>admin@csrf.example.com</p></form>'],
+                [['orders.blade.php', 1]],
+            ],
+            'longer directive name starting with csrf' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    @csrfToken\n</form>\n<form method=\"POST\">\n    @csrf_token\n</form>"],
+                [['orders.blade.php', 1], ['orders.blade.php', 4]],
+            ],
+            'escaped csrf directive' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n    @@csrf\n</form>"],
+                [['orders.blade.php', 1]],
+            ],
+            'slot form used only through the dynamic component' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-dynamic-component component=\"form\">\n<button>Save</button>\n</x-dynamic-component>",
+                ],
+                [['components/form.blade.php', 1]],
+            ],
+            'component directive naming a slot form view outside components, caller holds the token' => [
+                [
+                    'alert.blade.php' => $slotForm,
+                    'a.blade.php' => "@component('alert')\n@csrf\n@endcomponent",
+                ],
+                [],
+            ],
+            'component directive naming a slot form view outside components, caller lacks the token' => [
+                [
+                    'alert.blade.php' => $slotForm,
+                    'a.blade.php' => "@component('alert')\n<button>Save</button>\n@endcomponent",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'wrapper forwarding the slot with no callers of its own' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'components/modal-form.blade.php' => "<div class=\"modal\">\n<x-form>\n{{ \$slot }}\n</x-form>\n</div>",
+                ],
+                [['components/modal-form.blade.php', 2]],
+            ],
+            'escaped verbatim directives around the token' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n<p>@@verbatim</p>\n@csrf\n<p>@@endverbatim</p>\n</form>"],
+                [],
+            ],
+            'dynamic component directive nested in a literal one' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "@component('components.form')\n@component(\$name)\nx\n@endcomponent\n@csrf\n@endcomponent",
+                ],
+                [],
+            ],
+            'closing tag with whitespace after the slash' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-form>\n@csrf\n</ x-form>",
+                ],
+                [],
+            ],
+            'component tag inside a php block' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "@php \$h = '<x-form />'; @endphp\n<p>hi</p>",
+                    'b.blade.php' => "<x-form>\n@csrf\n</x-form>",
+                ],
+                [],
+            ],
+            'include inside a php block' => [
+                [
+                    'p/t.blade.php' => '@csrf',
+                    'a.blade.php' => "<form method=\"POST\">@php /* @include('p.t') */ @endphp</form>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'token forty includes deep' => [
+                self::includeChain(40),
+                [],
+            ],
+            'token input after a long run of attribute whitespace' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n<input data-x=\"a>b\"".str_repeat(' ', 120000)."name=\"_token\">\n</form>"],
+                [],
+            ],
+            'self-closing usage with a directive attribute holding an arrow' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-form @class(['wide' => \$wide]) />\n<x-form>\n@csrf\n</x-form>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'self-closing usage with a conditional attribute holding an arrow' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'a.blade.php' => "<x-form @if(\$a->b) disabled @endif />\n<x-form>\n@csrf\n</x-form>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'closing tag printed by an escaped echo before the token' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n@{{ '</form>' }}\n@csrf\n</form>"],
+                [['orders.blade.php', 1]],
+            ],
+            'componentFirst block nested in a component directive block' => [
+                [
+                    'components/form.blade.php' => $slotForm,
+                    'components/card.blade.php' => '<div>{{ $slot }}</div>',
+                    'a.blade.php' => "@component('components.form')\n@componentFirst(['components.card'])\n<p>Card</p>\n@endcomponent\n@csrf\n@endcomponent",
+                ],
+                [],
+            ],
+            'csrf directive text in an included plain PHP view' => [
+                [
+                    'partials/t.php' => '<p>Use @csrf in forms</p>',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.t')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'token input in an included plain PHP view' => [
+                [
+                    'partials/t.php' => '<input type="hidden" name="_token" value="<?php echo csrf_token(); ?>">',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.t')\n</form>",
+                ],
+                [],
+            ],
+            'token a rendered component pushes to a stack' => [
+                [
+                    'components/delete-button.blade.php' => "<button type=\"button\" x-on:click=\"\$dispatch('open-modal','confirm-delete')\">Delete</button>\n@push('modals')\n<form method=\"POST\" action=\"{{ \$action }}\">@csrf @method('DELETE')<button>Confirm</button></form>\n@endpush",
+                    'posts/edit.blade.php' => "<form method=\"POST\" action=\"/posts/1\"> @method('PUT') <input name=\"title\"> <x-delete-button action=\"/posts/1\" /> </form>",
+                ],
+                [['posts/edit.blade.php', 1]],
+            ],
+            'token a rendered component holds inside a template' => [
+                [
+                    'components/confirm-delete.blade.php' => "<template x-teleport=\"body\"><form method=\"POST\" action=\"{{ \$action }}\">@csrf @method('DELETE')<button>Go</button></form></template>",
+                    'posts/show.blade.php' => "<form method=\"POST\" action=\"/posts/1\"> @method('PUT') <input name=\"title\"> <x-confirm-delete action=\"/posts/1\" /> </form>",
+                ],
+                [['posts/show.blade.php', 1]],
+            ],
+            'token a rendered component holds in a nested form' => [
+                [
+                    'components/user-menu.blade.php' => "<div>\n<form method=\"POST\" action=\"/logout\">@csrf<button>Log out</button></form>\n</div>",
+                    'a.blade.php' => "<form method=\"POST\" action=\"/profile\">\n<x-user-menu/>\n</form>",
+                ],
+                [],
+            ],
+            'protected form inside a push block' => [
+                ['a.blade.php' => "@push('modals')\n<form method=\"POST\">\n@csrf\n</form>\n@endpush"],
+                [],
+            ],
+            'token only inside a template in the form body' => [
+                ['a.blade.php' => "<form method=\"POST\"><template x-teleport=\"body\">@csrf</template></form>\n<form method=\"POST\"><template x-teleport=\"body\"><input type=\"hidden\" name=\"_token\" value=\"x\"></template></form>"],
+                [['a.blade.php', 1], ['a.blade.php', 2]],
+            ],
+            'token only inside a section block in the form body' => [
+                ['a.blade.php' => "<form method=\"POST\">\n@section('extra')\n@csrf\n@endsection\n</form>"],
+                [],
+            ],
+            'inline section before the token in the form body' => [
+                ['a.blade.php' => "<form method=\"POST\">\n@section('title', 'Edit')\n@csrf\n</form>"],
+                [],
+            ],
+            'token call only inside a comment of an included plain PHP view' => [
+                [
+                    'partials/fields.php' => "<?php // TODO: echo csrf_field(); ?>\n<input name=\"qty\">",
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.fields')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'token inside a section yielded in place in the form' => [
+                ['layouts/form.blade.php' => "<form method=\"POST\" action=\"/save\">\n@section('fields')\n@csrf\n<input name=\"q\">\n@show\n</form>"],
+                [],
+            ],
+            'token inside an x-if template in the form body' => [
+                ['a.blade.php' => "<form method=\"POST\" x-data=\"{ ready: true }\">\n<template x-if=\"ready\">\n<div>@csrf<input name=\"q\"></div>\n</template>\n</form>"],
+                [],
+            ],
+            'token inside x-for and inert templates in the form body' => [
+                ['a.blade.php' => "<form method=\"POST\">\n<template x-for=\"i in items\"><span></span></template>\n<template>@csrf</template>\n</form>"],
+                [],
+            ],
+            'teleport template named only inside a quoted attribute value' => [
+                ['a.blade.php' => "<form method=\"POST\">\n<div x-data=\"{ tpl: '<template x-teleport=body>' }\"></div>\n@csrf\n</form>\n<div x-data><template x-for=\"i in items\"><span></span></template></div>"],
+                [],
+            ],
+            'teleport template named only inside a quoted attribute value, then a stray closing tag' => [
+                ['a.blade.php' => "<form method=\"POST\">\n<div x-data=\"{ tpl: '<template x-teleport=body>' }\"></div>\n@csrf\n</template>\n</form>"],
+                [],
+            ],
+            'push block nested in a section block' => [
+                ['a.blade.php' => "@extends('layouts.app')\n@section('content')\n<form method=\"POST\">\n@push('scripts')\n@csrf\n@endpush\n</form>\n@endsection"],
+                [['a.blade.php', 3]],
+            ],
+            'template nested in a teleport template' => [
+                ['a.blade.php' => '<form method="POST"><template x-teleport="body"><template id="u"></template>@csrf</template></form>'],
+                [['a.blade.php', 1]],
+            ],
+            'token a pushed include renders' => [
+                [
+                    'partials/a.blade.php' => "@push('scripts')\n@include('partials.b')\n@endpush",
+                    'partials/b.blade.php' => '@csrf',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('partials.a')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'slot echoed only inside a push block of a component form' => [
+                [
+                    'components/post-form.blade.php' => "<form method=\"POST\">@push('modals'){{ \$slot }}@endpush</form>",
+                    'a.blade.php' => '<x-post-form>@csrf</x-post-form>',
+                ],
+                [['components/post-form.blade.php', 1]],
+            ],
+            'token inside a pushIf block' => [
+                ['orders.blade.php' => "<form method=\"POST\">\n@pushIf(true, 'scripts')\n@csrf\n@endPushIf\n</form>"],
+                [['orders.blade.php', 1]],
+            ],
+            'token helper in an echo of an included plain PHP view' => [
+                [
+                    't.php' => '<div>{{ csrf_field() }}</div>',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('t')\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'token helper in a short echo tag of an included plain PHP view' => [
+                [
+                    't.php' => '<div><?= csrf_field() ?></div>',
+                    'orders.blade.php' => "<form method=\"POST\">\n    @include('t')\n</form>",
+                ],
+                [],
+            ],
+            'inline push with its content as a second argument' => [
+                ['a.blade.php' => "<form method=\"POST\" action=\"/save\">\n    @push('styles', '<link rel=\"stylesheet\" href=\"/css/form.css\">')\n    @csrf\n    <button>Save</button>\n</form>\n\n@push('scripts')\n<script src=\"/js/form.js\"></script>\n@endpush"],
+                [],
+            ],
+            'inline prepend with its content as a second argument' => [
+                ['a.blade.php' => "<form method=\"POST\">\n    @prepend('styles', '<style></style>')\n    @csrf\n</form>\n@prepend('scripts')\n<script></script>\n@endprepend"],
+                [],
+            ],
+            'pushOnce with an id still opens a block' => [
+                ['a.blade.php' => "<form method=\"POST\">\n@pushOnce('scripts', 'form-token')\n@csrf\n@endPushOnce\n</form>"],
+                [['a.blade.php', 1]],
+            ],
+            'template named inside a script in a teleport template' => [
+                ['a.blade.php' => "<template x-if=\"open\">\n<form method=\"POST\">\n    <template x-teleport=\"body\"><script>window.tpl = '<template x-if=\"y\">';</script></template>\n    @csrf\n</form>\n</template>"],
+                [],
+            ],
+            'end of a push inside an HTML comment' => [
+                ['a.blade.php' => "<form method=\"POST\">\n    @push('styles')<style></style><!-- @endpush -->\n    @csrf\n</form>\n@push('scripts')\n<script></script>\n@endpush"],
+                [],
+            ],
+            'push and its end both inside an HTML comment' => [
+                ['a.blade.php' => "<form method=\"POST\">\n<!-- @push('a') @endpush -->\n@csrf\n@push('b')\n<script></script>\n@endpush\n</form>"],
+                [],
+            ],
+            'push nested in a push of the same kind' => [
+                ['a.blade.php' => "<form method=\"POST\">\n  @push('modals')\n    @push('scripts') <script></script> @endpush\n    @csrf\n  @endpush\n</form>"],
+                [['a.blade.php', 1]],
+            ],
+            'end of a push with no opener in a partial' => [
+                [
+                    'partials/scripts-tail.blade.php' => "<script>init()</script>\n@endpush\n",
+                    'orders.blade.php' => "<form method=\"POST\">\n<input name=\"qty\">\n</form>",
+                ],
+                [['orders.blade.php', 1]],
+            ],
+            'push with an empty inline content argument' => [
+                ['a.blade.php' => "@push('scripts', '')\n<script></script>\n@endpush\n<form method=\"POST\" action=\"/x\">\n<input>\n</form>\n"],
+                [['a.blade.php', 4]],
+            ],
+            'push with a stack name taken from an array' => [
+                ['a.blade.php' => "@push(['scripts', 'styles'][0])\n<script></script>\n@endpush\n<form method=\"POST\" action=\"/x\">\n<input>\n</form>\n"],
+                [['a.blade.php', 4]],
+            ],
+            'push closed by an endprepend' => [
+                ['a.blade.php' => "<form method=\"POST\">\n@push('a')\n@csrf\n@endprepend\n</form>"],
+                [['a.blade.php', 1]],
+            ],
+            'pushed token whose stack renders inside the form' => [
+                ['a.blade.php' => "<form method=\"POST\" action=\"/x\">\n@push('form-fields')\n@csrf\n@endpush\n@stack('form-fields')\n</form>"],
+                [],
+            ],
+            'pushed token whose stack renders elsewhere' => [
+                ['a.blade.php' => "<form method=\"POST\" action=\"/x\">\n@push('form-fields')\n@csrf\n@endpush\n@stack('scripts')\n</form>"],
+                [['a.blade.php', 1]],
+            ],
+            'teleport to an element inside the form' => [
+                ['a.blade.php' => "<form method=\"POST\" action=\"/x\">\n<div id=\"fields\"></div>\n<template x-teleport=\"#fields\">@csrf</template>\n</form>"],
+                [],
+            ],
+            'teleport to an element outside the form' => [
+                ['a.blade.php' => "<div id=\"fields\"></div>\n<form method=\"POST\" action=\"/x\">\n<template x-teleport=\"#fields\">@csrf</template>\n</form>"],
+                [['a.blade.php', 2]],
+            ],
+            'teleport into the form by its own id' => [
+                ['a.blade.php' => "<form id=\"profile\" method=\"POST\" action=\"/profile\">\n    <template x-teleport=\"#profile\"><input type=\"hidden\" name=\"_token\" value=\"{{ csrf_token() }}\"></template>\n</form>"],
+                [],
+            ],
+            'push to a stack named by a variable' => [
+                ['a.blade.php' => '<form method="POST" action="/profile">@push($stack) @csrf @endpush @stack($stack)</form>'],
+                [],
+            ],
+            'pushIf to a stack named by a variable' => [
+                ['a.blade.php' => "<form method=\"POST\">\n@pushIf(\$show, \$stack)\n@csrf\n@endPushIf\n</form>"],
+                [],
+            ],
+            'component directive naming the slot view with slashes' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n    {{ \$slot }}\n</form>",
+                    'a.blade.php' => "@component('components/form')\n@csrf\n@endcomponent",
+                ],
+                [],
+            ],
+            'slot form view included with an empty slot' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n{{ \$slot ?? '' }}\n</form>",
+                    'page.blade.php' => "<x-form>\n@csrf\n</x-form>\n@include('components.form')",
+                ],
+                [['page.blade.php', 4]],
+            ],
+            'slot form view only ever included' => [
+                [
+                    'components/form.blade.php' => "<form method=\"POST\">\n{{ \$slot ?? '' }}\n</form>",
+                    'page.blade.php' => "<div>\n@includeIf('components.form')\n</div>",
+                ],
+                [['page.blade.php', 2]],
+            ],
+            'caller slot teleporting into the component form by its id' => [
+                [
+                    'components/form.blade.php' => '<form method="POST" id="f">{{ $slot }}</form>',
+                    'a.blade.php' => '<x-form><template x-teleport="#f"><input type="hidden" name="_token" value="x"></template></x-form>',
+                ],
+                [],
+            ],
+            'caller slot teleporting to the body' => [
+                [
+                    'components/form.blade.php' => '<form method="POST" id="f">{{ $slot }}</form>',
+                    'a.blade.php' => '<x-form><template x-teleport="body"><input type="hidden" name="_token" value="x"></template></x-form>',
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'slot form partial included by components rendered with a slot' => [
+                [
+                    'components/card-form.blade.php' => "<div class=\"card\">\n@include('partials.form-shell')\n</div>",
+                    'components/modal-form.blade.php' => "<div class=\"modal\">\n@include('partials.form-shell')\n</div>",
+                    'partials/form-shell.blade.php' => "<form method=\"POST\" {{ \$attributes }}>\n{{ \$slot }}\n</form>",
+                    'page.blade.php' => "<x-card-form action=\"/a\">\n@csrf\n</x-card-form>\n<x-modal-form action=\"/b\">\n@csrf\n</x-modal-form>",
+                ],
+                [],
+            ],
+            'slot form partial included by a component whose caller lacks the token' => [
+                [
+                    'components/card-form.blade.php' => "<div class=\"card\">\n@include('partials.form-shell')\n</div>",
+                    'partials/form-shell.blade.php' => "<form method=\"POST\" {{ \$attributes }}>\n{{ \$slot }}\n</form>",
+                    'page.blade.php' => "<x-card-form action=\"/a\">\n<button>Save</button>\n</x-card-form>",
+                ],
+                [['page.blade.php', 1]],
+            ],
+            'slot form partial included with the slot passed as data' => [
+                [
+                    'components/card-form.blade.php' => "<div class=\"card\">\n@include('partials.form-shell', ['slot' => \$slot])\n</div>",
+                    'partials/form-shell.blade.php' => "<form method=\"POST\">\n{{ \$slot }}\n</form>",
+                    'page.blade.php' => "<x-card-form>\n@csrf\n</x-card-form>",
+                ],
+                [],
+            ],
+            'includeFirst stopping at a namespaced view' => [
+                [
+                    'vendor/theme/partials/token.blade.php' => '<span>no token</span>',
+                    'partials/token.blade.php' => '@csrf',
+                    'a.blade.php' => "<form method=\"POST\">\n@includeFirst(['theme::partials.token', 'partials.token'])\n</form>",
+                ],
+                [['a.blade.php', 1]],
+            ],
+            'csrf directive with parentheses and in upper case on one line' => [
+                ['orders.blade.php' => '<form method="POST">@csrf()</form><form method="POST">@CSRF</form>'],
+                [],
+            ],
+        ];
+    }
+
+    public function test_keeps_pushed_token_when_the_stack_scan_fails(): void
+    {
+        // An unterminated stack name runs the stack scan past the PCRE backtrack limit
+        $blade = "<form method=\"POST\">\n<p>@stack('".str_repeat('x', 3000000)."\"</p>\n@push('fields') @csrf @endpush @stack('fields')\n</form>";
+
+        $this->assertPassed($this->analyzeBladeViews(['a.blade.php' => $blade]));
+    }
+
+    public function test_slot_form_view_rendered_by_a_class_component_is_reported_in_place(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/views/components/forms/post.blade.php' => "<form method=\"POST\">\n{{ \$slot }}\n</form>",
+            'resources/views/a.blade.php' => "<x-post-form>\n<button>Save</button>\n</x-post-form>",
+            'app/View/Components/PostForm.php' => "<?php\n\nnamespace App\\View\\Components;\n\nuse Illuminate\\View\\Component;\n\nclass PostForm extends Component\n{\n    public function render()\n    {\n        return view('components.forms.post');\n    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources', 'app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertCount(1, $result->getIssues());
+        $location = $result->getIssues()[0]->location;
+        $this->assertNotNull($location);
+        $this->assertSame('resources/views/components/forms/post.blade.php', $location->file);
+        $this->assertSame(1, $location->line);
+    }
+
+    public function test_slot_form_whose_only_caller_is_excluded_is_reported_in_place(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/views/components/form.blade.php' => "<form method=\"POST\">\n{{ \$slot }}\n</form>",
+            'resources/views/legacy/a.blade.php' => "<x-form>\n</x-form>",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+        $analyzer->setExcludePatterns(['resources/views/legacy/*']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertCount(1, $result->getIssues());
+        $location = $result->getIssues()[0]->location;
+        $this->assertNotNull($location);
+        $this->assertSame('resources/views/components/form.blade.php', $location->file);
+        $this->assertSame(1, $location->line);
+    }
+
+    /**
+     * A form that includes p.l0, each p.lN including the next, and the last holding the token.
+     *
+     * @return array<string, string>
+     */
+    private static function includeChain(int $depth): array
+    {
+        $views = ['orders.blade.php' => "<form method=\"POST\">\n    @include('p.l0')\n</form>"];
+        for ($level = 0; $level < $depth - 1; $level++) {
+            $views["p/l{$level}.blade.php"] = "@include('p.l".($level + 1)."')";
+        }
+        $views['p/l'.($depth - 1).'.blade.php'] = '@csrf';
+
+        return $views;
+    }
+
+    /**
+     * @param  array<string, string>  $views  Each view's path under resources/views and its contents.
+     */
+    private function analyzeBladeViews(array $views): ResultInterface
+    {
+        $files = [];
+        foreach ($views as $path => $contents) {
+            $files['resources/views/'.$path] = $contents;
+        }
+
+        $tempDir = $this->createTempDirectory($files);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        return $analyzer->analyze();
+    }
+
     private function analyzeBladeForm(string $blade): ResultInterface
     {
         $tempDir = $this->createTempDirectory(['resources/views/widget.blade.php' => $blade]);

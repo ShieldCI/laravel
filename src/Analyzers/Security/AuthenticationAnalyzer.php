@@ -106,7 +106,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * The groups and aliases defined under a literal name that may make a name resolve
      * otherwise than its shape says (see self::literalDefinitions()). Null until read.
      *
-     * @var array{groups: array<string, true>, aliases: array<string, true>}|null
+     * @var array{groups: array<string, true>, aliases: array<string, list<string|false>>}|null
      */
     private ?array $literalDefinitions = null;
 
@@ -7242,29 +7242,45 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Whether an alias, the part of a name before its parameters, may resolve to a value
-     * carrying parameters of its own, which MiddlewareNameResolver joins to the name's: an
-     * alias the app maps, under that literal name, to such a value or to one the analysis
-     * cannot read (see self::literalDefinitions()). A class name is no alias.
+     * What may follow the first colon of the string MiddlewareNameResolver builds from a name,
+     * its alias's value with the name's own parameters joined on, for each value the alias
+     * may map to: the name's parameters alone, null for none, under a value without a colon,
+     * which any alias may still map to, and those after the parameters a value the app maps
+     * the alias to carries (see self::literalDefinitions()). Null when the app maps the alias
+     * to a value the analysis cannot read, which may carry any. A class name is no alias.
+     *
+     * Class names hold no colon, so two such strings can be the same only where these are.
+     *
+     * @return list<string|null>|null
      */
-    private function aliasMayCarryParameters(string $name): bool
+    private function resolvedParameterCandidates(string $name): ?array
     {
-        $alias = explode(':', $name, 2)[0];
+        $parts = explode(':', $name, 2);
+        $own = $parts[1] ?? null;
+        $candidates = [$own];
+        foreach (str_contains($parts[0], '\\') ? [] : $this->literalDefinitions()['aliases'][$parts[0]] ?? [] as $carried) {
+            if ($carried === false) {
+                return null;
+            }
+            $candidates[] = $own === null ? $carried : $carried.':'.$own;
+        }
 
-        return ! str_contains($alias, '\\') && isset($this->literalDefinitions()['aliases'][$alias]);
+        return $candidates;
     }
 
     /**
      * Definitions under a literal name that may make a name resolve otherwise than its shape
      * says, read without crediting any: the groups a file in app/, such as a provider, listed
      * or not, defines by middlewareGroup(), pushMiddlewareToGroup() or
-     * prependMiddlewareToGroup() on any path, and the aliases mapped to a string holding a
-     * colon or to anything other than a string or a ::class constant, by the kernel's
-     * $middlewareAliases or $routeMiddleware, a $middleware->alias() list in
-     * bootstrap/app.php, or an aliasMiddleware() call in bootstrap/app.php, a route file or
-     * app/. A name, or a list, given any other way, such as a variable in a loop, is not read.
+     * prependMiddlewareToGroup() on any path, and the aliases mapped to a value carrying
+     * parameters, each listed with those parameters, the part after its first colon, or
+     * false for a value other than a string or a ::class constant, alone or followed by a
+     * string, by the kernel's $middlewareAliases or $routeMiddleware, a $middleware->alias()
+     * list in bootstrap/app.php, or an aliasMiddleware() call in bootstrap/app.php, a route
+     * file or app/. A name, or a list, given any other way, such as a variable in a loop, is
+     * not read.
      *
-     * @return array{groups: array<string, true>, aliases: array<string, true>}
+     * @return array{groups: array<string, true>, aliases: array<string, list<string|false>>}
      */
     private function literalDefinitions(): array
     {
@@ -7274,13 +7290,23 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
 
         $groups = [];
         $aliases = [];
-        $plain = static fn (?Node\Expr $value): bool => ($value instanceof Node\Scalar\String_ && ! str_contains($value->value, ':'))
-            || ($value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name && $value->name instanceof Node\Identifier
-                && $value->name->toLowerString() === 'class');
-        $readList = function (?Node\Expr $list) use (&$aliases, $plain): void {
+        // A class name holds no colon, so a ::class constant's parameters are the string's after it
+        $classConstant = static fn (?Node\Expr $value): bool => $value instanceof Node\Expr\ClassConstFetch && $value->class instanceof Node\Name
+            && $value->name instanceof Node\Identifier && $value->name->toLowerString() === 'class';
+        $carried = static function (?Node\Expr $value) use ($classConstant): string|false|null {
+            $text = match (true) {
+                $value instanceof Node\Scalar\String_ => $value->value,
+                $classConstant($value) => '',
+                $value instanceof Node\Expr\BinaryOp\Concat && $classConstant($value->left) && $value->right instanceof Node\Scalar\String_ => $value->right->value,
+                default => false,
+            };
+
+            return $text === false ? false : (explode(':', $text, 2)[1] ?? null);
+        };
+        $readList = function (?Node\Expr $list) use (&$aliases, $carried): void {
             foreach ($list instanceof Node\Expr\Array_ ? $list->items : [] as $item) {
-                if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_ && ! $plain($item->value)) {
-                    $aliases[$item->key->value] = true;
+                if ($item instanceof Node\Expr\ArrayItem && $item->key instanceof Node\Scalar\String_ && ($parameters = $carried($item->value)) !== null) {
+                    $aliases[$item->key->value][] = $parameters;
                 }
             }
         };
@@ -7318,8 +7344,8 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 $method = $call->name->toLowerString();
                 if ($method === 'aliasmiddleware') {
                     $alias = $this->callArgument($call, 0, 'name');
-                    if ($alias instanceof Node\Scalar\String_ && ! $plain($this->callArgument($call, 1, 'class'))) {
-                        $aliases[$alias->value] = true;
+                    if ($alias instanceof Node\Scalar\String_ && ($parameters = $carried($this->callArgument($call, 1, 'class'))) !== null) {
+                        $aliases[$alias->value][] = $parameters;
                     }
                 } elseif ($inApp && in_array($method, ['middlewaregroup', 'pushmiddlewaretogroup', 'prependmiddlewaretogroup'], true)) {
                     $group = $this->callArgument($call, 0, $method === 'middlewaregroup' ? 'name' : 'group');
@@ -7343,9 +7369,10 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      * the member's parameters, both none or the same: Router::resolveMiddleware() compares
      * the strings, parameters included, so auth:web never takes out Authenticate, and a bare
      * alias never equals a class with parameters. Neither name may name a group (see
-     * self::mayNameGroup()), nor, unless both start with the same alias, start with an alias
-     * mapped to a value that may carry parameters (see self::aliasMayCarryParameters()), and
-     * a member with an empty parameter list never survives them.
+     * self::mayNameGroup()); unless both start with the same alias, the parameters compared
+     * are those of every string each alias may resolve to (see
+     * self::resolvedParameterCandidates()), and an alias mapped to a value the analysis cannot
+     * read survives nothing. A member with an empty parameter list never survives them.
      *
      * Given $unreadExcludes false, as guest middleware is read, an exclusion takes out a
      * member whose parameters it shares, both none or the same, as self::guestExcluded()
@@ -7368,13 +7395,27 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
                 return true;
             }
             foreach ($removed as $excluded) {
+                if (! $this->provablyNamesNoGroup($excluded)) {
+                    return true;
+                }
                 // Two names starting with the same alias resolve to its value with their own
                 // parameters, which differ unless the parameters do
-                $sameAlias = explode(':', $excluded, 2)[0] === explode(':', $middleware, 2)[0];
-                if (! $this->provablyNamesNoGroup($excluded)
-                    || (! $sameAlias && ($this->aliasMayCarryParameters($middleware) || $this->aliasMayCarryParameters($excluded)))
-                    || (explode(':', $excluded, 2)[1] ?? null) === $own) {
+                if (explode(':', $excluded, 2)[0] === explode(':', $middleware, 2)[0]) {
+                    if ((explode(':', $excluded, 2)[1] ?? null) === $own) {
+                        return true;
+                    }
+
+                    continue;
+                }
+                $mine = $this->resolvedParameterCandidates($middleware);
+                $theirs = $this->resolvedParameterCandidates($excluded);
+                if ($mine === null || $theirs === null) {
                     return true;
+                }
+                foreach ($mine as $parameters) {
+                    if (in_array($parameters, $theirs, true)) {
+                        return true;
+                    }
                 }
             }
 

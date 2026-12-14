@@ -10640,6 +10640,83 @@ PHP);
         $this->assertSame([], $this->issueMessages($this->analyzeFiles($files)));
     }
 
+    /**
+     * An excluded alias, or an auth member's alias, mapped to a value with parameters, against
+     * auth that differs from it: Router::resolveMiddleware() takes the member out only where the
+     * two strings MiddlewareNameResolver builds, the alias's value with the name's parameters
+     * joined on, are the same. True when the route keeps the auth.
+     *
+     * @return array<string, array{array<string, string>, bool}>
+     */
+    public static function parameterizedAliasExclusionProvider(): array
+    {
+        $controller = static fn (string $auth): array => ['app/Http/Controllers/PadController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass PadController extends Controller\n{\n    public function __construct()\n    {\n        \$this->middleware({$auth});\n    }\n\n    public function store()\n    {\n        return 1;\n    }\n}\n"];
+        $excluding = static fn (string $excluded): array => ['routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\PadController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware({$excluded})->group(function () {\n    Route::post('/pad', [PadController::class, 'store']);\n});\n"];
+        $aliased = static fn (string $alias, string $value): array => ['bootstrap/app.php' => self::configuredMiddleware("\$middleware->alias(['{$alias}' => {$value}]);")];
+        $kernel = static fn (string $alias, string $value): array => ['app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareAliases = [\n        '{$alias}' => {$value},\n    ];\n}\n"];
+        $web = "\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web'";
+
+        return [
+            // The excluded alias resolves to the guard it carries, which the controller's differs from
+            'excluded alias carrying another guard' => [[...$aliased('auth.basic', $web), ...$controller("'auth:crew'"), ...$excluding("'auth.basic'")], true],
+            'excluded kernel alias given as a string carrying another guard' => [[...$kernel('auth.basic', "'Illuminate\\\\Auth\\\\Middleware\\\\Authenticate:web'"), ...$controller("'auth:crew'"), ...$excluding("'auth.basic'")], true],
+            'excluded alias a provider gives carrying another guard' => [[...self::groupingProvider("Route::aliasMiddleware('auth.basic', {$web});"), ...$controller("'auth:crew'"), ...$excluding("'auth.basic'")], true],
+            'excluded alias carrying two parameters, controller auth with the first alone' => [[...$aliased('auth.basic', "\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web,email'"), ...$controller("'auth:web'"), ...$excluding("'auth.basic'")], true],
+            // The controller's alias carries a guard the exclusion does not resolve to
+            'controller alias carrying a guard, exclusion of another guard' => [[...$aliased('auth', $web), ...$controller("'auth'"), ...$excluding("'auth.basic:crew'")], true],
+            // The same string on both sides, which the router takes out
+            'excluded alias carrying the controller guard' => [[...$aliased('auth.basic', $web), ...$controller("'auth:web'"), ...$excluding("'auth.basic'")], false],
+            'excluded alias carrying two parameters, controller auth with both' => [[...$aliased('auth.basic', "\\Illuminate\\Auth\\Middleware\\Authenticate::class.':web,email'"), ...$controller("'auth:web,email'"), ...$excluding("'auth.basic'")], false],
+            'excluded kernel alias given as a string carrying the controller guard' => [[...$kernel('auth.basic', "'Illuminate\\\\Auth\\\\Middleware\\\\Authenticate:web'"), ...$controller("'auth:web'"), ...$excluding("'auth.basic'")], false],
+            'controller alias carrying a guard, exclusion of the same guard' => [[...$aliased('auth', $web), ...$controller("'auth'"), ...$excluding("'auth.basic:web'")], false],
+            // Accepted conservative limitation: the parameters match, so the strings do wherever
+            // the other alias maps to the same class, which the analysis does not trust it not to
+            'controller auth without parameters beside an excluded alias carrying a guard' => [[...$aliased('auth.basic', $web), ...$controller("'auth'"), ...$excluding("'auth.basic'")], false],
+            'controller basic auth with the guard an excluded auth alias carries' => [[...$aliased('auth', $web), ...$controller("'auth.basic:web'"), ...$excluding("'auth'")], false],
+            'excluded alias with the controller guard of its own beside a value carrying it' => [[...$aliased('auth.basic', $web), ...$controller("'auth:web'"), ...$excluding("'auth.basic:web'")], false],
+            // A value the analysis cannot read may carry any parameters
+            'excluded alias of a value built from a variable' => [[...$aliased('auth.basic', '\\Illuminate\\Auth\\Middleware\\Authenticate::class.$guard'), ...$controller("'auth:crew'"), ...$excluding("'auth.basic'")], false],
+            'excluded alias of a string built from a variable' => [[...$aliased('auth.basic', "\$gate.':web'"), ...$controller("'auth:crew'"), ...$excluding("'auth.basic'")], false],
+        ];
+    }
+
+    /**
+     * @dataProvider parameterizedAliasExclusionProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('parameterizedAliasExclusionProvider')]
+    public function test_an_alias_with_parameters_takes_out_auth_only_where_the_resolved_strings_match(array $files, bool $keepsAuth): void
+    {
+        $messages = $this->issueMessages($this->analyzeFiles($files));
+
+        if ($keepsAuth) {
+            $this->assertNotContains('POST route without authentication middleware', $messages);
+        } else {
+            $this->assertContains('POST route without authentication middleware', $messages);
+        }
+    }
+
+    public function test_a_group_auth_member_survives_an_excluded_alias_carrying_another_guard(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware("\$middleware->alias(['auth.basic' => \\Illuminate\\Auth\\Middleware\\Authenticate::class.':web']);\n        \$middleware->group('rota', ['auth:crew']);"),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('rota')->withoutMiddleware('auth.basic')->group(fn () => Route::post('/rota', fn () => 1));\n",
+        ]);
+
+        $this->assertSame([], $this->issueMessages($result));
+    }
+
+    public function test_a_group_auth_member_is_taken_out_by_an_excluded_alias_carrying_its_guard(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::configuredMiddleware("\$middleware->alias(['auth.basic' => \\Illuminate\\Auth\\Middleware\\Authenticate::class.':web']);\n        \$middleware->group('rota', ['auth:web']);"),
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('rota')->withoutMiddleware('auth.basic')->group(fn () => Route::post('/rota', fn () => 1));\n",
+        ]);
+
+        $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($result));
+    }
+
     public function test_a_group_excluding_the_registration_authorization_takes_it_from_its_own_routes_alone(): void
     {
         $result = $this->analyzeFiles([

@@ -45,6 +45,8 @@ use ShieldCI\Support\BootstrapRouteParser;
  * @phpstan-type CsrfState array{group: bool, applied: list<string>, excluded: list<string|null>, api: bool, unread: bool}
  * @phpstan-type RouteLoad array{state: CsrfState, known: bool, proven: bool, once: bool, apiFile: bool}
  * @phpstan-type ActionMiddleware array{middleware: list<string|null>|null, excluded: list<string|null>|null, dropsRegistrar: bool}
+ * @phpstan-type BladeLayers array{masked: string, opaque: string, escaped: string, literal: string, plain: string, directives: string, elsewhere: list<array{int, int, string|null, string|null}>}
+ * @phpstan-type ComponentUsage array{offset: int, view: string, label: string, start: int, end: int|null, include?: true}
  * @phpstan-type RouteWalk array{
  *     routes: array<int, array{line: int, method: string, states: non-empty-list<CsrfState>, closures: list<int>}>,
  *     groups: array<int, non-empty-list<array{state: CsrfState, closures: list<int>}>>,
@@ -100,6 +102,51 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * most loads of one route file addLoad() keeps.
      */
     private const MAX_REGISTRATIONS = 64;
+
+    /**
+     * A CSRF token Blade emits from a directive or helper: the csrf directive, which Blade
+     * compiles in any case since it finds the compile method case-insensitively, standing
+     * alone as Blade requires, so neither `admin@csrf.example.com`, a longer `@csrfToken`
+     * nor an escaped `@@csrf` counts; the x-csrf component; or the csrf_field() helper.
+     */
+    private const CSRF_DIRECTIVE_PATTERN = '/(?<![\w@])(?i:@csrf)\b|<x-csrf\s*\/?>|csrf_field\(\)/';
+
+    /**
+     * A hidden token input written out by hand: an input named _token, whose other
+     * attributes may hold a `>` inside a quoted value. The quote-aware alternative only
+     * repeats possessive runs, stopping at an `n` that starts the token name, so a long
+     * attribute run is consumed in a few steps rather than one backtracking frame per byte.
+     */
+    private const CSRF_INPUT_PATTERN = '/<input[^<>]*name\s*=\s*["\']_token["\']'
+        .'|<input(?:[^"\'<>n]++|n(?!ame\s*=\s*["\']_token["\'])|"[^"]*+"|\'[^\']*+\')*+name\s*=\s*["\']_token["\']/';
+
+    /**
+     * An echo of a component's default slot, escaped or raw, optionally with a `??` default.
+     */
+    private const SLOT_ECHO_PATTERN = '/\{\{\s*\$slot\s*(?:\?\?[^}]*)?\}\}|\{!!\s*\$slot\s*(?:\?\?[^!]*)?!!\}/';
+
+    /**
+     * The include, includeIf and component directives, in any case as Blade compiles them,
+     * with a quoted view name in group 2 and an optional data argument after it.
+     */
+    private const INCLUDE_PATTERN = '/(?<![\w@])@(?:include(?:if)?|component)\s*\(\s*(["\'])([^"\']*)\1\s*[,)]/i';
+
+    /**
+     * The includeFirst directive with a literal array of view names in group 1.
+     */
+    private const INCLUDE_FIRST_PATTERN = '/(?<![\w@])@includefirst\s*\(\s*\[([^\]]*)\]/i';
+
+    /**
+     * An anonymous component tag, `<x-name` or `<x:name`, with the name in group 1, as
+     * Blade's ComponentTagCompiler reads one. Whitespace, `/` or `>` must follow, so
+     * `<x-form` does not match the start of `<x-form-input`.
+     */
+    private const COMPONENT_TAG_PATTERN = '/<x[-:]([\w\-:.]+)(?=[\s\/>])/';
+
+    /**
+     * The most bytes directiveArguments() reads for one directive's argument list.
+     */
+    private const MAX_DIRECTIVE_ARGUMENTS = 1000;
 
     /**
      * The RouteRegistrar attribute methods, lowercased: calls a chain makes before it registers
@@ -175,6 +222,36 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      */
     private bool $globalCsrf = false;
 
+    /**
+     * Whether rendering a view emits a CSRF token, by the view name an include gives, for
+     * the views included from form bodies during this run (see viewEmitsCsrfToken()).
+     *
+     * @var array<string, bool>
+     */
+    private array $viewTokens = [];
+
+    /**
+     * What each view read for an include holds, by view name: whether its own text holds a
+     * CSRF token and the views it renders, or null when the view has no readable file.
+     *
+     * @var array<string, array{bool, list<string>}|null>
+     */
+    private array $viewContents = [];
+
+    /**
+     * The file each view name renders, or null when it has none, for this run (see viewPath()).
+     *
+     * @var array<string, string|null>
+     */
+    private array $viewPaths = [];
+
+    /**
+     * The view each anonymous component tag name renders, or null, for this run (see componentView()).
+     *
+     * @var array<string, string|null>
+     */
+    private array $componentViews = [];
+
     public function __construct(
         private AstParser $parser
     ) {}
@@ -219,13 +296,23 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
         $this->webGroupCsrf = null;
         $this->webGroupCsrfKept = null;
         $this->globalCsrf = false;
+        $this->viewTokens = [];
+        $this->viewContents = [];
+        $this->viewPaths = [];
+        $this->componentViews = [];
 
         // Check Blade templates for forms without @csrf
         $bladeFiles = $this->getBladeFiles();
+        $slotForms = [];
+        $forwards = [];
+        $rendered = [];
         foreach ($bladeFiles as $file) {
-            $this->checkBladeFormsForCsrf($file, $issues);
+            $this->checkBladeFormsForCsrf($file, $issues, $slotForms, $forwards, $rendered);
             $this->checkAjaxRequestsForCsrf($file, $issues);
         }
+
+        // Forms that render a view's slot are judged where the view is used
+        $this->checkComponentCallersForCsrf($bladeFiles, $slotForms, $forwards, $rendered, $issues);
 
         // Check JavaScript files for AJAX without CSRF token
         $jsFiles = $this->getJavaScriptFiles();
@@ -261,8 +348,9 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * ALL forms in Blade templates require CSRF protection - no exceptions.
      * Blade templates are web views; if building an API, use JSON responses instead of forms.
      *
-     * Accepts multiple CSRF protection patterns:
-     * - @csrf or @csrf() - Blade directive
+     * Accepts multiple CSRF protection patterns, in the form body or in a view the body
+     * renders (see spanEmitsCsrfToken()):
+     * - @csrf or @csrf() - Blade directive, in any case
      * - <x-csrf /> or <x-csrf/> - Blade component
      * - csrf_field() - Helper function
      * - <input name="_token" ... /> - Manual token input
@@ -270,43 +358,1050 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * Scans the form body up to its </form>, never past the next <form>, with Blade and
      * HTML comments blanked, so a token or a closing tag that is commented out does not count.
      *
+     * A form in a view under resources/views that has no token but renders the slot is
+     * not reported here: the token may come from whatever a caller passes in. It is
+     * recorded under the view name, and checkComponentCallersForCsrf() judges it at its
+     * callers, or in place when it has none. So is a usage in a view that passes the view's
+     * own slot on without a token, as an edge from that view to the one it uses.
+     *
      * @param  array<int, Issue>  &$issues
+     * @param  array<string, array{file: string, forms: non-empty-list<array{int, string}>, ids: array<string, true>}>  &$slotForms  Each view's file, the line and method of each slot form, and the literal ids in those forms
+     * @param  list<array{owner: string, target: string, file: string, line: int, label: string}>  &$forwards
+     * @param  array<string, array<string, true>>  &$rendered  Each file with a component usage and the views its usages render
      */
-    private function checkBladeFormsForCsrf(string $file, array &$issues): void
+    private function checkBladeFormsForCsrf(string $file, array &$issues, array &$slotForms, array &$forwards, array &$rendered): void
     {
         $content = FileParser::readFile($file);
-        if ($content === null) {
+        if ($content === null || ! $this->mayHoldFormsOrUsages($content)) {
             return;
         }
 
-        foreach ($this->mutatingForms($content) as [$lineNumber, $method, $body]) {
-            // Check for CSRF token patterns:
-            // - @csrf or @csrf() - Blade directive (with or without parentheses)
-            // - <x-csrf /> or <x-csrf/> - Blade component
-            // - csrf_field() - Helper function
-            // - <input name="_token" ... /> - Manual token input
-            $hasCsrf = preg_match('/@csrf(\(\))?|<x-csrf\s*\/?>|csrf_field\(\)|<input[^<>]*name\s*=\s*["\']_token["\']/', $body) === 1;
+        $layers = $this->bladeLayers($content);
+        $view = $this->viewName($file);
 
-            if (! $hasCsrf) {
-                $issues[] = $this->createIssueWithSnippet(
-                    message: 'Form without CSRF protection - missing @csrf directive',
-                    filePath: $file,
-                    lineNumber: $lineNumber + 1,
-                    severity: Severity::High,
-                    recommendation: 'Add the @csrf Blade directive inside the form tag to include a hidden CSRF token field.',
-                    metadata: [
-                        'file' => basename($file),
-                        'form_method' => $method,
-                        'line' => $lineNumber + 1,
-                    ]
-                );
+        foreach ($this->mutatingForms($layers) as [$lineNumber, $method, $start, $end, $tagStart]) {
+            if ($this->spanEmitsCsrfToken($layers, $start, $end, $tagStart)) {
+                continue;
+            }
+
+            if ($view !== null && $this->spanEchoesSlot($layers, $start, $end)) {
+                $forms = $slotForms[$view]['forms'] ?? [];
+                $forms[] = [$lineNumber + 1, $method];
+
+                // A caller's slot may teleport into the form by its own id or one in its body
+                $ids = ($slotForms[$view]['ids'] ?? []) + ($this->idsIn(substr($layers['opaque'], $tagStart, $end - $tagStart)) ?? []);
+                $slotForms[$view] = ['file' => $file, 'forms' => $forms, 'ids' => $ids];
+
+                continue;
+            }
+
+            $issues[] = $this->unprotectedFormIssue($file, $lineNumber + 1, $method);
+        }
+
+        $lineNumber = 1;
+        $countedTo = 0;
+
+        foreach ($this->componentUsages($layers) as $usage) {
+            $rendered[$file][$usage['view']] = true;
+
+            if ($view === null || ! $this->usageForwardsSlot($layers, $usage)) {
+                continue;
+            }
+
+            $lineNumber += substr_count($layers['plain'], "\n", $countedTo, $usage['offset'] - $countedTo);
+            $countedTo = $usage['offset'];
+            $forwards[] = ['owner' => $view, 'target' => $usage['view'], 'file' => $file, 'line' => $lineNumber, 'label' => $usage['label']];
+        }
+    }
+
+    /**
+     * Judge the slot forms checkBladeFormsForCsrf() set aside. Every usage of such a view,
+     * a component tag or a component directive, is reported at the caller's line when the
+     * slot it passes holds no token either; a self-closing usage passes no slot, so it is
+     * always reported.
+     *
+     * A view that passes its own slot on to such a view without a token, or includes it,
+     * which shares its `$slot`, renders it in that form too, so it is judged at its callers
+     * in turn, through any number of wrappers: the set of slot views grows until no edge
+     * adds one, which also ends on views that pass their slots to each other.
+     *
+     * The callers are the analyzed Blade files, of which only those whose usages render a
+     * slot view (see checkBladeFormsForCsrf()) are read again. A slot view none of them
+     * uses, as when it is rendered by a class-based or dynamic component, or only from files
+     * excluded_paths covers, is reported in place: each of its slot forms, and each usage
+     * or include through which it passes its slot on. An include from a file outside
+     * resources/views has no view to forward through, so it is judged as a caller with no
+     * slot.
+     *
+     * @param  list<string>  $bladeFiles
+     * @param  array<string, array{file: string, forms: non-empty-list<array{int, string}>, ids: array<string, true>}>  $slotForms
+     * @param  list<array{owner: string, target: string, file: string, line: int, label: string}>  $forwards
+     * @param  array<string, array<string, true>>  $rendered
+     * @param  array<int, Issue>  &$issues
+     */
+    private function checkComponentCallersForCsrf(array $bladeFiles, array $slotForms, array $forwards, array $rendered, array &$issues): void
+    {
+        $slotViews = array_map(static fn (array $view): string => $view['forms'][0][1], $slotForms);
+        $slotIds = array_map(static fn (array $view): array => $view['ids'], $slotForms);
+
+        do {
+            $grew = false;
+
+            foreach ($forwards as $forward) {
+                if (isset($slotViews[$forward['target']]) && ! isset($slotViews[$forward['owner']])) {
+                    $slotViews[$forward['owner']] = $slotViews[$forward['target']];
+                    $slotIds[$forward['owner']] = $slotIds[$forward['target']] ?? [];
+                    $grew = true;
+                }
+            }
+        } while ($grew);
+
+        if ($slotViews === []) {
+            return;
+        }
+
+        $used = [];
+
+        foreach ($bladeFiles as $file) {
+            if (array_intersect_key($rendered[$file] ?? [], $slotViews) === []) {
+                continue;
+            }
+
+            $content = FileParser::readFile($file);
+            if ($content === null) {
+                continue;
+            }
+
+            $layers = $this->bladeLayers($content);
+            $isView = $this->viewName($file) !== null;
+            $lineNumber = 1;
+            $countedTo = 0;
+
+            foreach ($this->componentUsages($layers) as $usage) {
+                if (! isset($slotViews[$usage['view']])) {
+                    continue;
+                }
+
+                $used[$usage['view']] = true;
+
+                // Usages come in source order, so the lines are counted once across the file
+                $lineNumber += substr_count($layers['plain'], "\n", $countedTo, $usage['offset'] - $countedTo);
+                $countedTo = $usage['offset'];
+
+                // A view passing its own slot on, by an include or a slot echo, is judged at its own callers
+                if ($isView && isset($usage['include'])) {
+                    continue;
+                }
+
+                if ($usage['end'] !== null
+                    && ($this->spanEmitsCsrfToken($layers, $usage['start'], $usage['end'], null, $slotIds[$usage['view']] ?? [])
+                        || ($isView && $this->spanEchoesSlot($layers, $usage['start'], $usage['end'])))) {
+                    continue;
+                }
+
+                $issues[] = $this->unprotectedFormIssue($file, $lineNumber, $slotViews[$usage['view']], ['component' => $usage['label']]);
+            }
+        }
+
+        foreach ($slotForms as $view => ['file' => $file, 'forms' => $forms]) {
+            foreach (isset($used[$view]) ? [] : $forms as [$line, $method]) {
+                $issues[] = $this->unprotectedFormIssue($file, $line, $method);
+            }
+        }
+
+        foreach ($forwards as $forward) {
+            if (isset($slotViews[$forward['target']]) && ! isset($used[$forward['owner']])) {
+                $issues[] = $this->unprotectedFormIssue($forward['file'], $forward['line'], $slotViews[$forward['target']], ['component' => $forward['label']]);
             }
         }
     }
 
     /**
+     * Whether a template may hold a form or a component usage at all. Blanking only removes
+     * text, so a template without `<form`, a component tag opener, the component directive
+     * or an include has neither, and its layers need not be built.
+     */
+    private function mayHoldFormsOrUsages(string $content): bool
+    {
+        return stripos($content, '<form') !== false || preg_match('/<x[-:]|@component|@include/i', $content) === 1;
+    }
+
+    /**
+     * Whether a usage in a view passes the view's own slot on without a token. An include
+     * always does: the included view shares the includer's variables, so it renders the
+     * same `$slot`, and data passed to the include, even `['slot' => ...]`, is not read.
+     *
+     * @param  BladeLayers  $layers
+     * @param  ComponentUsage  $usage
+     */
+    private function usageForwardsSlot(array $layers, array $usage): bool
+    {
+        // An include shares the includer's variables, $slot among them
+        if (isset($usage['include'])) {
+            return true;
+        }
+
+        return $usage['end'] !== null
+            && $this->spanEchoesSlot($layers, $usage['start'], $usage['end'])
+            && ! $this->spanEmitsCsrfToken($layers, $usage['start'], $usage['end']);
+    }
+
+    /**
+     * The finding for a mutating form that emits no CSRF token.
+     *
+     * @param  array<string, string>  $metadata  Extra metadata
+     */
+    private function unprotectedFormIssue(string $file, int $line, string $method, array $metadata = []): Issue
+    {
+        return $this->createIssueWithSnippet(
+            message: 'Form without CSRF protection - missing @csrf directive',
+            filePath: $file,
+            lineNumber: $line,
+            severity: Severity::High,
+            recommendation: 'Add the @csrf Blade directive inside the form tag to include a hidden CSRF token field.',
+            metadata: [
+                'file' => basename($file),
+                'form_method' => $method,
+                'line' => $line,
+            ] + $metadata
+        );
+    }
+
+    /**
+     * The view name of a Blade file under resources/views, such as components.forms.post,
+     * or null for any other file.
+     */
+    private function viewName(string $file): ?string
+    {
+        $path = $this->projectPath($file);
+        $prefix = '/resources/views/';
+        if (! str_starts_with($path, $prefix) || ! str_ends_with($path, '.blade.php')) {
+            return null;
+        }
+
+        return str_replace('/', '.', substr($path, strlen($prefix), -strlen('.blade.php')));
+    }
+
+    /**
+     * The view an anonymous component tag name renders, as Laravel looks it up: x-forms is
+     * components.forms, else components.forms.index, else components.forms.forms, the
+     * first whose file exists. Null for a namespaced name, a named slot, the dynamic
+     * component, or a name with no such file.
+     */
+    private function componentView(string $name): ?string
+    {
+        if (array_key_exists($name, $this->componentViews)) {
+            return $this->componentViews[$name];
+        }
+
+        $view = null;
+        if (! str_contains($name, ':') && $name !== 'slot' && $name !== 'dynamic-component') {
+            $base = 'components.'.$name;
+            $last = substr((string) strrchr('.'.$name, '.'), 1);
+
+            foreach ([$base, $base.'.index', $base.'.'.$last] as $candidate) {
+                if ($this->viewPath($candidate) !== null) {
+                    $view = $candidate;
+
+                    break;
+                }
+            }
+        }
+
+        return $this->componentViews[$name] = $view;
+    }
+
+    /**
+     * The file a view name renders under resources/views, the .blade.php file before a plain
+     * .php one as Laravel's finder tries them, or null when it has neither or the name is
+     * not a plain dotted one.
+     */
+    private function viewPath(string $view): ?string
+    {
+        if (array_key_exists($view, $this->viewPaths)) {
+            return $this->viewPaths[$view];
+        }
+
+        $path = null;
+        if ($this->isPlainViewName($view)) {
+            $base = $this->buildPath('resources', 'views', str_replace('.', '/', $view));
+
+            foreach (['.blade.php', '.php'] as $extension) {
+                if (is_file($base.$extension)) {
+                    $path = $base.$extension;
+
+                    break;
+                }
+            }
+        }
+
+        return $this->viewPaths[$view] = $path;
+    }
+
+    /**
+     * Every usage of an anonymous component in a template, in source order: its byte
+     * offset, the component view it renders, a label for the finding, and the span of the
+     * slot it passes, whose end is null for a self-closing tag or one never closed.
+     *
+     * A usage is a tag (see COMPONENT_TAG_PATTERN), a component directive naming a view,
+     * whose slot runs to its matching endcomponent, or a literal include, includeIf or
+     * includeFirst, which renders the view with no slot. View names are normalized from
+     * slashes to dots, as Laravel does. Both are found with comments, verbatim
+     * blocks, escapes and echoes blanked (see bladeLayers()), since Blade outputs those as
+     * text. A tag ends at the first `>` outside a quoted attribute value or the balanced
+     * parentheses of a directive attribute such as `@class(['wide' => $wide])`, so an
+     * arrow inside either does not end it early.
+     *
+     * A tag's slot runs to the nearest closing tag of the same name, written with `x-` or
+     * `x:`. A component nested in one of the same name therefore lends the outer usage only
+     * the text up to the inner closing tag, and both usages share that closing tag. The next
+     * closing tag of each name is remembered and only searched for again once a usage starts
+     * past it (see componentCloser()), so the pass stays linear in the file size.
+     *
+     * @param  BladeLayers  $layers
+     * @return list<ComponentUsage>
+     */
+    private function componentUsages(array $layers): array
+    {
+        $plain = $layers['plain'];
+        $usages = [];
+        $closerAt = [];
+        $offset = 0;
+
+        while (preg_match(self::COMPONENT_TAG_PATTERN, $plain, $open, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            [$opener, $start] = $open[0];
+            $name = $open[1][0];
+            $offset = $start + strlen($opener);
+
+            $view = $this->componentView($name);
+            if ($view === null) {
+                continue;
+            }
+
+            // Echoes are already blanked; a directive attribute such as @class([...]) is skipped
+            // with its balanced parentheses, as ComponentTagCompiler does
+            if (preg_match('/\G(?:[^>"\'@]++|"[^"]*+"|\'[^\']*+\'|@\w++(\((?:[^()]++|(?1))*+\))?+|@)*+>/', $plain, $tag, 0, $offset) === 1) {
+                $tagEnd = $offset + strlen($tag[0]);
+            } else {
+                // The quotes or parentheses do not pair up, so they cannot be skipped either.
+                $bare = strpos($plain, '>', $offset);
+                if ($bare === false) {
+                    break;
+                }
+
+                $tagEnd = $bare + 1;
+            }
+
+            $end = $plain[$tagEnd - 2] !== '/' ? $this->componentCloser($plain, $name, $tagEnd, $closerAt) : null;
+
+            $usages[] = ['offset' => $start, 'view' => $view, 'label' => 'x-'.$name, 'start' => $tagEnd, 'end' => $end];
+            $offset = $tagEnd;
+        }
+
+        // Each component directive still open; a componentFirst or one naming a computed view
+        // is kept unjudged (null) so that its endcomponent does not close an enclosing block
+        $blocks = [];
+        $offset = 0;
+        while (preg_match('/(?<![\w@])@(?:component\s*\((?:\s*(["\'])([^"\']*)\1\s*[,)])?|componentfirst\s*\(|endcomponent(?:first)?\b)/i', $plain, $directive, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            [$text, $start] = $directive[0];
+            $offset = $start + strlen($text);
+
+            if (stripos($text, '@end') !== 0) {
+                // Laravel normalizes a slash-separated view name to dots
+                $blocks[] = isset($directive[2])
+                    ? ['offset' => $start, 'view' => str_replace('/', '.', $directive[2][0]), 'label' => $directive[2][0], 'start' => $offset, 'end' => null]
+                    : null;
+
+                continue;
+            }
+
+            $block = array_pop($blocks);
+            if ($block !== null) {
+                $block['end'] = $start;
+                $usages[] = $block;
+            }
+        }
+
+        // A component directive never closed passes no slot
+        array_push($usages, ...array_filter($blocks));
+
+        // An include renders the view with no slot, as a self-closing tag does
+        preg_match_all('/(?<![\w@])@include(?:if)?\s*\(\s*(["\'])([^"\']*)\1\s*[,)]/i', $plain, $includes, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+        foreach ($includes as $include) {
+            $usages[] = ['offset' => $include[0][1], 'view' => str_replace('/', '.', $include[2][0]), 'label' => $include[2][0], 'start' => $include[0][1], 'end' => null, 'include' => true];
+        }
+
+        preg_match_all(self::INCLUDE_FIRST_PATTERN, $plain, $firsts, PREG_SET_ORDER | PREG_OFFSET_CAPTURE);
+        foreach ($firsts as $first) {
+            $view = $this->firstExistingView($first[1][0]);
+            if ($view !== null) {
+                $usages[] = ['offset' => $first[0][1], 'view' => str_replace('/', '.', $view), 'label' => $view, 'start' => $first[0][1], 'end' => null, 'include' => true];
+            }
+        }
+
+        $usages = array_values(array_filter($usages, fn (array $usage): bool => $this->viewPath($usage['view']) !== null));
+
+        usort($usages, static fn (array $a, array $b): int => $a['offset'] <=> $b['offset']);
+
+        return $usages;
+    }
+
+    /**
+     * The offset of the nearest closing tag of a component, `</x-name>` or `</x:name>` with
+     * optional whitespace after the slash as Blade allows, at or
+     * after the given offset, or null when there is none. Each name's next closing tag is
+     * remembered and only searched for again once a usage starts past it, and a name found
+     * without one is never searched for again.
+     *
+     * @param  array<string, int|false>  $closerAt
+     */
+    private function componentCloser(string $plain, string $name, int $offset, array &$closerAt): ?int
+    {
+        if (! array_key_exists($name, $closerAt) || ($closerAt[$name] !== false && $closerAt[$name] < $offset)) {
+            $closerAt[$name] = preg_match('/<\/\s*x[-:]'.preg_quote($name, '/').'\s*>/', $plain, $closer, PREG_OFFSET_CAPTURE, $offset) === 1
+                ? $closer[0][1]
+                : false;
+        }
+
+        return $closerAt[$name] !== false ? $closerAt[$name] : null;
+    }
+
+    /**
+     * The literal stack names the stack directive renders in a text, as a set, or null
+     * when the match fails, such as on a PCRE limit.
+     *
+     * @return array<string, true>|null
+     */
+    private function stacksIn(string $directives): ?array
+    {
+        if (preg_match_all('/(?<![\w@])@stack\s*\(\s*(["\'])([^"\']*)\1/i', $directives, $matches) === false) {
+            return null;
+        }
+
+        return array_fill_keys($matches[2], true);
+    }
+
+    /**
+     * The id attribute values of the tags in a text, as a set. Each tag is read whole, so an
+     * id written inside another attribute's quoted value does not count. Null when a match
+     * fails, such as on a PCRE limit.
+     *
+     * @return array<string, true>|null
+     */
+    private function idsIn(string $opaque): ?array
+    {
+        $ids = [];
+        if (preg_match_all('/<[a-zA-Z][\w:.\-]*+((?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+)>/', $opaque, $tags) === false) {
+            return null;
+        }
+
+        foreach ($tags[1] as $attributes) {
+            if (preg_match_all('/"[^"]*+"|\'[^\']*+\'|(?<![\w:.-])id\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))/i', $attributes, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL) === false) {
+                return null;
+            }
+
+            foreach ($matches as $match) {
+                $id = $match[1] ?? $match[2] ?? $match[3] ?? null;
+                if ($id !== null) {
+                    $ids[$id] = true;
+                }
+            }
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Whether a span of a template echoes the component's slot, outside comments, verbatim
+     * blocks and escaped echoes, which Blade prints as text.
+     *
+     * @param  BladeLayers  $layers
+     */
+    private function spanEchoesSlot(array $layers, int $start, int $end): bool
+    {
+        return preg_match(self::SLOT_ECHO_PATTERN, $this->spanText($layers['literal'], $start, $end, $this->elsewhereRanges($layers, $start, $end))) === 1;
+    }
+
+    /**
+     * Whether a span of a template emits a CSRF token, itself (see spanHoldsCsrfToken()) or
+     * through a view it includes or a component it renders. A form body passes its tag's
+     * start as $context, so a teleport into the form's own id counts as inside it, and a
+     * caller's slot passes the ids of the form it renders in as $targets.
+     *
+     * @param  BladeLayers  $layers
+     * @param  array<string, true>  $targets
+     */
+    private function spanEmitsCsrfToken(array $layers, int $start, int $end, ?int $context = null, array $targets = []): bool
+    {
+        $ranges = $this->elsewhereRanges($layers, $start, $end, $context, $targets);
+
+        if ($this->spanHoldsCsrfToken($layers, $start, $end, $ranges)) {
+            return true;
+        }
+
+        foreach ($this->renderedViews($this->spanText($layers['plain'], $start, $end, $ranges)) as $view) {
+            if ($this->viewEmitsCsrfToken($view)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a span of a template holds a CSRF token of its own. The directive and helper
+     * are looked for outside verbatim blocks and escapes, which Blade prints as text, and a
+     * hand-written input both with echoes kept and with them blanked, so an attribute bag
+     * echo holding `=>` does not cut the tag short. A regex that fails rather than answers
+     * counts as a token, so an error never turns into a finding.
+     *
+     * @param  BladeLayers  $layers
+     * @param  list<array{int, int}>  $ranges  The ranges elsewhereRanges() gives for the span
+     */
+    private function spanHoldsCsrfToken(array $layers, int $start, int $end, array $ranges): bool
+    {
+        // A match that fails, such as on a PCRE limit, counts as a token rather than a finding
+        return preg_match(self::CSRF_DIRECTIVE_PATTERN, $this->spanText($layers['literal'], $start, $end, $ranges)) !== 0
+            || preg_match(self::CSRF_INPUT_PATTERN, $this->spanText($layers['masked'], $start, $end, $ranges)) !== 0
+            || preg_match(self::CSRF_INPUT_PATTERN, $this->spanText($layers['opaque'], $start, $end, $ranges)) !== 0;
+    }
+
+    /**
+     * The ranges of a span to blank because the blocks there render elsewhere (see
+     * elsewhereSpans()), each from where the block starts inside the span, in order and
+     * never overlapping. A block that opens before the span encloses it, so the span renders
+     * there along with its own tokens and is kept. Also kept:
+     * - a stack entry whose stack the span itself renders with the stack directive
+     * - a teleport whose `#id` target is an element inside the span or, for a form body,
+     *   the form tag itself, whose start $context gives, or one of the $targets ids, which
+     *   a caller's slot gets from the form that renders it
+     * - either kind of block when reading the span's stacks or ids fails, such as on a PCRE
+     *   limit, as a failed token match counts as a token
+     *
+     * Computed once per span and applied to each layer with spanText().
+     *
+     * @param  BladeLayers  $layers
+     * @param  array<string, true>  $targets
+     * @return list<array{int, int}>
+     */
+    private function elsewhereRanges(array $layers, int $start, int $end, ?int $context = null, array $targets = []): array
+    {
+        $blocks = $layers['elsewhere'];
+
+        // The first block starting at or after the span, by binary search over the sorted starts
+        $low = 0;
+        $high = count($blocks);
+        while ($low < $high) {
+            $middle = intdiv($low + $high, 2);
+            if ($blocks[$middle][0] < $start) {
+                $low = $middle + 1;
+            } else {
+                $high = $middle;
+            }
+        }
+
+        // Where the span itself renders a stack or holds a teleport target, read once per span
+        $stacks = null;
+        $ids = null;
+        $idsFrom = $context ?? $start;
+
+        $ranges = [];
+        $coveredTo = $start;
+        for ($i = $low; $i < count($blocks) && $blocks[$i][0] < $end; $i++) {
+            [$blockStart, $blockEnd, $stack, $target] = $blocks[$i];
+
+            // A block whose content renders back inside the span stays
+            if ($stack !== null) {
+                $stacks ??= $this->stacksIn(substr($layers['directives'], $start, $end - $start)) ?? false;
+                if ($stacks === false || isset($stacks[$stack])) {
+                    continue;
+                }
+            }
+
+            if ($target !== null && ! isset($targets[$target])) {
+                $ids ??= $this->idsIn(substr($layers['opaque'], $idsFrom, $end - $idsFrom)) ?? false;
+                if ($ids === false || isset($ids[$target])) {
+                    continue;
+                }
+            } elseif ($target !== null) {
+                continue;
+            }
+
+            // A block nested in one already blanked adds only what extends past it
+            $blockStart = max($blockStart, $coveredTo);
+            $blockEnd = min($blockEnd, $end);
+            if ($blockEnd > $blockStart) {
+                $ranges[] = [$blockStart, $blockEnd];
+                $coveredTo = $blockEnd;
+            }
+        }
+
+        return $ranges;
+    }
+
+    /**
+     * A span of one layer with the given ranges blanked, keeping every newline. Built from
+     * pieces, so blanking many ranges stays linear in the span length.
+     *
+     * @param  list<array{int, int}>  $ranges
+     */
+    private function spanText(string $source, int $start, int $end, array $ranges): string
+    {
+        if ($ranges === []) {
+            return substr($source, $start, $end - $start);
+        }
+
+        $pieces = [];
+        $copiedTo = $start;
+        foreach ($ranges as [$from, $to]) {
+            $pieces[] = substr($source, $copiedTo, $from - $copiedTo);
+            $pieces[] = $this->blankText(substr($source, $from, $to - $from));
+            $copiedTo = $to;
+        }
+
+        $pieces[] = substr($source, $copiedTo, $end - $copiedTo);
+
+        return implode('', $pieces);
+    }
+
+    /**
+     * The byte spans, ordered by start, of the blocks whose output a browser does not place
+     * where they are written, so a token inside one never joins the form around it:
+     * - a stack entry: push, pushOnce, pushIf, prepend or prependOnce up to its matching end
+     *   directive, in any case as Blade dispatches them
+     * - an Alpine `<template x-teleport>` element, which renders its content elsewhere in
+     *   the page, up to its balanced `</template>`
+     *
+     * Stack directives are read from text with Blade comments, verbatim blocks, escapes,
+     * php blocks and echoes blanked but HTML comments kept, since Blade compiles a directive
+     * inside an HTML comment too. Every entry pushes onto the one stack Blade's push and
+     * prepend share, and any end directive pops it, so nested entries pair by depth and an
+     * end with no entry open closes nothing. A push or prepend with a second argument other
+     * than an empty string, `@push('styles', '<link ...>')`, takes its content inline and
+     * has no end (startPush() only opens a block for empty content); a second argument that
+     * is not a literal counts as inline too. pushOnce and prependOnce take an id there and
+     * pushIf a condition first, so those always open one.
+     *
+     * Every tag is read whole from the opaque layer, so a `<template` written inside
+     * another tag's quoted attribute value or an echo opens nothing, and the raw text of a
+     * script or style is skipped to its closing tag. Nested templates are balanced with a
+     * stack. Every opener is scanned, so a block inside another is recorded too, and both
+     * passes stay linear in the file size.
+     *
+     * Each span carries where its content does render when that can be read: the literal
+     * stack name of a stack entry, and the id of a teleport whose target is a literal `#id`
+     * (see elsewhereRanges()). A stack entry whose stack name is not a literal may render
+     * anywhere, so it gets no span and is never blanked.
+     *
+     * @return list<array{int, int, string|null, string|null}>
+     */
+    private function elsewhereSpans(string $directives, string $opaque): array
+    {
+        $spans = [];
+        // The start and literal stack name of each open entry, kept side by side
+        $open = [];
+        $openStacks = [];
+        $offset = 0;
+
+        while (preg_match('/(?<![\w@])@(?:end(?:push(?:once|if)?|prepend(?:once)?)\b|(push(?:once|if)?|prepend(?:once)?)\s*(?=\())/i', $directives, $directive, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            [$text, $start] = $directive[0];
+            $offset = $start + strlen($text);
+
+            // Every end directive pops the one stack all entries share; one with no entry open closes nothing
+            if (str_starts_with(strtolower($text), '@end')) {
+                // An entry whose stack name is not a literal may render anywhere, so it is kept
+                $opener = array_pop($open);
+                $stack = array_pop($openStacks);
+                if ($opener !== null && $stack !== null) {
+                    $spans[] = [$opener, $offset, $stack, null];
+                }
+
+                continue;
+            }
+
+            $kind = strtolower($directive[1][0] ?? '');
+            $arguments = $this->directiveArguments($directives, $offset);
+
+            // push and prepend take non-empty content inline as a second argument, with no end
+            if (in_array($kind, ['push', 'prepend'], true) && $arguments !== null && count($arguments) > 1
+                && ! in_array(trim($arguments[1]), ["''", '""'], true)) {
+                continue;
+            }
+
+            // pushIf names its stack after the condition
+            $stack = $arguments === null ? null : $this->literalString($kind === 'pushif' ? end($arguments) : $arguments[0]);
+            $open[] = $start;
+            $openStacks[] = $stack;
+        }
+
+        $openTemplates = [];
+        $templateTargets = [];
+        $offset = 0;
+        // Every tag is read whole, so a `<template` inside another tag's quoted value is skipped with it
+        while (preg_match('/<\/?([a-zA-Z][\w:.\-]*+)((?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+)>/', $opaque, $tag, PREG_OFFSET_CAPTURE, $offset) === 1) {
+            $tagStart = $tag[0][1];
+            $offset = $tagStart + strlen($tag[0][0]);
+
+            $name = strtolower($tag[1][0]);
+
+            // A script or style holds raw text up to its closing tag, never markup
+            if (in_array($name, ['script', 'style'], true) && ! str_starts_with($tag[0][0], '</')) {
+                if (preg_match('/<\/'.$name.'\s*>/i', $opaque, $close, PREG_OFFSET_CAPTURE, $offset) !== 1) {
+                    break;
+                }
+
+                $offset = $close[0][1];
+
+                continue;
+            }
+
+            if ($name !== 'template') {
+                continue;
+            }
+
+            if (! str_starts_with($tag[0][0], '</')) {
+                // Only the attribute names count, not a quoted value that mentions one
+                $names = (string) preg_replace('/"[^"]*+"|\'[^\']*+\'/', '', $tag[2][0]);
+                $teleports = preg_match('/(?<![\w:.-])x-teleport(?![\w-])/i', $names) === 1;
+                $openTemplates[] = $teleports ? $tagStart : null;
+                $templateTargets[] = $teleports ? $this->teleportTarget($tag[2][0]) : null;
+
+                continue;
+            }
+
+            // Each open template's start, or null for one that does not teleport, and its target id
+            $templateStart = array_pop($openTemplates);
+            $target = array_pop($templateTargets);
+            if ($templateStart !== null) {
+                $spans[] = [$templateStart, $offset, null, $target];
+            }
+        }
+
+        usort($spans, static fn (array $a, array $b): int => $a[0] <=> $b[0]);
+
+        return $spans;
+    }
+
+    /**
+     * The top-level arguments of the parenthesized list at the offset, split on commas
+     * outside quoted strings and nested brackets, or null when no list opens there or it
+     * does not close within MAX_DIRECTIVE_ARGUMENTS bytes, which bounds the scan so a
+     * directive left open cannot make the pass quadratic.
+     *
+     * @return non-empty-list<string>|null
+     */
+    private function directiveArguments(string $text, int $offset): ?array
+    {
+        if (preg_match('/\G\s*\(/', $text, $open, 0, $offset) !== 1) {
+            return null;
+        }
+
+        $limit = min(strlen($text), $offset + self::MAX_DIRECTIVE_ARGUMENTS);
+        $arguments = [];
+        $argumentStart = $offset + strlen($open[0]);
+        $depth = 0;
+
+        for ($i = $argumentStart; $i < $limit; $i++) {
+            $char = $text[$i];
+
+            if ($char === '"' || $char === "'") {
+                // Skip the quoted string, honouring backslash escapes
+                for ($i++; $i < $limit && $text[$i] !== $char; $i++) {
+                    if ($text[$i] === '\\') {
+                        $i++;
+                    }
+                }
+            } elseif ($char === '(' || $char === '[' || $char === '{') {
+                $depth++;
+            } elseif (($char === ')' || $char === ']' || $char === '}') && $depth > 0) {
+                $depth--;
+            } elseif ($char === ')') {
+                $arguments[] = substr($text, $argumentStart, $i - $argumentStart);
+
+                return $arguments;
+            } elseif ($char === ',' && $depth === 0) {
+                $arguments[] = substr($text, $argumentStart, $i - $argumentStart);
+                $argumentStart = $i + 1;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The value of an argument that is a single quoted string literal without quotes inside
+     * it, or null for any other expression.
+     */
+    private function literalString(string $argument): ?string
+    {
+        return preg_match('/\A\s*(["\'])([^"\']*)\1\s*\z/', $argument, $match) === 1 ? $match[2] : null;
+    }
+
+    /**
+     * The id an x-teleport attribute targets when its value is a literal `#id`, or null for
+     * any other target, such as body.
+     */
+    private function teleportTarget(string $attributes): ?string
+    {
+        preg_match_all('/"[^"]*+"|\'[^\']*+\'|(?<![\w:.-])x-teleport(?:\.[\w.-]+)?\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))/i', $attributes, $matches, PREG_SET_ORDER | PREG_UNMATCHED_AS_NULL);
+
+        foreach ($matches as $match) {
+            $value = $match[1] ?? $match[2] ?? $match[3] ?? null;
+            if ($value !== null) {
+                return preg_match('/\A#([\w\-]+)\z/', trim($value), $id) === 1 ? $id[1] : null;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The first view with a file among an includeFirst list, or null when the list is not
+     * made of quoted names alone, none of them has a file, or a namespaced or otherwise
+     * unlocatable name comes before the first that has one, since that view may exist.
+     */
+    private function firstExistingView(string $list): ?string
+    {
+        if (trim((string) preg_replace('/(["\'])[^"\']*\1|,/', '', $list)) !== '') {
+            return null;
+        }
+
+        preg_match_all('/(["\'])([^"\']*)\1/', $list, $names);
+        foreach ($names[2] as $name) {
+            // A namespaced or otherwise unlocatable name may exist, so the lookup stops there
+            if (! $this->isPlainViewName($name)) {
+                return null;
+            }
+
+            if ($this->viewPath($name) !== null) {
+                return $name;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Whether a view name is a plain dotted or slashed one that resolves under
+     * resources/views, not a namespaced (`pkg::view`) or other name.
+     */
+    private function isPlainViewName(string $view): bool
+    {
+        return preg_match('/\A[\w\-]+(?:[.\/][\w\-]+)*\z/', $view) === 1;
+    }
+
+    /**
+     * The views a text renders by a literal name, in order and without repeats: those the
+     * include, includeIf and component directives name, the first existing view an
+     * includeFirst lists, and the view of each anonymous component tag. A namespaced
+     * (`pkg::view`) or computed name is left out, as its file cannot be located here, and so
+     * is a view without a file. The text is expected with comments, verbatim blocks,
+     * escapes and echoes blanked.
+     *
+     * @return list<string>
+     */
+    private function renderedViews(string $plain): array
+    {
+        $views = [];
+
+        preg_match_all(self::INCLUDE_PATTERN, $plain, $includes);
+        foreach ($includes[2] as $name) {
+            if ($this->viewPath($name) !== null) {
+                $views[] = $name;
+            }
+        }
+
+        preg_match_all(self::INCLUDE_FIRST_PATTERN, $plain, $firsts);
+        foreach ($firsts[1] as $list) {
+            $view = $this->firstExistingView($list);
+            if ($view !== null) {
+                $views[] = $view;
+            }
+        }
+
+        preg_match_all(self::COMPONENT_TAG_PATTERN, $plain, $tags);
+        foreach ($tags[1] as $name) {
+            $view = $this->componentView($name);
+            if ($view !== null) {
+                $views[] = $view;
+            }
+        }
+
+        return array_values(array_unique($views));
+    }
+
+    /**
+     * Whether rendering the named view emits a CSRF token: its own text holds one, or a view
+     * it renders does, following includes and components breadth-first without recursion,
+     * reading each view once, so a cycle ends and the walk is linear in the views reached.
+     *
+     * The view is read from resources/views on disk, whether or not the analyzed paths or
+     * excluded_paths cover it, since that is the file Laravel renders.
+     */
+    private function viewEmitsCsrfToken(string $view): bool
+    {
+        if (isset($this->viewTokens[$view])) {
+            return $this->viewTokens[$view];
+        }
+
+        $level = [$view];
+        $seen = [$view => true];
+
+        while ($level !== []) {
+            $next = [];
+
+            foreach ($level as $name) {
+                $contents = $this->viewContents($name);
+                if ($contents === null) {
+                    continue;
+                }
+
+                if ($contents[0]) {
+                    return $this->viewTokens[$view] = true;
+                }
+
+                foreach ($contents[1] as $rendered) {
+                    if (! isset($seen[$rendered])) {
+                        $seen[$rendered] = true;
+                        $next[] = $rendered;
+                    }
+                }
+            }
+
+            $level = $next;
+        }
+
+        return $this->viewTokens[$view] = false;
+    }
+
+    /**
+     * Whether the named view's own text holds a CSRF token (see spanHoldsCsrfToken()), and
+     * the views it renders; null when its file cannot be read. A plain .php view is not
+     * Blade: a csrf directive there is printed as text and its includes and tags are not
+     * followed, so only a csrf_field() call in PHP code or a token input counts, outside PHP
+     * and HTML comments.
+     *
+     * @return array{bool, list<string>}|null
+     */
+    private function viewContents(string $view): ?array
+    {
+        if (array_key_exists($view, $this->viewContents)) {
+            return $this->viewContents[$view];
+        }
+
+        $path = $this->viewPath($view);
+        $content = $path !== null ? FileParser::readFile($path) : null;
+        if ($path === null || $content === null) {
+            return $this->viewContents[$view] = null;
+        }
+
+        // A plain PHP view is not compiled, so only PHP output or a literal input emits a token
+        if (! str_ends_with($path, '.blade.php')) {
+            // The helper only runs inside PHP code; a file without an open tag is inline HTML
+            // throughout, so it holds no PHP comments either
+            $hasPhp = str_contains($content, '<?php') || str_contains($content, '<?=');
+            $code = $hasPhp ? FileParser::stripCommentsAndInlineHtml($content) : '';
+            $html = $this->blankDelimited($hasPhp ? FileParser::stripAllComments($content) : $content, ['<!--' => ['-->', '--!>']]);
+
+            return $this->viewContents[$view] = [
+                preg_match('/csrf_field\(\)/', $code) !== 0 || preg_match(self::CSRF_INPUT_PATTERN, $html) !== 0,
+                [],
+            ];
+        }
+
+        $layers = $this->bladeLayers($content);
+        $length = strlen($content);
+        $ranges = $this->elsewhereRanges($layers, 0, $length);
+
+        return $this->viewContents[$view] = [
+            $this->spanHoldsCsrfToken($layers, 0, $length, $ranges),
+            $this->renderedViews($this->spanText($layers['plain'], 0, $length, $ranges)),
+        ];
+    }
+
+    /**
+     * A template read several ways, every one keeping each newline and byte offset:
+     * - masked: Blade and HTML comments blanked
+     * - opaque: masked with Blade echoes blanked too, for reading tags
+     * - escaped: masked with only escaped `{{ }}` echoes blanked, for finding a closing
+     *   tag, since a browser does see a `</form>` a raw echo or a Blade-escaped `@{{ }}`
+     *   prints
+     * - literal: masked with what Blade prints as text blanked: escaped directives such as
+     *   `@@include` first, so an escaped `@@verbatim` opens no block, as Blade's
+     *   `(?<!@)@verbatim` does not, then verbatim blocks and escaped echoes such as
+     *   `@{{ $slot }}`
+     * - plain: literal with php blocks, which Blade keeps as raw PHP, and echoes blanked
+     *   too, for finding directives and component tags. The literal layer keeps php blocks,
+     *   so a `csrf_field()` a php block echoes still counts as a token
+     * - elsewhere: the spans of blocks rendered away from where they are written (see
+     *   elsewhereSpans()), which spanText() blanks before a token or view is looked for
+     *
+     * @return BladeLayers
+     */
+    private function bladeLayers(string $content): array
+    {
+        $echoes = ['{{' => ['}}'], '{!!' => ['!!}']];
+        $masked = $this->blankDelimited($content, ['{{--' => ['--}}'], '<!--' => ['-->', '--!>']]);
+        $literal = $this->blankPrintedText($masked);
+        $opaque = $this->blankDelimited($masked, $echoes);
+
+        // Blanking only removes text, so a layer whose markers the template lacks is never read:
+        // the closing-tag layer serves forms only, and the stack and teleport passes need
+        // their directives or attribute
+        $hasStacks = preg_match('/@(?:push|prepend)/i', $content) === 1;
+        $hasTeleports = stripos($content, 'x-teleport') !== false;
+
+        // Blade compiles a directive inside an HTML comment too, so stack entries are paired
+        // on text that keeps HTML comments
+        $directives = $hasStacks ? $this->blankBladeCode($this->blankPrintedText($this->blankDelimited($content, ['{{--' => ['--}}']]))) : '';
+
+        return [
+            'masked' => $masked,
+            'opaque' => $opaque,
+            'escaped' => stripos($content, '<form') !== false ? $this->blankEscapedEchoes($masked) : '',
+            'literal' => $literal,
+            'plain' => $this->blankBladeCode($literal),
+            'directives' => $directives,
+            'elsewhere' => $hasStacks || $hasTeleports ? $this->elsewhereSpans($directives, $hasTeleports ? $opaque : '') : [],
+        ];
+    }
+
+    /**
+     * The text with what Blade prints as text blanked: escaped directives such as
+     * `@@include` first, so an escaped `@@verbatim` opens no block, then verbatim blocks
+     * and escaped echoes such as `@{{ $slot }}`.
+     */
+    private function blankPrintedText(string $text): string
+    {
+        $text = (string) preg_replace_callback('/@@\w+/', static fn (array $escape): string => str_repeat(' ', strlen($escape[0])), $text);
+        $text = $this->blankDelimited($text, ['@verbatim' => ['@endverbatim']]);
+
+        return $this->blankDelimited($text, ['@{{' => ['}}'], '@{!!' => ['!!}']]);
+    }
+
+    /**
+     * The text with php blocks, which Blade keeps as raw PHP, and echoes blanked.
+     */
+    private function blankBladeCode(string $text): string
+    {
+        return $this->blankDelimited($this->blankDelimited($text, ['@php' => ['@endphp']]), ['{{' => ['}}'], '{!!' => ['!!}']]);
+    }
+
+    /**
+     * The text with every escaped `{{ }}` echo blanked except one Blade escapes as
+     * `@{{ }}`, which it prints as text. The escaped opener is masked while blanking, with
+     * the same length so offsets do not move.
+     */
+    private function blankEscapedEchoes(string $text): string
+    {
+        $kept = str_replace('@{{', "@\0\0", $text);
+
+        return str_replace("@\0\0", '@{{', $this->blankDelimited($kept, ['{{' => ['}}']]));
+    }
+
+    /**
      * Every form whose opening tag names POST, PUT, PATCH or DELETE, as its 0-indexed
-     * line, the upper-cased method and its body.
+     * line, the upper-cased method, the byte span of its body and the offset of its tag.
      *
      * One forward pass over the whole template, so a tag whose attributes span several
      * lines is read like a one-line tag. Blade and HTML comments are blanked first,
@@ -315,8 +1410,9 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      *
      * The tag itself is read with Blade echoes blanked too. Blade replaces an echo before
      * a browser ever parses the tag, so a quote or an arrow inside `{{ __("It's") }}` or
-     * `{{ $attributes->merge([...]) }}` is not the tag's own. The body keeps its echoes,
-     * since `{{ csrf_field() }}` is one of the tokens looked for there.
+     * `{{ $attributes->merge([...]) }}` is not the tag's own. The closing tag is looked for
+     * with escaped echoes blanked, so a `</form>` that `{{ '</form>' }}` prints as text does
+     * not end the body, while one a raw `{!! !!}` echo prints does, as in the browser.
      *
      * A tag ends at the first `>` outside a quoted attribute value, so an arrow or a
      * comparison inside `action="..."` or `:class="..."` does not cut it short. Both the
@@ -326,12 +1422,12 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * not lend a later form's token to this one, and no stretch of the file is read
      * twice, which keeps the pass linear in the file size.
      *
-     * @return list<array{int, string, string}>
+     * @param  BladeLayers  $layers
+     * @return list<array{int, string, int, int, int}>
      */
-    private function mutatingForms(string $content): array
+    private function mutatingForms(array $layers): array
     {
-        $masked = $this->blankDelimited($content, ['{{--' => ['--}}'], '<!--' => ['-->', '--!>']]);
-        $opaque = $this->blankDelimited($masked, ['{{' => ['}}'], '{!!' => ['!!}']]);
+        $opaque = $layers['opaque'];
         $length = strlen($opaque);
 
         $forms = [];
@@ -364,14 +1460,14 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
             }
 
             $bodyStart = $tagStart + strlen($tag);
-            $body = substr($masked, $bodyStart, $windowEnd - $bodyStart);
-            if (preg_match('/<\/form\s*>/i', $body, $closing, PREG_OFFSET_CAPTURE) === 1) {
-                $body = substr($body, 0, $closing[0][1]);
+            $bodyEnd = $windowEnd;
+            if (preg_match('/<\/form\s*>/i', substr($layers['escaped'], $bodyStart, $windowEnd - $bodyStart), $closing, PREG_OFFSET_CAPTURE) === 1) {
+                $bodyEnd = $bodyStart + $closing[0][1];
             }
 
             $lineNumber += substr_count($opaque, "\n", $countedTo, $tagStart - $countedTo);
             $countedTo = $tagStart;
-            $forms[] = [$lineNumber, $method, $body];
+            $forms[] = [$lineNumber, $method, $bodyStart, $bodyEnd, $tagStart];
         }
 
         return $forms;
@@ -439,7 +1535,7 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
             }
 
             $pieces[] = substr($text, $copiedTo, $start - $copiedTo);
-            $pieces[] = (string) preg_replace('/[^\n]/', ' ', substr($text, $start, $end - $start));
+            $pieces[] = $this->blankText(substr($text, $start, $end - $start));
             $copiedTo = $end;
             $offset = $end;
         }
@@ -447,6 +1543,18 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
         $pieces[] = substr($text, $copiedTo);
 
         return implode('', $pieces);
+    }
+
+    /**
+     * The text with every byte but a newline replaced by a space, so offsets and line
+     * numbers stay the same. One byte-for-byte translation, rather than a regex per span.
+     */
+    private function blankText(string $text): string
+    {
+        static $bytes = null;
+        $bytes ??= implode('', array_map(chr(...), array_diff(range(0, 255), [10])));
+
+        return strtr($text, $bytes, str_repeat(' ', 255));
     }
 
     /**

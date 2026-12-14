@@ -1,5 +1,46 @@
 # Changelog
 
+## v1.32.0
+
+### Changed
+- Requires `shieldci/analyzers-core ^2.14` (was `^2.8`), for reading plain `.php` views in `csrf-protection` (#966)
+- `csrf-protection` reports a form component whose caller omits the token at the caller's line, so its High finding rehashes and fails a default `fail_on: high` build (#966)
+- `mass-assignment-vulnerabilities` grades `updateOrCreate()` with a data object's `except()` and request data Critical instead of High, so its finding rehashes and fails a default `fail_on: high` build (#943)
+- `mass-assignment-vulnerabilities` grades the request's `except()` merged with a local collection's `all()` High instead of Critical, so its finding rehashes and fails a default `fail_on: high` build (#943)
+- `password-security` finds `Password::defaults()` in a second provider under a base path containing brackets, so its Medium finding becomes Low findings (#935)
+
+### Fixed
+- `authentication-authorization` no longer grades a route file that `excluded_paths` matches (#937)
+- `authentication-authorization` grades an app whose only route files sit in `routes/` subdirectories when `paths` leaves out `routes`, which fails a default `fail_on: high` build (#937)
+- `authentication-authorization` no longer reads every file as a controller or form request in a project checked out under a `Controllers` or `Requests` directory (#936)
+- `authentication-authorization` keeps a route file's registration `auth` on its routes that exclude nothing, rather than dropping it when one route excludes it (#949, #961)
+- `authentication-authorization` no longer reports a static group that loads a file whose every route authenticates (#949)
+- `authentication-authorization` matches `public_routes` against the prefix a loading route file applies (#949)
+- `authentication-authorization` reports a route file loaded under several prefixes unless `public_routes` lists every URL, which fails a default `fail_on: high` build (#949)
+- `authentication-authorization` no longer reports `Auth::user()` access written in a comment (#949)
+- `authentication-authorization` reports an `Auth::user()` access whose only null check sits in a comment (#949)
+- `authentication-authorization` no longer reads an exclusion of `auth:<guard>` as removing a plain `auth` (#961)
+- `authentication-authorization` keeps an `auth:<guard>` group member under an exclusion of `auth` or another guard (#961, #975)
+- `authentication-authorization` keeps controller auth whose alias carries a guard under an exclusion of another guard (#975)
+- `authentication-authorization` reports controller auth with the guard an excluded alias's value carries, which fails a default `fail_on: high` build (#961)
+- `authentication-authorization` reports controller auth under an excluded alias whose value it cannot read, which fails a default `fail_on: high` build (#961)
+- `csrf-protection` credits a token in a view the form includes or renders as a component (#966)
+- `csrf-protection` no longer reports a form component that renders its slot when its callers pass the token (#966)
+- `csrf-protection` credits `@csrf` in any case and a `_token` input after an attribute holding `>` (#966)
+- `csrf-protection` no longer ends a form at a `</form>` inside an escaped echo (#966)
+- `csrf-protection` reports a form whose token is pushed to a stack or teleported out of it, which fails a default `fail_on: high` build (#966)
+- `csrf-protection` no longer counts literal text such as `@@csrf`, `@csrfToken` or an email address as a token, which fails a default `fail_on: high` build (#966)
+- `login-throttling` grades route files that load one another under several prefixes instead of exhausting memory, which fails a default `fail_on: high` build (#942)
+- `mass-assignment-vulnerabilities` no longer reads `json()` on an HTTP client response as request data (#943)
+- `mass-assignment-vulnerabilities` no longer reads `all()` on a collection of literal values as request data (#943)
+- `mass-assignment-vulnerabilities` no longer reads `all()` or `except()` on a typed object that cannot be the request as request data (#943)
+- `mass-assignment-vulnerabilities` no longer reports `detach()` or `associate()` with a request id (#943)
+- `mass-assignment-vulnerabilities` no longer reports a dotted key read from a receiver other than the request as nested mass assignment (#943)
+- `mass-assignment-vulnerabilities` no longer reports a request value under a literal key beside a data object's `except()` (#943)
+- `password-security` checks a project checked out under a directory named `tests`, `vendor`, `seeders` or `factories`, which fails a default `fail_on: high` build (#935)
+- `password-security` no longer reads every file as a rule file in a project checked out under a `Controllers` or `Requests` directory (#935)
+- `password-security` no longer reports plain-text storage on a page whose sibling hashes the password under a base path containing brackets (#935)
+
 ## v1.31.0
 
 ### Changed

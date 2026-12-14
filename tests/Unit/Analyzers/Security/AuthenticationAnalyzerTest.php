@@ -10308,9 +10308,9 @@ PHP);
     }
 
     /**
-     * A group's auth member beside an exclusion of auth in any form is read as master reads
-     * it, taken out, whatever the router would keep: an accepted conservative limitation.
-     * True when the analysis credits the member.
+     * A group's auth member beside an exclusion of auth in any form, kept where the
+     * exclusions are all auth or auth.basic, provably naming no group, none with the member's
+     * parameters. True when the analysis credits the member.
      *
      * @return array<string, array{array<string, string>, string, bool}>
      */
@@ -10323,18 +10323,13 @@ PHP);
 
         return [
             // A guarded member resolves to Authenticate:<guard>, which no bare exclusion names
-            // Accepted conservative limitation, as master: a guarded member reached through a group does not survive an exclusion of auth
-            'bootstrap guarded alias, alias excluded' => [$bootstrap("'auth:desk'"), $routes("'auth'"), false],
+            'bootstrap guarded alias, alias excluded' => [$bootstrap("'auth:desk'"), $routes("'auth'"), true],
             // Accepted conservative limitation, as master: a name other than auth or auth.basic excluded beside auth may be a group
             'bootstrap guarded alias, class excluded' => [$bootstrap("'auth:desk'"), $routes('Authenticate::class'), false],
-            // Accepted conservative limitation, as master: a guarded member reached through a group does not survive an exclusion of auth
-            'bootstrap guarded alias, another guard excluded' => [$bootstrap("'auth:desk'"), $routes("'auth:staff'"), false],
-            // Accepted conservative limitation, as master: a guarded member reached through a group does not survive an exclusion of auth
-            'bootstrap guarded class, alias excluded' => [$bootstrap("'Illuminate\\\\Auth\\\\Middleware\\\\Authenticate:desk'"), $routes("'auth'"), false],
-            // Accepted conservative limitation, as master: a guarded member reached through a group does not survive an exclusion of auth
-            'bootstrap guarded alias beside the web group, alias excluded' => [$bootstrap("'web', 'auth:desk'"), $routes("'auth'"), false],
-            // Accepted conservative limitation, as master: a guarded member reached through a group does not survive an exclusion of auth
-            'kernel guarded alias, alias excluded' => [[...$appAuthenticate, 'app/Http/Kernel.php' => $kernel("'auth:desk'")], $routes("'auth'"), false],
+            'bootstrap guarded alias, another guard excluded' => [$bootstrap("'auth:desk'"), $routes("'auth:staff'"), true],
+            'bootstrap guarded class, alias excluded' => [$bootstrap("'Illuminate\\\\Auth\\\\Middleware\\\\Authenticate:desk'"), $routes("'auth'"), true],
+            'bootstrap guarded alias beside the web group, alias excluded' => [$bootstrap("'web', 'auth:desk'"), $routes("'auth'"), true],
+            'kernel guarded alias, alias excluded' => [[...$appAuthenticate, 'app/Http/Kernel.php' => $kernel("'auth:desk'")], $routes("'auth'"), true],
             // Accepted conservative limitation, as master: a name other than auth or auth.basic excluded beside auth may be a group
             'kernel guarded alias, framework class excluded' => [[...$appAuthenticate, 'app/Http/Kernel.php' => $kernel("'auth:desk'")], $routes('Authenticate::class'), false],
             // The same name resolved, or a bare member of the excluded class or a subclass of it
@@ -10355,7 +10350,7 @@ PHP);
      * @param  array<string, string>  $files
      */
     #[DataProvider('guardedGroupMemberExclusionProvider')]
-    public function test_a_group_auth_member_beside_an_exclusion_of_auth_is_read_as_master(array $files, string $routes, bool $keepsAuth): void
+    public function test_a_group_auth_member_beside_an_exclusion_of_auth_is_kept_only_where_its_parameters_differ(array $files, string $routes, bool $keepsAuth): void
     {
         $result = $this->analyzeFiles([
             ...$files,
@@ -10363,6 +10358,296 @@ PHP);
         ]);
 
         $this->assertSame($keepsAuth ? [] : ['POST closure route without authentication middleware'], $this->issueMessages($result));
+    }
+
+    /**
+     * An auth member of a group against an exclusion of auth whose parameters differ from
+     * its own, which Router::resolveMiddleware() compares as strings, parameters included.
+     * True when the route keeps auth.
+     *
+     * @return array<string, array{array<string, string>, string, bool}>
+     */
+    public static function groupAuthMemberWithOtherParametersProvider(): array
+    {
+        $skeleton = static fn (string $calls): array => [
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Exceptions;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        web: __DIR__.'/../routes/web.php',\n        commands: __DIR__.'/../routes/console.php',\n        health: '/up',\n    )\n    ->withMiddleware(function (Middleware \$middleware): void {\n        \$middleware->group('rota', ['auth:crew']);\n        {$calls}\n    })\n    ->withExceptions(function (Exceptions \$exceptions): void {\n        //\n    })->create();\n",
+            'bootstrap/providers.php' => "<?php\n\nreturn [\n    App\\Providers\\AppServiceProvider::class,\n];\n",
+            'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\ServiceProvider;\n\nclass AppServiceProvider extends ServiceProvider\n{\n    public function register(): void\n    {\n        //\n    }\n\n    public function boot(): void\n    {\n        //\n    }\n}\n",
+            'routes/console.php' => "<?php\n\nuse Illuminate\\Foundation\\Inspiring;\nuse Illuminate\\Support\\Facades\\Artisan;\n\nArtisan::command('inspire', function () {\n    \$this->comment(Inspiring::quote());\n})->purpose('Display an inspiring quote');\n",
+        ];
+        $bootstrap = static fn (string $members): array => ['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('rota', [{$members}]);")];
+        $kernel = static fn (string $members): array => ['app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'rota' => [{$members}],\n    ];\n}\n"];
+        $routes = static fn (string $excluded): string => "Route::middleware('rota')->withoutMiddleware({$excluded})->group(function () {\n    Route::post('/rota/shifts', fn () => 1);\n});";
+
+        return [
+            'bootstrap guarded alias, alias excluded' => [$bootstrap("'auth:crew'"), $routes("'auth'"), true],
+            'kernel guarded alias, alias excluded' => [$kernel("'auth:crew'"), $routes("'auth'"), true],
+            'bootstrap guarded alias, basic alias excluded' => [$bootstrap("'auth:crew'"), $routes("'auth.basic'"), true],
+            'bootstrap guarded basic alias, basic alias excluded' => [$bootstrap("'auth.basic:crew'"), $routes("'auth.basic'"), true],
+            'bootstrap basic alias with a guard and a field, basic alias excluded' => [$bootstrap("'auth.basic:crew,email'"), $routes("'auth.basic'"), true],
+            'bootstrap basic alias with a guard and a field, the guard alone excluded' => [$bootstrap("'auth.basic:crew,email'"), $routes("'auth.basic:crew'"), true],
+            'kernel guarded alias, another guard excluded' => [$kernel("'auth:crew'"), $routes("'auth:web'"), true],
+            'bootstrap bare and guarded alias, alias excluded' => [$bootstrap("'auth', 'auth:crew'"), $routes("'auth'"), true],
+            'bootstrap bare alias, guarded alias excluded' => [$bootstrap("'auth'"), $routes("'auth:crew'"), true],
+            'bootstrap bare class, guarded alias excluded' => [$bootstrap('\\Illuminate\\Auth\\Middleware\\Authenticate::class'), $routes("'auth:web'"), true],
+            'bootstrap bare alias of an app subclass, guarded alias excluded' => [['app/Http/Middleware/Gatekeeper.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass Gatekeeper extends \\Illuminate\\Auth\\Middleware\\Authenticate\n{\n}\n", 'bootstrap/app.php' => self::configuredMiddleware("\$middleware->alias(['auth' => \\App\\Http\\Middleware\\Gatekeeper::class]);\n        \$middleware->group('rota', ['auth']);")], $routes("'auth:web'"), true],
+            'bootstrap two guarded aliases, alias excluded' => [$bootstrap("'auth:crew', 'auth:web'"), $routes("'auth'"), true],
+            'bootstrap nested group with a guarded alias, alias excluded' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('shift', ['auth:crew']);\n        \$middleware->group('rota', ['shift']);")], $routes("'auth'"), true],
+            'a stock skeleton' => [$skeleton(''), $routes("'auth'"), true],
+            'a Breeze-style app' => [[
+                ...$skeleton("\$middleware->web(append: [\n            \\App\\Http\\Middleware\\HandleInertiaRequests::class,\n            \\Illuminate\\Http\\Middleware\\AddLinkHeadersForPreloadedAssets::class,\n        ]);"),
+                'app/Http/Middleware/HandleInertiaRequests.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nuse Illuminate\\Http\\Request;\nuse Inertia\\Middleware;\n\nclass HandleInertiaRequests extends Middleware\n{\n    protected \$rootView = 'app';\n\n    public function share(Request \$request): array\n    {\n        return [...parent::share(\$request), 'auth' => ['user' => \$request->user()]];\n    }\n}\n",
+                'routes/auth.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('guest')->group(function () {\n    Route::get('login', fn () => 1)->name('login');\n});\n\nRoute::middleware('auth')->group(function () {\n    Route::post('logout', fn () => 1)->name('logout');\n});\n",
+            ], $routes("'auth'")."\n\nrequire __DIR__.'/auth.php';", true],
+            'a Laravel 10 kernel app' => [[
+                'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middleware = [\n        \\Illuminate\\Http\\Middleware\\HandleCors::class,\n        \\Illuminate\\Foundation\\Http\\Middleware\\ValidatePostSize::class,\n    ];\n\n    protected \$middlewareGroups = [\n        'web' => [\n            \\Illuminate\\Cookie\\Middleware\\EncryptCookies::class,\n            \\Illuminate\\Session\\Middleware\\StartSession::class,\n            \\Illuminate\\Foundation\\Http\\Middleware\\VerifyCsrfToken::class,\n            \\Illuminate\\Routing\\Middleware\\SubstituteBindings::class,\n        ],\n\n        'api' => [\n            \\Illuminate\\Routing\\Middleware\\ThrottleRequests::class.':api',\n            \\Illuminate\\Routing\\Middleware\\SubstituteBindings::class,\n        ],\n\n        'rota' => ['auth:crew'],\n    ];\n\n    protected \$middlewareAliases = [\n        'auth' => \\App\\Http\\Middleware\\Authenticate::class,\n        'guest' => \\App\\Http\\Middleware\\RedirectIfAuthenticated::class,\n        'throttle' => \\Illuminate\\Routing\\Middleware\\ThrottleRequests::class,\n    ];\n}\n",
+                'app/Http/Middleware/Authenticate.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nuse Illuminate\\Auth\\Middleware\\Authenticate as Middleware;\nuse Illuminate\\Http\\Request;\n\nclass Authenticate extends Middleware\n{\n    protected function redirectTo(Request \$request): ?string\n    {\n        return \$request->expectsJson() ? null : route('login');\n    }\n}\n",
+                'app/Providers/RouteServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Cache\\RateLimiting\\Limit;\nuse Illuminate\\Foundation\\Support\\Providers\\RouteServiceProvider as ServiceProvider;\nuse Illuminate\\Http\\Request;\nuse Illuminate\\Support\\Facades\\RateLimiter;\nuse Illuminate\\Support\\Facades\\Route;\n\nclass RouteServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        RateLimiter::for('api', function (Request \$request) {\n            return Limit::perMinute(60)->by(\$request->user()?->id ?: \$request->ip());\n        });\n\n        \$this->routes(function () {\n            Route::middleware('api')->prefix('api')->group(base_path('routes/api.php'));\n\n            Route::middleware('web')->group(base_path('routes/web.php'));\n        });\n    }\n}\n",
+                'config/app.php' => "<?php\n\nreturn [\n    'providers' => [\n        App\\Providers\\RouteServiceProvider::class,\n    ],\n];\n",
+                'routes/api.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n",
+            ], $routes("'auth'"), true],
+            // The same string, or a group of the excluded name, takes it out
+            'bootstrap bare alias, alias excluded' => [$bootstrap("'auth'"), $routes("'auth'"), false],
+            'bootstrap guarded alias, same guard excluded' => [$bootstrap("'auth:crew'"), $routes("'auth:crew'"), false],
+            'kernel guarded alias, same guard excluded' => [$kernel("'auth:crew'"), $routes("'auth:crew'"), false],
+            'bootstrap guarded alias, alias naming a group that holds it' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('auth', ['auth:crew']);\n        \$middleware->group('rota', ['auth:crew']);")], $routes("'auth'"), false],
+            'bootstrap bare alias, guarded alias naming a group that holds it' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('auth:crew', ['auth']);\n        \$middleware->group('rota', ['auth']);")], $routes("'auth:crew'"), false],
+            // Accepted conservative limitation, as master: a name other than auth or auth.basic excluded beside auth may be a group
+            'bootstrap guarded alias, alias beside an unrelated alias excluded' => [$bootstrap("'auth:crew'"), $routes("['throttle:rota', 'auth']"), false],
+            'bootstrap bare alias, guarded alias beside an unrelated alias excluded' => [$bootstrap("'auth'"), $routes("['throttle:rota', 'auth:crew']"), false],
+        ];
+    }
+
+    /**
+     * @dataProvider groupAuthMemberWithOtherParametersProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('groupAuthMemberWithOtherParametersProvider')]
+    public function test_a_group_auth_member_survives_an_exclusion_of_auth_with_other_parameters(array $files, string $routes, bool $keepsAuth): void
+    {
+        $result = $this->analyzeFiles([
+            ...$files,
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ]);
+
+        $this->assertSame($keepsAuth ? [] : ['POST closure route without authentication middleware'], $this->issueMessages($result));
+    }
+
+    /**
+     * An auth member against an exclusion of auth with other parameters, where either name
+     * may resolve otherwise than its shape says: a name that may be a group, which
+     * MiddlewareNameResolver expands before anything else, an auth alias mapped to a value
+     * that may carry parameters, or parameters that MiddlewareNameResolver drops from a group
+     * member. Each takes the member out.
+     *
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function authMemberResolvedOtherwiseProvider(): array
+    {
+        $routes = static fn (string $excluded): array => ['routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware('rota')->withoutMiddleware({$excluded})->group(fn () => Route::post('/rota/shifts', fn () => 1));\n"];
+        $bootstrap = static fn (string $calls): array => ['bootstrap/app.php' => self::configuredMiddleware($calls)];
+        $kernel = static fn (string $properties): array => ['app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n{$properties}\n}\n"];
+        $guarded = '\\Illuminate\\Auth\\Middleware\\Authenticate::class.\':crew\'';
+        $configured = static fn (string $calls, string $class): array => [
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    {$calls}\n    ->create();\n",
+            'app/Http/ConfigureMiddleware.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nclass ConfigureMiddleware\n{\n{$class}\n}\n",
+        ];
+        $closure = "->withMiddleware(function (Middleware \$middleware): void {\n        \$middleware->group('rota', ['auth:crew']);\n    })";
+
+        return [
+            // The member names a group
+            'a bare member naming a group' => [[...$bootstrap("\$middleware->group('auth', ['auth:crew']);\n        \$middleware->group('rota', ['auth']);"), ...$routes("'auth:crew'")]],
+            'a guarded member naming a group' => [[...$bootstrap("\$middleware->group('auth:crew', ['auth']);\n        \$middleware->group('rota', ['auth:crew']);"), ...$routes("'auth'")]],
+            'a guarded member naming a kernel group' => [[...$kernel("    protected \$middlewareGroups = [\n        'auth:crew' => ['auth'],\n        'rota' => ['auth:crew'],\n    ];"), ...$routes("'auth'")]],
+            'a registration naming a group' => [[
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        then: function () {\n            Route::middleware('auth')->group(base_path('routes/ledger.php'));\n        },\n    )\n    ->withMiddleware(function (Middleware \$middleware): void {\n        \$middleware->group('auth', ['auth:crew']);\n    })\n    ->create();\n",
+                'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware('auth:crew')->group(function () {\n    Route::post('/ledger', fn () => 1);\n});\n",
+            ]],
+            // The auth alias maps to a value that carries, or may carry, parameters
+            'an alias with parameters' => [[...$bootstrap("\$middleware->alias(['auth' => {$guarded}]);\n        \$middleware->group('rota', [{$guarded}]);"), ...$routes("'auth'")]],
+            'a kernel alias with parameters' => [[...$kernel("    protected \$middlewareGroups = [\n        'rota' => [{$guarded}],\n    ];\n\n    protected \$middlewareAliases = [\n        'auth' => {$guarded},\n    ];"), ...$routes("'auth'")]],
+            'an alias of a variable' => [[...$bootstrap("\$middleware->alias(['auth' => \$gate]);\n        \$middleware->group('rota', [{$guarded}]);"), ...$routes("'auth'")]],
+            'an alias a provider gives with parameters' => [[...self::groupingProvider("Route::aliasMiddleware('auth', {$guarded});"), ...$bootstrap("\$middleware->group('rota', [{$guarded}]);"), ...$routes("'auth'")]],
+            // A group member's parameters that are not truthy are dropped
+            'a guard of 0' => [[...$bootstrap("\$middleware->group('rota', ['auth:0']);"), ...$routes("'auth'")]],
+            // The excluded name is a group the analysis does not read
+            'an excluded group a provider defines on the facade' => [[...self::groupingProvider("Route::middlewareGroup('auth:web', ['auth']);"), ...$bootstrap("\$middleware->group('rota', ['auth']);"), ...$routes("'auth:web'")]],
+            'an excluded group a provider defines on the router' => [[...self::groupingProvider("\$router->middlewareGroup('auth:web', ['auth']);", 'Router $router'), ...$bootstrap("\$middleware->group('rota', ['auth']);"), ...$routes("'auth:web'")]],
+            'an excluded group a provider defines under a condition' => [[...self::groupingProvider("if (config('rota.strict')) {\n            Route::middlewareGroup('auth:web', ['auth']);\n        }"), ...$bootstrap("\$middleware->group('rota', ['auth']);"), ...$routes("'auth:web'")]],
+            // The member's own group may be defined again, where the analysis reads it otherwise
+            'a group a provider redefines under a condition' => [[...self::groupingProvider("if (config('rota.strict')) {\n            Route::middlewareGroup('rota', ['auth:web']);\n        }", 'Router $router'), ...$bootstrap("\$middleware->group('rota', ['auth:crew']);"), ...$routes("'auth:web'")]],
+            'a group the configurator redefines under a condition' => [[...$bootstrap("\$middleware->group('rota', ['auth:web']);\n        if (! env('ROTA_STRICT')) {\n            \$middleware->group('rota', ['auth:crew']);\n        }"), ...$routes("'auth:web'")]],
+            'a kernel group a provider redefines under a condition' => [[...$kernel("    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];"), ...self::groupingProvider("if (config('rota.strict')) {\n            Route::middlewareGroup('rota', ['auth:web']);\n        }"), ...$routes("'auth:web'")]],
+            'a group a provider redefines once the app has booted' => [[...self::groupingProvider("\$this->app->booted(function () use (\$router) {\n            \$router->middlewareGroup('rota', ['auth:web']);\n        });", 'Router $router'), ...$bootstrap("\$middleware->group('rota', ['auth:crew']);"), ...$routes("'auth:web'")]],
+            // Or have members taken out where the analysis does not read it
+            'a group a route file takes the member out of' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);"), 'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::removeMiddlewareFromGroup('rota', 'auth:crew');\n\nRoute::middleware('rota')->withoutMiddleware('auth')->group(fn () => Route::post('/rota/shifts', fn () => 1));\n"]],
+            'a group a provider takes the member out of' => [[...self::groupingProvider("Route::removeMiddlewareFromGroup('rota', 'auth:crew');"), ...$bootstrap("\$middleware->group('rota', ['auth:crew']);"), ...$routes("'auth'")]],
+            'a group the configurator takes the member out of through another variable' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \$configurator = \$middleware;\n        \$configurator->removeFromGroup('rota', 'auth:crew');"), ...$routes("'auth'")]],
+            'a group the configurator takes the member out of through tap()' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        tap(\$middleware, fn (\$configurator) => \$configurator->removeFromGroup('rota', 'auth:crew'));"), ...$routes("'auth'")]],
+            'a kernel group a provider replaces on the kernel' => [[...$kernel("    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];"), ...self::groupingProvider("\$this->app->make(\\Illuminate\\Contracts\\Http\\Kernel::class)->setMiddlewareGroups(['rota' => []]);"), ...$routes("'auth'")]],
+            // Or reach the configurator, the router or the kernel where the analysis does not read it
+            'a configurator reached through a static call' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \\Illuminate\\Support\\Arr::first([\$middleware])->removeFromGroup('rota', 'auth:crew');"), ...$routes("'auth'")]],
+            'a configurator reached through a collection' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \\Illuminate\\Support\\Collection::make([\$middleware])->first()->group('rota', ['auth']);"), ...$routes("'auth'")]],
+            'a configurator method named by a variable' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \$method = 'removeFromGroup';\n        \$middleware->\$method('rota', 'auth:crew');"), ...$routes("'auth'")]],
+            'a configurator method called through call_user_func()' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        call_user_func([\$middleware, 'removeFromGroup'], 'rota', 'auth:crew');"), ...$routes("'auth'")]],
+            'a router method named by an expression' => [[...self::groupingProvider("\$router->{'middlewareGroup'}('rota', ['auth']);", 'Router $router'), ...$bootstrap("\$middleware->group('rota', ['auth:crew']);"), ...$routes("'auth'")]],
+            'a router method called through call_user_func()' => [[...self::groupingProvider("call_user_func([\$router, 'middlewareGroup'], 'rota', ['auth']);", 'Router $router'), ...$bootstrap("\$middleware->group('rota', ['auth:crew']);"), ...$routes("'auth'")]],
+            'a configurator passed to a class' => [[
+                'app/Support/Tweaks.php' => "<?php\n\nnamespace App\\Support;\n\nclass Tweaks\n{\n    public static function apply(\$middleware): void\n    {\n        \$middleware->removeFromGroup('rota', 'auth:crew');\n    }\n}\n",
+                ...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \\App\\Support\\Tweaks::apply(\$middleware);"),
+                ...$routes("'auth'"),
+            ]],
+            'a kernel that changes its groups as it syncs them' => [[...$kernel("    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];\n\n    protected function syncMiddlewareToRouter()\n    {\n        \$this->middlewareGroups['rota'] = ['auth'];\n\n        parent::syncMiddlewareToRouter();\n    }"), ...$routes("'auth'")]],
+            'a group a file required from bootstrap defines' => [[
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        web: __DIR__.'/../routes/web.php',\n        then: function () {\n            require __DIR__.'/groups.php';\n        },\n    )\n    ->withMiddleware(function (Middleware \$middleware): void {\n        \$middleware->group('rota', ['auth:crew']);\n    })\n    ->create();\n",
+                'bootstrap/groups.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middlewareGroup('rota', ['auth']);\n",
+                ...$routes("'auth'"),
+            ]],
+            'a group a config file required from bootstrap defines' => [[
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        web: __DIR__.'/../routes/web.php',\n        then: function () {\n            require base_path('config/groups.php');\n        },\n    )\n    ->withMiddleware(function (Middleware \$middleware): void {\n        \$middleware->group('rota', ['auth:crew']);\n    })\n    ->create();\n",
+                'config/groups.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middlewareGroup('rota', ['auth']);\n",
+                ...$routes("'auth'"),
+            ]],
+            // Or reach the configurator through a file it requires or the variables it passes on
+            'a file the configurator callback requires takes the member out' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        require __DIR__.'/middleware.php';"), 'bootstrap/middleware.php' => "<?php\n\n\$middleware->removeFromGroup('rota', 'auth:crew');\n", ...$routes("'auth'")]],
+            'a file the configurator callback requires redefines the group' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        require __DIR__.'/middleware.php';"), 'bootstrap/middleware.php' => "<?php\n\n\$middleware->group('rota', ['auth']);\n", ...$routes("'auth'")]],
+            'a config file the configurator callback requires replaces the member' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        require base_path('config/middleware.php');"), 'config/middleware.php' => "<?php\n\n\$middleware->replaceInGroup('rota', 'auth:crew', 'auth');\n", ...$routes("'auth'")]],
+            'an app file the configurator callback includes takes the member out' => [[...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        include_once app_path('Http/middleware.php');"), 'app/Http/middleware.php' => "<?php\n\n\$middleware->removeFromGroup('rota', 'auth:crew');\n", ...$routes("'auth'")]],
+            'a configurator passed on through compact()' => [[
+                'app/Support/Tweaks.php' => "<?php\n\nnamespace App\\Support;\n\nclass Tweaks\n{\n    public static function apply(array \$variables): void\n    {\n        \$variables['middleware']->removeFromGroup('rota', 'auth:crew');\n    }\n}\n",
+                ...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \\App\\Support\\Tweaks::apply(compact('middleware'));"),
+                ...$routes("'auth'"),
+            ]],
+            'a configurator passed on through func_get_args()' => [[
+                'app/Support/Tweaks.php' => "<?php\n\nnamespace App\\Support;\n\nclass Tweaks\n{\n    public static function apply(\$configurator): void\n    {\n        \$configurator->removeFromGroup('rota', 'auth:crew');\n    }\n}\n",
+                ...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \\App\\Support\\Tweaks::apply(...func_get_args());"),
+                ...$routes("'auth'"),
+            ]],
+            // Or a kernel whose parent or trait changes its groups
+            'a kernel whose parent changes its groups' => [[
+                'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nclass Kernel extends BaseKernel\n{\n    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];\n}\n",
+                'app/Http/BaseKernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Contracts\\Events\\Dispatcher;\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\nuse Illuminate\\Routing\\Router;\n\nclass BaseKernel extends HttpKernel\n{\n    public function __construct(Application \$app, Router \$router)\n    {\n        \$this->middlewareGroups['rota'] = ['auth'];\n\n        parent::__construct(\$app, \$router);\n    }\n}\n",
+                ...$routes("'auth'"),
+            ]],
+            'a kernel whose trait changes its groups' => [[
+                'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse App\\Http\\Concerns\\LocksGroups;\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    use LocksGroups;\n\n    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];\n}\n",
+                'app/Http/Concerns/LocksGroups.php' => "<?php\n\nnamespace App\\Http\\Concerns;\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Routing\\Router;\n\ntrait LocksGroups\n{\n    public function __construct(Application \$app, Router \$router)\n    {\n        \$this->middlewareGroups['rota'] = ['auth'];\n\n        parent::__construct(\$app, \$router);\n    }\n}\n",
+                ...$routes("'auth'"),
+            ]],
+            // Or configure the middleware through a callback that is not a closure
+            'a configurator callback given as an invokable object' => [[...$configured("{$closure}\n    ->withMiddleware(new \\App\\Http\\ConfigureMiddleware)", "    public function __invoke(Middleware \$middleware): void\n    {\n        \$middleware->group('rota', ['auth']);\n    }"), ...$routes("'auth'")]],
+            'a configurator callback given as a callable array' => [[...$configured("{$closure}\n    ->withMiddleware([\\App\\Http\\ConfigureMiddleware::class, 'configure'])", "    public static function configure(Middleware \$middleware): void\n    {\n        \$middleware->removeFromGroup('rota', 'auth:crew');\n    }"), ...$routes("'auth'")]],
+            'a configurator callback given as a first-class callable' => [[...$configured("{$closure}\n    ->withMiddleware(\\App\\Http\\ConfigureMiddleware::configure(...))", "    public static function configure(Middleware \$middleware): void\n    {\n        \$middleware->removeFromGroup('rota', 'auth:crew');\n    }"), ...$routes("'auth'")]],
+            'a kernel group an invokable configurator callback redefines' => [[
+                ...$kernel("    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];"),
+                ...$configured('->withMiddleware(new \\App\\Http\\ConfigureMiddleware)', "    public function __invoke(Middleware \$middleware): void\n    {\n        \$middleware->group('rota', ['auth']);\n    }"),
+                ...$routes("'auth'"),
+            ]],
+            'a configurator passed on through func_get_arg()' => [[
+                'app/Support/Tweaks.php' => "<?php\n\nnamespace App\\Support;\n\nclass Tweaks\n{\n    public static function apply(\$configurator): void\n    {\n        \$configurator->removeFromGroup('rota', 'auth:crew');\n    }\n}\n",
+                ...$bootstrap("\$middleware->group('rota', ['auth:crew']);\n        \\App\\Support\\Tweaks::apply(func_get_arg(0));"),
+                ...$routes("'auth'"),
+            ]],
+            // Or an HTTP kernel bound to another class
+            'an HTTP kernel bound to a subclass' => [[
+                ...$kernel("    protected \$middlewareGroups = [\n        'rota' => ['auth:crew'],\n    ];"),
+                'app/Http/CustomKernel.php' => "<?php\n\nnamespace App\\Http;\n\nclass CustomKernel extends Kernel\n{\n    protected \$middlewareGroups = [\n        'rota' => ['auth'],\n    ];\n}\n",
+                'bootstrap/app.php' => "<?php\n\n\$app = new Illuminate\\Foundation\\Application(\n    \$_ENV['APP_BASE_PATH'] ?? dirname(__DIR__)\n);\n\n\$app->singleton(\n    Illuminate\\Contracts\\Http\\Kernel::class,\n    App\\Http\\CustomKernel::class\n);\n\nreturn \$app;\n",
+                ...$routes("'auth'"),
+            ]],
+            // An exclusion of authorization beside a name that may hold auth, in a file registered under auth
+            'authorization excluded beside a group a route file defines' => [[
+                'bootstrap/app.php' => self::bootstrapApp('', "web: __DIR__.'/../routes/web.php',\n        then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },"),
+                'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middlewareGroup('sealed', ['auth']);\n",
+                'routes/members.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware(['can:edit', 'sealed'])->group(function () {\n    Route::post('/members', fn () => 1);\n});\n",
+            ]],
+            'authorization excluded beside an alias a provider gives' => [[
+                ...self::groupingProvider("\$router->aliasMiddleware('gate', \\Illuminate\\Auth\\Middleware\\Authenticate::class);", 'Router $router'),
+                'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/members.php'));\n        },"),
+                'routes/members.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware(['can:edit', 'gate'])->group(function () {\n    Route::post('/members', fn () => 1);\n});\n",
+            ]],
+        ];
+    }
+
+    /**
+     * @dataProvider authMemberResolvedOtherwiseProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('authMemberResolvedOtherwiseProvider')]
+    public function test_an_auth_member_is_taken_out_where_either_name_may_resolve_otherwise(array $files): void
+    {
+        $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($this->analyzeFiles($files)));
+    }
+
+    /**
+     * Apps whose auth survives what their routes exclude at runtime, beside middleware
+     * definitions the analysis cannot read in full, such as a group or alias named in a loop,
+     * a parameter a registration or controller keeps, or an exclusion of another middleware
+     * in the same route file. None is reported.
+     *
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function authSurvivingBesideOtherDefinitionsProvider(): array
+    {
+        $registered = static fn (string $middleware, string $file, string $routes, string $withMiddleware = ''): array => [
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Foundation\\Configuration\\Middleware;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        then: function () {\n            Route::middleware({$middleware})->group(base_path('routes/{$file}.php'));\n        },\n    )\n    ->withMiddleware(function (Middleware \$middleware): void {\n        {$withMiddleware}\n    })\n    ->create();\n",
+            "routes/{$file}.php" => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ];
+        $csrf = '\\Illuminate\\Foundation\\Http\\Middleware\\VerifyCsrfToken::class';
+        $locale = ['app/Http/Middleware/SetLocale.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass SetLocale\n{\n}\n"];
+        $pushLoop = self::groupingProvider("foreach (['web', 'api'] as \$group) {\n            \$router->pushMiddlewareToGroup(\$group, \\App\\Http\\Middleware\\SetLocale::class);\n        }", 'Router $router');
+        $aliasLoop = self::groupingProvider("\$aliases = ['locale' => \\App\\Http\\Middleware\\SetLocale::class];\n        foreach (\$aliases as \$alias => \$class) {\n            \$router->aliasMiddleware(\$alias, \$class);\n        }", 'Router $router');
+        $controller = static fn (string $auth): array => ['app/Http/Controllers/PadController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass PadController extends Controller\n{\n    public function __construct()\n    {\n        \$this->middleware({$auth});\n    }\n\n    public function store()\n    {\n        return 1;\n    }\n}\n"];
+        $padRoutes = ['routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\PadController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware('auth')->group(fn () => Route::post('/pad', [PadController::class, 'store']));\n"];
+
+        return [
+            // A route-scoped exclusion of auth is judged for the routes it covers alone
+            'a route excluding a guarded auth beside one excluding a class' => [$registered("['web', 'auth']", 'members', "Route::post('/members', fn () => 1)->withoutMiddleware('auth:web');\nRoute::post('/hook', fn () => 1)->withoutMiddleware({$csrf});\nRoute::post('/plain', fn () => 1);")],
+            'a group excluding a guarded auth beside a route excluding a class' => [$registered("['web', 'auth']", 'members', "Route::withoutMiddleware('auth:web')->group(function () {\n    Route::post('/members', fn () => 1);\n});\nRoute::post('/hook', fn () => 1)->withoutMiddleware({$csrf});")],
+            'a group excluding a guarded auth beside a route excluding an alias' => [$registered("['web', 'auth']", 'members', "Route::withoutMiddleware('auth:web')->group(function () {\n    Route::post('/members', fn () => 1);\n});\nRoute::post('/hook', fn () => 1)->withoutMiddleware('throttle:hooks');")],
+            // A group or alias named in a loop names neither auth nor the excluded name
+            'groups a provider pushes to in a loop' => [[...$locale, ...$pushLoop, ...$registered("['web', 'auth', 'verified']", 'admin', "Route::post('/admin/a', fn () => 1);\nRoute::post('/admin/b', fn () => 1)->withoutMiddleware('verified');")]],
+            'groups the configurator appends to in a loop' => [[...$locale, ...$registered("['web', 'auth', 'verified']", 'admin', "Route::post('/admin/a', fn () => 1);\nRoute::post('/admin/b', fn () => 1)->withoutMiddleware('verified');", "foreach (['web', 'api'] as \$group) {\n            \$middleware->appendToGroup(\$group, \\App\\Http\\Middleware\\SetLocale::class);\n        }")]],
+            'aliases a provider gives in a loop, a guarded registration' => [[...$locale, ...$aliasLoop, ...$registered("'auth:sanctum'", 'admin', "Route::withoutMiddleware('auth')->group(fn () => Route::post('/admin/a', fn () => 1));")]],
+            'aliases a provider gives in a loop, guarded controller auth' => [[...$locale, ...$aliasLoop, ...$controller("'auth:sanctum'"), ...$padRoutes]],
+            'aliases a provider gives in a loop, a guarded class on the route' => [[...$locale, ...$aliasLoop, 'routes/web.php' => "<?php\n\nuse Illuminate\\Auth\\Middleware\\Authenticate;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::middleware(Authenticate::class.':api')->withoutMiddleware('auth')->group(fn () => Route::post('/admin/a', fn () => 1));\n"]],
+            // A route excluding the registration's authorization opts out of it alone
+            'a route excluding the registration authorization beside an alias' => [$registered("'can:admin'", 'admin', "Route::post('/a', fn () => 1)->withoutMiddleware(['can:admin', 'password.confirm']);\nRoute::post('/b', fn () => 1);")],
+            'a route excluding the registration authorization beside the session alias' => [$registered("'can:admin'", 'admin', "Route::post('/a', fn () => 1)->withoutMiddleware(['can:admin', 'auth.session']);\nRoute::post('/b', fn () => 1);")],
+            'a route excluding the registration authorization beside the web group' => [$registered("'can:admin'", 'admin', "Route::post('/a', fn () => 1)->withoutMiddleware(['can:admin', 'web']);\nRoute::post('/b', fn () => 1);")],
+            'a route excluding authorization beside a custom auth registration' => [['app/Http/Middleware/ApiKey.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass ApiKey\n{\n    public function handle(\$request, \\Closure \$next)\n    {\n        if (! \$request->bearerToken()) {\n            abort(401);\n        }\n\n        return \$next(\$request);\n    }\n}\n", ...$registered("'apikey'", 'admin', "Route::post('/a', fn () => 1)->withoutMiddleware(['can:x', 'apikey']);\nRoute::post('/b', fn () => 1);", "\$middleware->alias(['apikey' => \\App\\Http\\Middleware\\ApiKey::class]);")]],
+            // An auth alias mapped to a value the analysis cannot read resolves both sides alike
+            'a guarded registration beside an unread auth alias' => [$registered("'auth:sanctum'", 'members', "Route::withoutMiddleware('auth')->group(fn () => Route::post('/members', fn () => 1));", "\$middleware->alias(['auth' => config('auth.middleware', \\Illuminate\\Auth\\Middleware\\Authenticate::class)]);")],
+            'a guarded registration beside an unread provider auth alias' => [[...self::groupingProvider("Route::aliasMiddleware('auth', config('auth.middleware', \\Illuminate\\Auth\\Middleware\\Authenticate::class));"), ...$registered("'auth:sanctum'", 'members', "Route::withoutMiddleware('auth')->group(fn () => Route::post('/members', fn () => 1));")]],
+            'guarded controller auth beside an unread auth alias' => [[...$controller("'auth:sanctum'"), ...$padRoutes, 'bootstrap/app.php' => self::configuredMiddleware("\$middleware->alias(['auth' => config('auth.middleware', \\Illuminate\\Auth\\Middleware\\Authenticate::class)]);")]],
+            'guarded controller auth beside an unread provider auth alias' => [[...$controller("'auth:sanctum'"), ...$padRoutes, ...self::groupingProvider("Route::aliasMiddleware('auth', config('auth.middleware', \\Illuminate\\Auth\\Middleware\\Authenticate::class));")]],
+            // MiddlewareNameResolver keeps a parameter of 0 outside a group
+            'a registration guard of 0' => [$registered("'auth:0'", 'members', "Route::withoutMiddleware('auth')->group(fn () => Route::post('/members', fn () => 1));")],
+            'a controller guard of 0' => [[...$controller("'auth:0'"), ...$padRoutes]],
+        ];
+    }
+
+    /**
+     * @dataProvider authSurvivingBesideOtherDefinitionsProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('authSurvivingBesideOtherDefinitionsProvider')]
+    public function test_auth_surviving_the_exclusions_beside_other_definitions_is_credited(array $files): void
+    {
+        $this->assertSame([], $this->issueMessages($this->analyzeFiles($files)));
+    }
+
+    public function test_a_group_excluding_the_registration_authorization_takes_it_from_its_own_routes_alone(): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('can:admin')->group(base_path('routes/admin.php'));\n        },"),
+            'routes/admin.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware(['can:admin', 'password.confirm'])->group(fn () => Route::post('/a', fn () => 1));\nRoute::post('/b', fn () => 1);\n",
+        ]);
+
+        $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($result));
     }
 
     /**
@@ -10427,8 +10712,7 @@ PHP);
             'bootstrap app subclass with a guard' => [[...$appAuthenticate, ...$bootstrap("\\App\\Http\\Middleware\\DeskAuthenticate::class.':desk'")], $routes(), true],
             'bootstrap appendToGroup class with a guard' => [['bootstrap/app.php' => self::configuredMiddleware("\$middleware->appendToGroup('desk', \\Illuminate\\Auth\\Middleware\\Authenticate::class.':desk');")], $routes(), true],
             'kernel class with a guard' => [['app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'desk' => [\\Illuminate\\Auth\\Middleware\\Authenticate::class.':desk'],\n    ];\n}\n"], $routes(), true],
-            // Accepted conservative limitation, as master: a guarded member reached through a group does not survive an exclusion of auth
-            'bootstrap using(), alias excluded' => [$bootstrap("\\Illuminate\\Auth\\Middleware\\Authenticate::using('desk')"), $routes("->withoutMiddleware('auth')"), false],
+            'bootstrap using(), alias excluded' => [$bootstrap("\\Illuminate\\Auth\\Middleware\\Authenticate::using('desk')"), $routes("->withoutMiddleware('auth')"), true],
             'bootstrap using(), same guard excluded' => [$bootstrap("\\Illuminate\\Auth\\Middleware\\Authenticate::using('desk')"), $routes("->withoutMiddleware('auth:desk')"), false],
             'bootstrap using() of a variable guard' => [$bootstrap('\\Illuminate\\Auth\\Middleware\\Authenticate::using($guard)'), $routes(), false],
             'bootstrap using() of another class' => [$bootstrap("\\Illuminate\\Routing\\Middleware\\ThrottleRequests::using('desk')"), $routes(), false],
@@ -10540,6 +10824,7 @@ PHP);
             // Accepted conservative limitation, as master: a name other than auth or auth.basic excluded beside auth may be a group
             'guarded constructor auth, class excluded' => ["'auth:desk'", $group('\\Illuminate\\Auth\\Middleware\\Authenticate::class'), false],
             'bare constructor auth, alias excluded' => ["'auth'", $group("'auth'"), false],
+            'bare constructor auth, guarded alias excluded' => ["'auth'", $group("'auth:web'"), true],
             'guarded constructor auth, same guard excluded' => ["'auth:desk'", $group("'auth:desk'"), false],
         ];
     }
@@ -10594,7 +10879,7 @@ PHP);
             'L10 listed sibling subclass, class excluded' => [[...$middleware, ...$kernel, ...$listed('[\\App\\Http\\Middleware\\AdminGate::class]'), ...$group('\\App\\Http\\Middleware\\AdminGate::class')], false],
             'L10 listed group of a sibling subclass, class excluded' => [[...$middleware, ...$kernel, ...$listed("['members']"), ...$group('\\App\\Http\\Middleware\\AdminGate::class')], false],
             'guarded subclass, alias excluded' => [[...$middleware, ...$constructor("\\App\\Http\\Middleware\\Gatekeeper::class.':desk'"), ...$group("'auth'")], true],
-            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form
+            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form without parameters
             'L10 sibling subclass alias, auth alias excluded' => [[...$middleware, ...$kernel, ...$constructor("'admin'"), ...$group("'auth'")], false],
         ];
     }
@@ -10665,8 +10950,8 @@ PHP);
     {
         return [
             'parent excluded beside the guarded alias' => ["['auth:sanctum', \\App\\Http\\Middleware\\BaseGuard::class]", false],
-            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form
-            'guarded alias excluded alone' => ["['auth:sanctum']", false],
+            // A parameterised exclusion never takes out a class without parameters
+            'guarded alias excluded alone' => ["['auth:sanctum']", true],
         ];
     }
 
@@ -10872,8 +11157,7 @@ PHP);
         $route = ['POST closure route without authentication middleware'];
 
         return [
-            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form
-            'the alias and the class it resolves to, another guard excluded' => ["'auth'", '\\Illuminate\\Auth\\Middleware\\Authenticate::class', "'auth:sanctum'", ['POST closure route without authentication middleware']],
+            'the alias and the class it resolves to, another guard excluded' => ["'auth'", '\\Illuminate\\Auth\\Middleware\\Authenticate::class', "'auth:sanctum'", []],
             'a guard each beside the alias, the alias excluded' => ["['auth', 'auth:web']", "['auth', 'auth:sanctum']", "'auth'", []],
             'a guard on one load only, the alias excluded' => ["['auth', 'auth:web']", "'auth'", "'auth'", $route],
         ];
@@ -11478,7 +11762,7 @@ PHP);
 
         return [
             'the builder beside a stale kernel' => [[...$kernel, ...$subclass, 'bootstrap/app.php' => self::configuredMiddleware("\$middleware->group('desk', ['throttle:desk']);")], false],
-            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form
+            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form without parameters
             'a Laravel 10 kernel mapping auth to its subclass' => [[...$kernel, ...$subclass], false],
         ];
     }
@@ -11525,7 +11809,7 @@ PHP);
             'a parent the analysis cannot read' => [$class(' extends \\Filament\\Http\\Middleware\\Authenticate'), '\\App\\Http\\Middleware\\AdminAuth::class', $group, false],
             'an alias of it' => [[...$class(' extends \\Filament\\Http\\Middleware\\Authenticate'), 'bootstrap/alias' => ''], "'desk.admin'", $group, false],
             'a static group excluding auth' => [$class(' extends \\Filament\\Http\\Middleware\\Authenticate'), '\\App\\Http\\Middleware\\AdminAuth::class', "Route::group(['excluded_middleware' => 'auth'], function () {\n    Route::post('/desk/admin', fn () => 1);\n});", false],
-            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form
+            // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form without parameters
             'no parent' => [$class(''), '\\App\\Http\\Middleware\\AdminAuth::class', $group, false],
             'a direct Authenticate subclass' => [$class(' extends \\Illuminate\\Auth\\Middleware\\Authenticate'), '\\App\\Http\\Middleware\\AdminAuth::class', $group, false],
         ];
@@ -11734,7 +12018,7 @@ PHP);
     {
         $withMiddleware = "    ->withMiddleware(function (Middleware \$middleware) {\n        \$middleware->alias(['auth' => \\App\\Http\\Middleware\\ApiAuth::class]);\n    })\n";
 
-        // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form
+        // Accepted conservative limitation, as master: a member without parameters does not survive an exclusion of auth in any form without parameters
         $this->assertSame(['POST closure route without authentication middleware'], $this->issueMessages($this->analyzeFiles(self::aliasedAuthProject($withMiddleware))));
     }
 
@@ -14433,6 +14717,51 @@ PHP;
     public function test_a_group_exclusion_in_a_route_file_registered_under_auth_keeps_auth_only_when_it_spares_it(string $routes, array $expected): void
     {
         $result = $this->analyzeFiles(self::ledgerUnderAuth($routes));
+
+        $this->assertSame($expected, $this->issueMessages($result));
+    }
+
+    /**
+     * A group exclusion of auth with parameters in a route file registered under auth without
+     * them, the kernel defining $groups.
+     *
+     * @return array<string, array{string, string, list<string>}>
+     */
+    public static function guardedGroupExclusionInARegisteredRouteFileProvider(): array
+    {
+        $open = ['POST closure route without authentication middleware'];
+        $group = static fn (string $excluded): string => "Route::withoutMiddleware({$excluded})->group(function () {\n    Route::post('/ledger', fn () => 1);\n});";
+
+        return [
+            // Router::resolveMiddleware() compares the resolved strings, parameters included, so
+            // Authenticate:ledger never takes out Authenticate
+            'a guarded auth' => [$group("'auth:ledger'"), '', []],
+            'a guarded auth with two guards' => [$group("'auth:ledger,crew'"), '', []],
+            'a guarded basic auth' => [$group("'auth.basic:ledger'"), '', []],
+            'a list of guarded auth' => [$group("['auth:ledger', 'auth.basic:ledger']"), '', []],
+            'an attribute array exclusion of a guarded auth' => ["Route::group(['excluded_middleware' => 'auth:ledger'], function () {\n    Route::post('/ledger', fn () => 1);\n});", '', []],
+            // The same string, or a group of the excluded name, takes it out
+            'auth' => [$group("'auth'"), '', $open],
+            'auth beside a guarded auth' => [$group("['auth:ledger', 'auth']"), '', $open],
+            'a guarded auth naming a group that holds auth' => [$group("'auth:ledger'"), "'auth:ledger' => ['auth'],", $open],
+            // Accepted conservative limitation, as master: a name other than auth or auth.basic excluded beside auth may be a group
+            'a guarded auth beside an unrelated alias' => [$group("['throttle:ledger', 'auth:ledger']"), '', $open],
+        ];
+    }
+
+    /**
+     * @dataProvider guardedGroupExclusionInARegisteredRouteFileProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('guardedGroupExclusionInARegisteredRouteFileProvider')]
+    public function test_a_guarded_group_exclusion_leaves_the_auth_a_route_file_is_registered_under(string $routes, string $groups, array $expected): void
+    {
+        $result = $this->analyzeFiles([
+            'bootstrap/app.php' => self::bootstrapApp('', "then: function () {\n            Route::middleware('auth')->group(base_path('routes/ledger.php'));\n        },"),
+            'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'web' => [],\n        {$groups}\n    ];\n}\n",
+            'routes/ledger.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$routes}\n",
+        ]);
 
         $this->assertSame($expected, $this->issueMessages($result));
     }

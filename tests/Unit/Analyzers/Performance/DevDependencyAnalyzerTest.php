@@ -13,13 +13,25 @@ use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\Tests\AnalyzerTestCase;
+use ShieldCI\Tests\ClearsComposerVendorDir;
 
 class DevDependencyAnalyzerTest extends AnalyzerTestCase
 {
+    use ClearsComposerVendorDir;
+
     private ?string $originalPath = null;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->clearComposerVendorDir();
+    }
 
     protected function tearDown(): void
     {
+        $this->restoreComposerVendorDir();
+
         if ($this->originalPath !== null) {
             putenv('PATH='.$this->originalPath);
             $this->originalPath = null;
@@ -1124,6 +1136,28 @@ JSON;
             'relative with trailing slash' => ['lib/vendor/'],
             'absolute' => ['{base}/lib/vendor'],
         ];
+    }
+
+    public function test_composer_vendor_dir_environment_variable_wins_over_configured_vendor_dir(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'composer.json' => '{"require-dev":{"phpunit/phpunit":"^11.0"},"config":{"vendor-dir":"lib/vendor"}}',
+            'composer.lock' => '{"packages":[],"packages-dev":[{"name":"phpunit/phpunit"}]}',
+            'lib/vendor/autoload.php' => '<?php',
+            'deps/phpunit/phpunit/composer.json' => '{}',
+        ]);
+
+        $server = $_SERVER;
+        $_SERVER['COMPOSER_VENDOR_DIR'] = 'deps';
+
+        try {
+            $result = $this->analyzeInProduction($this->filesystemOnlyAnalyzer(), $tempDir);
+        } finally {
+            $_SERVER = $server;
+        }
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('Found 1 dev dependencies installed', $result);
     }
 
     public function test_passes_when_configured_vendor_dir_has_no_dev_packages(): void

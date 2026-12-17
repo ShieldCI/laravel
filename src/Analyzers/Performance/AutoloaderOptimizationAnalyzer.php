@@ -8,8 +8,11 @@ use ShieldCI\AnalyzersCore\Abstracts\AbstractFileAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
+use ShieldCI\AnalyzersCore\Support\AstParser;
 use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
+use ShieldCI\Concerns\ResolvesVendorDirectory;
+use ShieldCI\Support\RootAutoload;
 
 /**
  * Analyzes Composer autoloader optimization for performance.
@@ -23,7 +26,7 @@ use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
  *
  * Every dump writes autoload_static.php and a classmap, so neither file's presence or
  * size shows -o ran. What -o adds is the root package's PSR-4/PSR-0 classes: the dump
- * is optimized when the generated classmap holds a class under one of those prefixes.
+ * is not optimized when the project has such classes and the classmap holds none of them.
  *
  * Environment Relevance:
  * - Production/Staging: Critical for performance
@@ -31,6 +34,8 @@ use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
  */
 class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
 {
+    use ResolvesVendorDirectory;
+
     /**
      * Autoloader optimization checks are not applicable in CI environments.
      */
@@ -71,9 +76,7 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
         }
 
         // Only run if vendor directory exists
-        $autoloadPath = $this->buildPath('vendor', 'autoload.php');
-
-        return file_exists($autoloadPath);
+        return file_exists($this->vendorDirectory($this->getComposerConfig()).'/autoload.php');
     }
 
     public function getSkipReason(): string
@@ -106,8 +109,9 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
         $scriptsRunOptimization = $this->composerScriptsRunOptimization($scriptsConfig);
 
         // Check if autoloader is optimized
-        $isOptimized = $this->isAutoloaderOptimized($composerConfig);
-        $isAuthoritative = $this->isClassMapAuthoritative();
+        $vendorDirectory = $this->vendorDirectory($composerConfig);
+        $isOptimized = $this->isAutoloaderOptimized($composerConfig, $vendorDirectory);
+        $isAuthoritative = $this->isClassMapAuthoritative($vendorDirectory);
 
         if (! $isOptimized && ! $isAuthoritative) {
             $message = $configFlags['optimize']
@@ -167,245 +171,92 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
     /**
      * @param  array<string, mixed>  $composerConfig
      */
-    private function isAutoloaderOptimized(array $composerConfig): bool
+    private function isAutoloaderOptimized(array $composerConfig, string $vendorDirectory): bool
     {
-        $classMap = $this->includeGeneratedArray('autoload_classmap.php');
+        $classMap = $this->includeGeneratedArray($vendorDirectory, 'autoload_classmap.php');
 
         if ($classMap === null) {
             return false;
         }
 
-        // Prefer the root package's own prefixes; without them, the generated PSR-4 rules
-        // that point into the project serve, minus any the root declared, since those are
-        // only absent because exclude-from-classmap covers them.
-        ['usable' => $prefixes, 'declared' => $declared] = $this->rootAutoloadPrefixes($composerConfig);
+        $parser = new AstParser;
+        $read = fn (array $autoload): RootAutoload => new RootAutoload($parser, $autoload, $this->getBasePath(), $vendorDirectory);
 
-        if ($prefixes === []) {
-            $generated = $this->projectPrefixes($this->includeGeneratedArray('autoload_psr4.php') ?? []);
-            $prefixes = array_values(array_diff($generated, $declared));
+        $autoload = $this->autoloadSection($composerConfig, 'autoload');
+        $autoloadDev = $this->autoloadSection($composerConfig, 'autoload-dev');
+        $psr4 = $this->includeGeneratedArray($vendorDirectory, 'autoload_psr4.php');
+        $psr0 = $this->includeGeneratedArray($vendorDirectory, 'autoload_namespaces.php');
+
+        // A dump that merged autoload-dev in lists the rules only autoload-dev has. Without such a
+        // rule, the installed mode decides, as it is the one a dump defaults to.
+        $devRules = array_diff($read($autoloadDev)->rules(), $read($autoload)->rules());
+        $isDev = $devRules !== [] && $psr4 !== null && $psr0 !== null
+            ? array_intersect($devRules, $read(['psr-4' => $psr4, 'psr-0' => $psr0])->rules()) !== []
+            : ($this->readJson($vendorDirectory.'/composer/installed.json')['dev'] ?? null) === true;
+
+        if ($isDev) {
+            $autoload = array_merge_recursive($autoload, $autoloadDev);
         }
 
-        // Nothing for -o to have added, so the dump mode cannot be told apart: no finding.
-        if ($prefixes === []) {
-            return true;
+        // Without prefixes in composer.json, the generated PSR-4 rules that point outside the
+        // vendor directory stand in for them.
+        if ($read($autoload)->rules() === []) {
+            $vendor = (realpath($vendorDirectory) ?: $vendorDirectory).'/';
+            $autoload['psr-4'] = array_map(
+                static fn (mixed $directories): array => array_filter((array) $directories, static fn (mixed $directory): bool => is_string($directory) && ! str_starts_with($directory, $vendor)),
+                $psr4 ?? []
+            );
         }
 
-        foreach (array_keys($classMap) as $class) {
-            if (! is_string($class)) {
-                continue;
-            }
-
-            foreach ($prefixes as $prefix) {
-                if (str_starts_with($class, $prefix)) {
-                    return true;
-                }
-            }
-        }
-
-        return false;
+        // When -o adds nothing, the dump mode cannot be told apart: no finding.
+        return $read($autoload)->isOptimizedIn($classMap) ?? true;
     }
 
     /**
-     * The PSR-4 and PSR-0 prefixes of the root package's `autoload` section (not
-     * `autoload-dev`). `declared` holds them all; `usable` drops those whose directories
-     * exclude-from-classmap covers entirely, as -o never adds their classes.
-     *
      * @param  array<string, mixed>  $composerConfig
-     * @return array{usable: list<string>, declared: list<string>}
+     * @return array<mixed>
      */
-    private function rootAutoloadPrefixes(array $composerConfig): array
+    private function autoloadSection(array $composerConfig, string $section): array
     {
-        $autoload = $composerConfig['autoload'] ?? null;
+        $rules = $composerConfig[$section] ?? null;
 
-        if (! is_array($autoload)) {
-            return ['usable' => [], 'declared' => []];
-        }
-
-        $excluded = [];
-        if (isset($autoload['exclude-from-classmap']) && is_array($autoload['exclude-from-classmap'])) {
-            foreach ($autoload['exclude-from-classmap'] as $pattern) {
-                if (! is_string($pattern)) {
-                    continue;
-                }
-
-                // "dir/**" and "dir/*" (Composer compiles it to dir/[^/]+?($|/)) exclude all of
-                // dir, as a plain path does; any other glob is not resolved, so it never covers.
-                $pattern = rtrim(str_replace('\\', '/', $pattern), '/');
-                if (str_ends_with($pattern, '/**')) {
-                    $pattern = substr($pattern, 0, -3);
-                } elseif (str_ends_with($pattern, '/*')) {
-                    $pattern = substr($pattern, 0, -2);
-                }
-
-                if (! str_contains($pattern, '*')) {
-                    $excluded[] = $this->normalizeDirectory($pattern);
-                }
-            }
-        }
-
-        $usable = [];
-        $declared = [];
-
-        foreach (['psr-4', 'psr-0'] as $standard) {
-            if (! isset($autoload[$standard]) || ! is_array($autoload[$standard])) {
-                continue;
-            }
-
-            foreach ($autoload[$standard] as $prefix => $directories) {
-                $prefix = $this->normalizePrefix($prefix);
-
-                if ($prefix === null) {
-                    continue;
-                }
-
-                $declared[] = $prefix;
-
-                if (! $this->allDirectoriesExcluded($directories, $excluded)) {
-                    $usable[] = $prefix;
-                }
-            }
-        }
-
-        return ['usable' => $usable, 'declared' => $declared];
+        return is_array($rules) ? $rules : [];
     }
 
     /**
-     * @param  list<string>  $excluded  normalized exclude-from-classmap paths
-     */
-    private function allDirectoriesExcluded(mixed $directories, array $excluded): bool
-    {
-        $directories = is_string($directories) ? [$directories] : (is_array($directories) ? $directories : []);
-        $covered = false;
-
-        foreach ($directories as $directory) {
-            if (! is_string($directory)) {
-                continue;
-            }
-
-            $directory = $this->normalizeDirectory($directory);
-            $isExcluded = false;
-
-            foreach ($excluded as $exclusion) {
-                if ($exclusion !== '' && ($directory === $exclusion || str_starts_with($directory, $exclusion.'/'))) {
-                    $isExcluded = true;
-                    break;
-                }
-            }
-
-            if (! $isExcluded) {
-                return false;
-            }
-
-            $covered = true;
-        }
-
-        return $covered;
-    }
-
-    private function normalizeDirectory(string $path): string
-    {
-        $path = str_replace('\\', '/', $path);
-
-        // Composer trims surrounding slashes from exclude-from-classmap patterns.
-        while (str_starts_with($path, './') || str_starts_with($path, '/')) {
-            $path = substr($path, str_starts_with($path, './') ? 2 : 1);
-        }
-
-        return rtrim($path, '/');
-    }
-
-    /**
-     * Composer drops a leading backslash from a prefix, so the classmap keys never carry
-     * one. The PSR-0 "" fallback prefix matches every class, so it is not a prefix here.
-     */
-    private function normalizePrefix(int|string $prefix): ?string
-    {
-        if (! is_string($prefix)) {
-            return null;
-        }
-
-        $prefix = ltrim($prefix, '\\');
-
-        return $prefix === '' ? null : $prefix;
-    }
-
-    /**
-     * The prefixes of autoload_psr4.php whose directories all lie inside the project and
-     * outside vendor/: the root package's own rules. A dependency's prefix can match a
-     * plain dump's classmap when the package also declares a `classmap` (nette/utils does).
-     *
-     * @param  array<mixed>  $psr4
-     * @return list<string>
-     */
-    private function projectPrefixes(array $psr4): array
-    {
-        $base = $this->resolvePath($this->getBasePath()).'/';
-        $vendor = $this->resolvePath($this->buildPath('vendor')).'/';
-        $prefixes = [];
-
-        foreach ($psr4 as $prefix => $directories) {
-            $prefix = $this->normalizePrefix($prefix);
-
-            if ($prefix === null || ! is_array($directories) || $directories === []) {
-                continue;
-            }
-
-            foreach ($directories as $directory) {
-                if (! is_string($directory)) {
-                    continue 2;
-                }
-
-                $directory = $this->resolvePath($directory).'/';
-
-                if (! str_starts_with($directory, $base) || str_starts_with($directory, $vendor)) {
-                    continue 2;
-                }
-            }
-
-            $prefixes[] = $prefix;
-        }
-
-        return $prefixes;
-    }
-
-    /**
-     * Resolve symlinks (macOS temp dirs live under /private/var) when the path exists;
-     * Composer builds the generated paths from the resolved vendor directory either way.
-     */
-    private function resolvePath(string $path): string
-    {
-        $resolved = realpath($path);
-
-        return rtrim(str_replace('\\', '/', $resolved === false ? $path : $resolved), '/');
-    }
-
-    /**
-     * Load one of the array files Composer generates in vendor/composer/.
+     * Load one of the array files Composer generates in the vendor directory's composer/.
      *
      * @return array<mixed>|null null when the file is missing or does not return an array
      */
-    private function includeGeneratedArray(string $file): ?array
+    private function includeGeneratedArray(string $vendorDirectory, string $file): ?array
     {
-        $path = $this->buildPath('vendor', 'composer', $file);
+        $path = $vendorDirectory.'/composer/'.$file;
 
         if (! file_exists($path)) {
             return null;
         }
 
-        // A truncated or hand-edited file is a parse error, which @ does not silence.
+        $level = ob_get_level();
+        ob_start();
+
+        // A truncated or hand-edited file can be a parse error, throw while it runs, or print.
         try {
             /** @var mixed $contents */
             $contents = @include $path;
-        } catch (\ParseError) {
+        } catch (\Throwable) {
             return null;
+        } finally {
+            while (ob_get_level() > $level) {
+                ob_end_clean();
+            }
         }
 
         return is_array($contents) ? $contents : null;
     }
 
-    private function isClassMapAuthoritative(): bool
+    private function isClassMapAuthoritative(string $vendorDirectory): bool
     {
-        $autoloadRealPath = $this->buildPath('vendor', 'composer', 'autoload_real.php');
+        $autoloadRealPath = $vendorDirectory.'/composer/autoload_real.php';
 
         if (! file_exists($autoloadRealPath)) {
             return false;
@@ -427,13 +278,19 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
      */
     private function getComposerConfig(): array
     {
-        $composerPath = $this->buildPath('composer.json');
+        return $this->readJson($this->buildPath('composer.json'));
+    }
 
-        if (! file_exists($composerPath)) {
+    /**
+     * @return array<string, mixed> empty when the file is missing, unreadable or not a JSON object
+     */
+    private function readJson(string $path): array
+    {
+        if (! file_exists($path)) {
             return [];
         }
 
-        $content = FileParser::readFile($composerPath);
+        $content = FileParser::readFile($path);
         if ($content === null) {
             return [];
         }

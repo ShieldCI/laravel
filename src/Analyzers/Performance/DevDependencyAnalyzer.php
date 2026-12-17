@@ -11,6 +11,7 @@ use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
+use ShieldCI\Concerns\ResolvesVendorDirectory;
 
 /**
  * Detects if dev dependencies are installed in production.
@@ -29,6 +30,8 @@ use ShieldCI\AnalyzersCore\ValueObjects\Issue;
  */
 class DevDependencyAnalyzer extends AbstractAnalyzer
 {
+    use ResolvesVendorDirectory;
+
     /**
      * Dev dependency checks are not applicable in CI environments.
      */
@@ -220,7 +223,7 @@ class DevDependencyAnalyzer extends AbstractAnalyzer
         // listing no dev removals is authoritative: a stale directory it does not track is not
         // installed. Without it (a vendor/ copied without its metadata) composer reports installs
         // instead of removals, so let the file system scan decide.
-        $installedJsonPath = $this->getVendorPath($composerJsonPath).DIRECTORY_SEPARATOR.'composer'.DIRECTORY_SEPARATOR.'installed.json';
+        $installedJsonPath = $this->vendorDirectory($this->readComposerJson($composerJsonPath) ?? []).DIRECTORY_SEPARATOR.'composer'.DIRECTORY_SEPARATOR.'installed.json';
 
         if (file_exists($installedJsonPath)) {
             return null;
@@ -281,7 +284,7 @@ class DevDependencyAnalyzer extends AbstractAnalyzer
     private function checkViaFileSystem(string $composerJsonPath): ?Issue
     {
         // Check if vendor directory exists first
-        $vendorPath = $this->getVendorPath($composerJsonPath);
+        $vendorPath = $this->vendorDirectory($this->readComposerJson($composerJsonPath) ?? []);
         if (! file_exists($vendorPath) || ! is_dir($vendorPath)) {
             // No vendor directory means no packages installed at all
             return null;
@@ -365,31 +368,6 @@ class DevDependencyAnalyzer extends AbstractAnalyzer
         }
 
         return $packages;
-    }
-
-    /**
-     * Resolve the vendor directory from composer.json's config.vendor-dir, defaulting to vendor/.
-     */
-    private function getVendorPath(string $composerJsonPath): string
-    {
-        $config = $this->readComposerJson($composerJsonPath)['config'] ?? null;
-        $vendorDir = is_array($config) ? ($config['vendor-dir'] ?? null) : null;
-
-        if (! is_string($vendorDir)) {
-            return $this->buildPath('vendor');
-        }
-
-        $vendorDir = rtrim(trim($vendorDir), '/\\');
-
-        if ($vendorDir === '') {
-            return $this->buildPath('vendor');
-        }
-
-        if (str_starts_with($vendorDir, '/') || str_starts_with($vendorDir, '\\') || preg_match('#^[A-Za-z]:[/\\\\]#', $vendorDir) === 1) {
-            return $vendorDir;
-        }
-
-        return $this->buildPath($vendorDir);
     }
 
     /**

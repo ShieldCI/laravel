@@ -109,6 +109,7 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         $this->assertCount(1, $issues);
         $this->assertEquals(Severity::High, $issues[0]->severity);
         $this->assertFalse($issues[0]->metadata['optimized']);
+        $this->assertSame('autoload_classmap.php', $issues[0]->metadata['detected_via']);
     }
 
     public function test_fails_when_plain_dump_classmap_holds_only_vendor_classes(): void
@@ -531,6 +532,7 @@ class AutoloaderOptimizationAnalyzerTest extends AnalyzerTestCase
         $this->assertCount(1, $issues);
         $this->assertEquals(Severity::Low, $issues[0]->severity);
         $this->assertTrue($issues[0]->metadata['optimized']);
+        $this->assertSame('autoload_real.php', $issues[0]->metadata['detected_via']);
     }
 
     public function test_passes_when_fully_optimized_with_authoritative(): void
@@ -1025,6 +1027,70 @@ PHP;
 
         $issues = $result->getIssues();
         $this->assertTrue($issues[0]->metadata['configured_via_scripts']);
+    }
+
+    /**
+     * @dataProvider scriptOptimizationProvider
+     */
+    #[DataProvider('scriptOptimizationProvider')]
+    public function test_reads_whether_a_composer_script_optimizes_the_autoloader(string $command, bool $expected): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'composer.json' => $this->composerJson(['scripts' => ['deploy' => $command]]),
+            ...$this->composerOutput('plain'),
+        ]);
+
+        config(['app.env' => 'production']);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $issues = $analyzer->analyze()->getIssues();
+
+        $this->assertCount(1, $issues);
+        $this->assertSame($expected, $issues[0]->metadata['configured_via_scripts']);
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function scriptOptimizationProvider(): array
+    {
+        return [
+            'composer install --no-dev -o' => ['composer install --no-dev -o', true],
+            'composer install --no-dev -a' => ['composer install --no-dev -a', true],
+            'composer install -no' => ['composer install -no', true],
+            'composer update -o' => ['composer update -o', true],
+            'composer require acme/billing -o' => ['composer require acme/billing -o', true],
+            'composer remove acme/billing -a' => ['composer remove acme/billing -a', true],
+            'composer require acme/billing --optimize-autoloader' => ['composer require acme/billing --optimize-autoloader', true],
+            'composer dump -o' => ['composer dump -o', true],
+            'composer dump --optimize' => ['composer dump --optimize', true],
+            'composer dumpautoload -o' => ['composer dumpautoload -o', true],
+            'composer dump-autoload -a' => ['composer dump-autoload -a', true],
+            '@composer dump -o' => ['@composer dump -o', true],
+            'php composer.phar install -o' => ['php composer.phar install -o', true],
+            '$(which composer) install -o' => ['$(which composer) install -o', true],
+            'npm ci && composer install -o && php artisan optimize' => ['npm ci && composer install -o && php artisan optimize', true],
+            'docker compose run --rm app composer install --no-dev -o' => ['docker compose run --rm app composer install --no-dev -o', true],
+            'ssh deploy@example.com "composer install --no-dev -o"' => ['ssh deploy@example.com "composer install --no-dev -o"', true],
+            '(cd backend && composer install -o)' => ['(cd backend && composer install -o)', true],
+            'composer install --no-dev' => ['composer install --no-dev', false],
+            'composer install --only-production' => ['composer install --only-production', false],
+            'composer install --apcu-autoloader' => ['composer install --apcu-autoloader', false],
+            'composer install --optimize' => ['composer install --optimize', false],
+            'composer dump-autoload --no-dev' => ['composer dump-autoload --no-dev', false],
+            'composer install -dapp' => ['composer install -dapp', false],
+            'composer validate -a' => ['composer validate -a', false],
+            'composer show -o' => ['composer show -o', false],
+            'composer install && curl -o build.zip https://example.com' => ['composer install && curl -o build.zip https://example.com', false],
+            'composer dump-autoload; ls -a' => ['composer dump-autoload; ls -a', false],
+            'composer dump-autoload | tee -a build.log' => ['composer dump-autoload | tee -a build.log', false],
+            'git commit -m "composer update deps" -a' => ['git commit -m "composer update deps" -a', false],
+            'npx concurrently "composer install --no-dev" "ls -a"' => ['npx concurrently "composer install --no-dev" "ls -a"', false],
+            'echo composer dump -o' => ['echo composer dump -o', false],
+            '# composer install -o' => ['# composer install -o', false],
+        ];
     }
 
     public function test_handles_mixed_slash_paths_in_classmap(): void

@@ -130,7 +130,7 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
                     'configured_optimize' => $configFlags['optimize'],
                     'configured_authoritative' => $configFlags['authoritative'],
                     'configured_via_scripts' => $scriptsRunOptimization,
-                    'detected_via' => 'composer.json',
+                    'detected_via' => 'autoload_classmap.php',
                 ]
             );
         }
@@ -153,7 +153,7 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
                     'configured_optimize' => $configFlags['optimize'],
                     'configured_authoritative' => $configFlags['authoritative'],
                     'configured_via_scripts' => $scriptsRunOptimization,
-                    'detected_via' => 'composer.json',
+                    'detected_via' => 'autoload_real.php',
                 ]
             );
         }
@@ -336,6 +336,11 @@ class AutoloaderOptimizationAnalyzer extends AbstractFileAnalyzer
                 if (preg_match('/^\s*(echo|#|\/\/|\/\*)/', $commandLower) ||
                     str_contains($commandLower, 'echo ')) {
                     continue;
+                }
+
+                // Check for the short flags (-o, -a) and the aliases of dump-autoload, within one command
+                if (preg_match('/composer[^;&|\n]*\s(?:(?:install|update|require|remove)|(?<dump>dump(?:-?autoload)?))(?=\s)[^;&|"\'\n]*\s(?:-[a-ce-z]*[oa][a-z]*|--classmap-authoritative|--(?(dump)optimize|optimize-autoloader))(?![\w=-])/', $commandLower) === 1) {
+                    return true;
                 }
 
                 // Check for composer dump-autoload with optimization flags

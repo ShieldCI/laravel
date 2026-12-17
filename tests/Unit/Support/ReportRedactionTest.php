@@ -398,6 +398,7 @@ class ReportRedactionTest extends TestCase
         $blade = 'resources/views/a.blade.php';
 
         return [
+            'comment naming a rule or a role' => ["// password: 'required'\n// login: 'admin1'"],
             'random token' => ['$token = Str::random(60);'],
             'hashed input' => ['$u->password = Hash::make($request->password);'],
             'config lookup' => ["\$secret = config('services.stripe.secret');"],
@@ -726,6 +727,10 @@ BLADE, $blade],
             'licence key' => ['Found A1B2C-3D4E5-F6G7H-8J9K0 here', 'A1B2C-3D4E5', 'Found *** here'],
             'url without a user' => ['Connects to redis://:opensesame@cache:6379', 'opensesame', 'Connects to redis://***:***@cache:6379'],
             'key cut short' => ['new StripeClient(sk_test_4eC39HqLy', '4eC39HqLy', 'new StripeClient(sk_test_***'],
+            'value on the line after its key' => ["password:\nhunter2go", 'hunter2go', "password:\n***"],
+            'padded token after a path' => ['Found v2/kJ83hdQ0zLm29XvbT5Rw== here', 'kJ83hdQ0zLm29XvbT5Rw', 'Found *** here'],
+            'path of generated tokens' => ['Found aB3dE5fG7hJ9kL2mQ/xY8zW6vU4tS2rQ0pZ here', 'xY8zW6vU4tS2rQ0pZ', 'Found *** here'],
+            'colour between two values' => ["password=hunter2go is \x1B[1mbold\x1B[0m and token=sunshine9 too", 'sunshine9', 'password=*** is bold and token=*** too'],
         ];
     }
 
@@ -750,6 +755,7 @@ BLADE, $blade],
     public static function textWithoutSecrets(): array
     {
         return [
+            'algorithm after a secret word' => ['The password is sha256 here'],
             'whitespace' => ["One\n\ttwo  three\r\nfour "],
             'colour codes' => ["\e[31mNot found\e[0m"],
             'code references' => ['Use $token = Str::random(60) or $user->password = Hash::make($request->password) instead.'],

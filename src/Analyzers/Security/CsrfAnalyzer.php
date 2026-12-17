@@ -44,6 +44,9 @@ use ShieldCI\Support\BootstrapRouteParser;
  *
  * @phpstan-type CsrfState array{group: bool, applied: list<string>, excluded: list<string|null>, api: bool, unread: bool}
  * @phpstan-type RouteLoad array{state: CsrfState, known: bool, proven: bool, once: bool, apiFile: bool}
+ * @phpstan-type GroupChanges array{entries: list<string|null>|null, line: int, replacements: array<string, list<string|null>>, replacementLines: array<string, int>, removals: array<string, int>, additions: list<string|null>, unreadable: bool, removalsUnknown: bool}
+ * @phpstan-type MiddlewareMaps array{aliases: array<string, list<string|null>>, groups: array<string, list<string|null>>}
+ * @phpstan-type MiddlewareCall Expr\MethodCall|Expr\StaticCall
  * @phpstan-type ActionMiddleware array{middleware: list<string|null>|null, excluded: list<string|null>|null, dropsRegistrar: bool}
  * @phpstan-type BladeLayers array{masked: string, opaque: string, escaped: string, literal: string, plain: string, directives: string, elsewhere: list<array{int, int, string|null, string|null}>}
  * @phpstan-type ComponentUsage array{offset: int, view: string, label: string, start: int, end: int|null, include?: true}
@@ -81,6 +84,37 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * @var array<int, string>
      */
     private const CSRF_MIDDLEWARE = ['VerifyCsrfToken', 'ValidateCsrfToken', 'PreventRequestForgery'];
+
+    /**
+     * Maps that register nothing: the api group Laravel always defines, here with the one entry
+     * it always holds.
+     *
+     * @var MiddlewareMaps
+     */
+    private const NO_MAPS = ['aliases' => [], 'groups' => ['api' => ['Illuminate\\Routing\\Middleware\\SubstituteBindings']]];
+
+    /**
+     * Stands among what an alias may name for whatever is registered under a name that cannot be
+     * read, which may be that alias.
+     */
+    private const UNNAMED = '?';
+
+    /**
+     * The configurator methods that change the group their first argument names, lowercased.
+     *
+     * @var list<string>
+     */
+    private const GROUP_METHODS = [
+        'group', 'appendtogroup', 'prependtogroup', 'removefromgroup', 'replaceingroup',
+        'insertbeforeingroup', 'insertafteringroup',
+    ];
+
+    /**
+     * The Kernel and router methods that set or drop every alias or group at once, lowercased.
+     *
+     * @var list<string>
+     */
+    private const NAME_SETTERS = ['setmiddlewarealiases', 'setmiddlewaregroups', 'flushmiddlewaregroups'];
 
     /**
      * The CSRF state of a chain that applies and excludes nothing.
@@ -199,11 +233,20 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * The CSRF middleware the web group holds, as modelled from app/Http/Kernel.php (see
      * kernelWebGroupCsrf()) or bootstrap/app.php, or null when it is not modelled: the
      * application has neither file, the Kernel's web group cannot be settled, withMiddleware()
-     * is not given a closure, or a group, append, remove or replace list cannot be read.
+     * is not given a closure, or a group, append, remove or replace list cannot be read. An
+     * alias or nested group is held as the classes it resolves to, which exclusions name.
      *
      * @var list<string>|null
      */
     private ?array $webGroupCsrf = null;
+
+    /**
+     * All CSRF middleware the web group may hold, which excluding 'web' removes, or null when
+     * that cannot be read.
+     *
+     * @var list<string>|null
+     */
+    private ?array $webGroupMayHold = null;
 
     /**
      * The CSRF middleware a bootstrap/app.php web group surely keeps when it is not modelled only
@@ -214,6 +257,31 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * @var list<string>|null
      */
     private ?array $webGroupCsrfKept = null;
+
+    /**
+     * The middleware aliases and groups bootstrap/app.php and the providers register: what is
+     * surely registered, with null for an alias that is not settled, then all that may be under
+     * a name that is read (see readMiddlewareMaps()). Neither holds any beside an
+     * app/Http/Kernel.php.
+     *
+     * @var array{MiddlewareMaps, MiddlewareMaps}
+     */
+    private array $bootstrapMaps = [self::NO_MAPS, self::NO_MAPS];
+
+    /**
+     * What each middleware name a route applies (0) or excludes (1) resolves to, for this run (see
+     * routeMiddleware()).
+     *
+     * @var array<int, array<string, list<string>>>
+     */
+    private array $routeNames = [];
+
+    /**
+     * Whether each middleware name is CSRF middleware, for this run (see namesCsrfMiddleware()).
+     *
+     * @var array<string, bool>
+     */
+    private array $csrfNames = [];
 
     /**
      * Whether the Kernel's global $middleware runs CSRF middleware, as read from a Kernel the
@@ -294,7 +362,11 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
     {
         $issues = [];
         $this->webGroupCsrf = null;
+        $this->webGroupMayHold = null;
         $this->webGroupCsrfKept = null;
+        $this->bootstrapMaps = [self::NO_MAPS, self::NO_MAPS];
+        $this->routeNames = [];
+        $this->csrfNames = [];
         $this->globalCsrf = false;
         $this->viewTokens = [];
         $this->viewContents = [];
@@ -2034,15 +2106,16 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
         [$routeMiddleware, $routeMiddlewareComplete] = $this->keyedEntries($defaults['routeMiddleware'] ?? $inherited);
 
         // Laravel 10 registers both alias properties, $middlewareAliases winning a shared key
-        $aliases = array_merge($routeMiddleware, $aliases);
+        $aliases = array_map($this->middlewareList(...), array_merge($routeMiddleware, $aliases));
+        $groups = array_map($this->middlewareList(...), $groups);
         $complete = $groupsComplete && $aliasesComplete && $routeMiddlewareComplete;
 
         $global = $defaults['middleware'] ?? $inherited;
-        $globalRuns = $global !== null ? $this->kernelListRunsCsrf($global, [], [], true) : null;
-        $globalEntries = $global !== null ? $this->kernelListEntries($global, [], [], true) : null;
+        $globalEntries = $global !== null ? $this->middlewareListEntries($this->middlewareList($global), [], [], true) : null;
+        $globalRuns = $globalEntries !== null ? $this->kernelEntriesRunCsrf($globalEntries) : null;
 
-        $webEntries = isset($groups['web']) || $groupsComplete
-            ? $this->kernelListEntries($groups['web'] ?? null, $groups, $aliases, $complete, ['web' => true])
+        $webEntries = array_key_exists('web', $groups) || $groupsComplete
+            ? $this->middlewareListEntries(array_key_exists('web', $groups) ? $groups['web'] : [], $groups, $aliases, $complete, ['web' => true])
             : null;
         $webRuns = $webEntries !== null ? $this->kernelEntriesRunCsrf($webEntries) : null;
 
@@ -2052,7 +2125,7 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
             $globalRunsCsrf = $this->kernelGlobalRunsCsrf($globalEntries);
             $this->globalCsrf = $globalRunsCsrf === true;
             // A literal 'web' key in a map that may hold more keys may be overridden by one of them
-            $this->webGroupCsrf = $globalRunsCsrf === false && $groupsComplete ? $this->kernelWebGroupCsrf($webEntries) : null;
+            $this->webGroupMayHold = $this->webGroupCsrf = $globalRunsCsrf === false && $groupsComplete ? $this->kernelWebGroupCsrf($webEntries) : null;
         }
 
         if ($globalRuns === true || $webRuns === true) {
@@ -2095,24 +2168,26 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Whether a Kernel middleware list runs CSRF middleware (see kernelListEntries()). Null when
-     * none does but an entry, or the list itself, cannot be settled.
+     * Whether a Kernel middleware list runs CSRF middleware (see middlewareListEntries()). Null
+     * when none does but an entry, or the list itself, cannot be settled.
      *
-     * @param  array<string, Expr>  $groups
-     * @param  array<string, Expr>  $aliases
+     * @param  list<string|null>|null  $list
+     * @param  array<string, list<string|null>|null>  $groups
+     * @param  array<string, list<string|null>|null>  $aliases
      * @param  bool  $complete  Whether $groups and $aliases hold every key the Kernel registers
      * @param  array<string, true>  $seen
      */
-    private function kernelListRunsCsrf(?Expr $list, array $groups, array $aliases, bool $complete, array $seen = []): ?bool
+    private function kernelListRunsCsrf(?array $list, array $groups, array $aliases, bool $complete, array $seen = []): ?bool
     {
-        $entries = $this->kernelListEntries($list, $groups, $aliases, $complete, $seen);
+        $entries = $this->middlewareListEntries($list, $groups, $aliases, $complete, $seen);
 
         return $entries !== null ? $this->kernelEntriesRunCsrf($entries) : null;
     }
 
     /**
-     * The middleware a Kernel list finally holds, resolved as Laravel resolves an entry: a group
-     * name comes first, then an alias, and only then a class name; a group is never followed back
+     * The middleware a group's list, as middlewareList() reads it from a Kernel or
+     * bootstrap/app.php, finally holds, resolved as Laravel resolves an entry: a group name
+     * comes first, then an alias, and only then a class name; a group is never followed back
      * into itself. Each entry is the class name with any :parameters, as an alias passes them on
      * to its target, except empty or '0' ones (see groupEntry()), or null when it cannot be
      * read, with whether the maps it was resolved against are complete, so that a name they lack
@@ -2120,38 +2195,39 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * so its target is read without the groups and aliases. Null when the list itself cannot be
      * read.
      *
-     * @param  array<string, Expr>  $groups
-     * @param  array<string, Expr>  $aliases
-     * @param  bool  $complete  Whether $groups and $aliases hold every key the Kernel registers
+     * @param  list<string|null>|null  $names
+     * @param  array<string, list<string|null>|null>  $groups
+     * @param  array<string, list<string|null>|null>  $aliases
+     * @param  bool  $complete  Whether $groups and $aliases hold every key the application registers
      * @param  array<string, true>  $seen
-     * @return list<array{string|null, bool}>|null
+     * @return ($names is null ? null : list<array{string|null, bool}>)
      */
-    private function kernelListEntries(?Expr $list, array $groups, array $aliases, bool $complete, array $seen = []): ?array
+    private function middlewareListEntries(?array $names, array $groups, array $aliases, bool $complete, array $seen = []): ?array
     {
-        $names = $this->middlewareList($list);
         if ($names === null) {
             return null;
         }
 
         $entries = [];
 
-        foreach ($names as $name) {
+        while ($names !== []) {
+            $name = array_shift($names);
             if ($name === null) {
                 $entries[] = [null, $complete];
 
                 continue;
             }
 
-            [$alias, $parameters] = array_pad(explode(':', $name, 2), 2, null);
-            $parameters = $parameters !== null && $parameters !== '' && $parameters !== '0' ? $parameters : null;
+            $parts = explode(':', $name, 2);
+            $alias = $parts[0];
+            $parameters = in_array($parts[1] ?? null, [null, '', '0'], true) ? null : $parts[1];
 
-            if (isset($groups[$name])) {
-                $nested = isset($seen[$name])
-                    ? []
-                    : $this->kernelListEntries($groups[$name], $groups, $aliases, $complete, $seen + [$name => true]);
-                array_push($entries, ...($nested ?? [[null, $complete]]));
-            } elseif (isset($aliases[$alias])) {
-                foreach ($this->kernelListEntries($aliases[$alias], [], [], true) ?? [[null, true]] as [$target]) {
+            if (array_key_exists($name, $groups)) {
+                // A group read once adds nothing when it is listed again
+                $names = isset($seen[$name]) ? $names : [...($groups[$name] ?? [null]), ...$names];
+                $seen[$name] = true;
+            } elseif (array_key_exists($alias, $aliases)) {
+                foreach ($this->middlewareListEntries($aliases[$alias], [], [], true) ?? [[null, true]] as [$target]) {
                     $entries[] = [$target !== null && $parameters !== null ? "{$target}:{$parameters}" : $target, true];
                 }
             } else {
@@ -2440,8 +2516,8 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
     /**
      * Whether an alias, or a group other than web, runs or may run CSRF middleware.
      *
-     * @param  array<string, Expr>  $groups
-     * @param  array<string, Expr>  $aliases
+     * @param  array<string, list<string|null>|null>  $groups
+     * @param  array<string, list<string|null>|null>  $aliases
      */
     private function kernelDefinesCsrfOutsideWebGroup(array $groups, array $aliases, bool $complete): bool
     {
@@ -2499,8 +2575,601 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
             }
         }
 
+        $this->readMiddlewareMaps($ast, $opaque);
         $this->checkBootstrapCsrfExceptions($calls, $file, $issues);
-        $this->checkWebGroupInBootstrap($calls, $file, $issues, $opaque);
+        // Each withMiddleware() call sets the web group anew, so the last one decides it
+        $configuring = $this->callsTo(['withmiddleware'], $ast);
+        $last = end($configuring);
+        $callback = $last !== false ? $this->callArgument($last, 0, 'callback') : null;
+        $sure = $callback instanceof Expr\Closure || $callback instanceof Expr\ArrowFunction ? $this->sureCalls($callback->getStmts()) : [];
+        $this->checkWebGroupInBootstrap($last !== false && count($configuring) > 1 ? $this->configuratorCalls($this->parser, $last->args) : $calls, $sure, $file, $issues, $opaque);
+    }
+
+    /**
+     * Read the middleware aliases and the groups other than web that bootstrap/app.php and the
+     * providers register into $bootstrapMaps: what is surely registered, and all that may be. A
+     * call that surely runs (see sureCalls()) sets what it names, and any other only adds to
+     * what the name may be. Laravel keeps the aliases of the last alias() call alone, so a name
+     * a later call lacks is no alias, which counts as the name itself. Of several
+     * withMiddleware() calls the last to register a name wins. What is registered under a name
+     * that cannot be read may change any name, so it leaves what it may change unsure, but it is
+     * never among what a name may be. A group comes before an alias, so no alias is sure beside
+     * a group whose name cannot be read.
+     *
+     * @param  array<Node>  $ast
+     * @param  bool  $opaque  Whether withMiddleware() is given something other than a closure
+     */
+    private function readMiddlewareMaps(array $ast, bool $opaque): void
+    {
+        $aliases = [];
+        $sureGroups = $possibleGroups = self::NO_MAPS['groups'];
+        // UNNAMED when a group whose name cannot be read is given anything
+        $anyGroup = [];
+        $uncertain = [];
+        foreach ($this->callsTo(['withmiddleware'], $ast) as $configuring) {
+            $callback = $this->callArgument($configuring, 0, 'callback');
+            if (! $callback instanceof Expr\Closure && ! $callback instanceof Expr\ArrowFunction) {
+                continue;
+            }
+
+            $body = $callback->getStmts();
+            $configurator = ($callback->params[0] ?? null)?->var;
+            // Anything but a named call on the configurator may hand it to code that registers, replaces or empties any name
+            $named = [];
+            foreach ($this->parser->findNodes($body, Node::class) as $node) {
+                $read = match (true) {
+                    $node instanceof Expr\MethodCall && $node->name instanceof Identifier, $node instanceof Node\ClosureUse => $node->var,
+                    $node instanceof Stmt\Return_ => $node->expr,
+                    default => null,
+                };
+                $named += $read !== null ? [spl_object_id($read) => true] : [];
+                $opaque = $opaque || ($node instanceof Expr\Variable && $configurator instanceof Expr\Variable
+                    && $node->name === $configurator->name && ! isset($named[spl_object_id($node)]));
+            }
+
+            $sure = $this->sureCalls($body);
+            $registered = [];
+            $replaced = [];
+            $renamed = false;
+            $calls = [];
+            $created = ['api' => true];
+            $given = false;
+            foreach ($this->callsTo(['alias', 'api', ...self::GROUP_METHODS], $body) as $call) {
+                if (! $call instanceof Expr\MethodCall || ! $this->chainStartsAtVariable($call)) {
+                    continue;
+                }
+                $surely = isset($sure[spl_object_id($call)]);
+                $method = $call->name instanceof Identifier ? $call->name->toLowerString() : '';
+
+                if ($method !== 'alias') {
+                    $name = $method === 'api' ? 'api' : $this->middlewareName($this->callArgument($call, 0, 'group'));
+                    if ($method === 'group' && $this->isRenumbered($name)) {
+                        continue;
+                    }
+                    // A call on a group whose name cannot be read may be on any group
+                    $calls[] = [$call, $surely && $name !== null, $name];
+                    // A replacement or insert in a group nothing defines does not create it
+                    if (in_array($method, ['replaceingroup', 'insertbeforeingroup', 'insertafteringroup'], true)) {
+                        continue;
+                    }
+                    if ($name !== null) {
+                        $created[$name] = $surely || ($created[$name] ?? false);
+                    } else {
+                        $given = true;
+                    }
+
+                    continue;
+                }
+
+                [$entries, $wild] = $this->aliasEntries($this->assignedArray($this->callArgument($call, 0, 'aliases'), $body));
+                $renamed = $wild || (! $surely && $renamed);
+                // What an alias() call before it in its own chain registers never stays
+                for ($inner = $call->var; $inner instanceof Expr\MethodCall; $inner = $inner->var) {
+                    $registered = $replaced[spl_object_id($inner)] ?? $registered;
+                }
+                $replaced[spl_object_id($call)] = $registered;
+                foreach ($surely ? [] : array_keys($registered + $entries) as $name) {
+                    $entries[$name] = array_values(array_unique([...($registered[$name] ?? [(string) $name]), ...($entries[$name] ?? [(string) $name])]));
+                }
+                $registered = $entries;
+            }
+            foreach ($aliases as $name => $targets) {
+                // An alias an earlier withMiddleware() registered stays where this one may not set it
+                $registered[$name] = in_array((string) $name, $registered[$name] ?? [(string) $name], true)
+                    ? [...($registered[$name] ?? []), ...$targets, ...($renamed ? [self::UNNAMED] : [])]
+                    : $registered[$name];
+            }
+            $aliases = $registered;
+
+            if ($given) {
+                $sureGroups = array_map(fn (): array => [null], $sureGroups);
+                $anyGroup = [self::UNNAMED];
+            }
+            foreach (array_diff_key($created, ['web' => true]) as $name => $surely) {
+                $on = array_values(array_filter($calls, fn (array $call): bool => $call[2] === null || $call[2] === (string) $name));
+                $sureGroups[$name] = $this->groupEntries((string) $name, $on, false);
+                $possibleGroups[$name] = $this->groupEntries((string) $name, array_values(array_filter($on, fn (array $call): bool => $call[2] !== null)), true);
+                $uncertain[$name] = ! $surely;
+            }
+        }
+
+        [$aliases, $edits] = $this->withProviderAliases($aliases);
+        $edits = $opaque ? [...$edits, [null, 'middlewaregroup', [null], false]] : $edits;
+        foreach ($edits as [$name, $method]) {
+            if ($name === null && $method !== 'removemiddlewarefromgroup' && $method !== 'flushmiddlewaregroups') {
+                $anyGroup = [self::UNNAMED];
+            }
+        }
+
+        $settled = [];
+        foreach ($aliases as $name => $targets) {
+            $targets = array_values(array_unique([...$targets, ...$anyGroup]));
+            $csrf = array_values(array_filter($targets, fn (?string $target): bool => $target !== null && $this->namesCsrfMiddleware($target)));
+            $settled[$name] = match (true) {
+                // Any one of several CSRF classes, which excluding one of them may remove (see excludedBy())
+                $csrf === $targets => [implode('|', $csrf)],
+                $csrf === [] => $targets,
+                default => [null],
+            };
+        }
+
+        $flushed = in_array('flushmiddlewaregroups', array_column($edits, 1), true);
+        foreach (array_keys($flushed ? $possibleGroups : array_filter($uncertain)) as $name) {
+            // Where the group is not created, or dropped, the name is still that of an alias
+            $possibleGroups[$name] = [...$possibleGroups[$name], ...($aliases[$name] ?? [])];
+        }
+        foreach ($edits as [$name, $method, $list, $surely]) {
+            $defines = $method === 'middlewaregroup';
+            $removes = $method === 'removemiddlewarefromgroup' || $method === 'flushmiddlewaregroups';
+            if ($name === null) {
+                $sureGroups = $defines || $removes ? array_map(fn (): array => [null], $sureGroups) : $sureGroups;
+
+                continue;
+            }
+            // The order the providers run in is not known, so one edit of several is not sure to come last
+            $surely = $surely && count(array_filter($edits, fn (array $edit): bool => $edit[0] === $name)) === 1;
+            // Only a definition or a push creates a group, and web's own entries are not read here
+            if ($name === 'web' ? ! $defines : ! isset($possibleGroups[$name]) && ! $defines && $method !== 'pushmiddlewaretogroup') {
+                continue;
+            }
+            $entries = $possibleGroups[$name] ?? $aliases[$name] ?? [$name];
+            $sureGroups[$name] = $defines || $removes ? [null] : $sureGroups[$name] ?? [null];
+            $possibleGroups[$name] = $this->withCall($surely, true, $entries, match (true) {
+                $defines => $list,
+                $removes => array_values(array_diff($entries, $list)),
+                default => [...$entries, ...$list],
+            });
+        }
+
+        $this->bootstrapMaps = [
+            ['aliases' => $settled, 'groups' => $sureGroups],
+            ['aliases' => $aliases, 'groups' => $possibleGroups],
+        ];
+    }
+
+    /**
+     * What a name resolves to, given what it surely and what it possibly resolves to: the first
+     * when it runs CSRF middleware, where 'web' counts as such, the second when it runs none,
+     * and otherwise null, not settled.
+     *
+     * @param  list<string|null>  $sure
+     * @param  list<string|null>  $possible
+     * @return list<string|null>
+     */
+    private function settled(array $sure, array $possible): array
+    {
+        return match (true) {
+            in_array('web', $sure, true) || $this->listHoldsCsrf($sure) => $sure,
+            ! in_array(null, $possible, true) && ! in_array('web', $possible, true) && ! $this->listHoldsCsrf($possible) => $possible,
+            default => [null],
+        };
+    }
+
+    /**
+     * The calls a function's body surely makes, by spl_object_id(): those of a chain that is a
+     * top-level statement, also one assigned or returned, until a statement that may return. A
+     * call nested anywhere else, such as in a branch, loop, try, callback or helper method, may
+     * run or not.
+     *
+     * @param  array<Node>  $statements
+     * @return array<int, true>
+     */
+    private function sureCalls(array $statements): array
+    {
+        $sure = [];
+        foreach ($statements as $statement) {
+            $chain = $statement instanceof Stmt\Expression || $statement instanceof Stmt\Return_ ? $statement->expr : null;
+            $chain = $chain instanceof Expr\Assign ? $chain->expr : $chain;
+            while ($chain instanceof Expr\MethodCall || $chain instanceof Expr\StaticCall) {
+                $sure[spl_object_id($chain)] = true;
+                $chain = $chain instanceof Expr\MethodCall ? $chain->var : null;
+            }
+
+            $inner = $this->parser->findNodes($this->parser->findNodes([$statement], Node\FunctionLike::class), Stmt\Return_::class);
+            foreach ($this->parser->findNodes([$statement], Stmt\Return_::class) as $return) {
+                if (! in_array($return, $inner, true)) {
+                    return $sure;
+                }
+            }
+        }
+
+        return $sure;
+    }
+
+    /**
+     * The calls to $methods, lowercased, in some nodes, in the order they run: a chain's calls
+     * run as written, while the AST nests the last one outermost.
+     *
+     * @param  list<string>  $methods
+     * @param  array<Node>  $nodes
+     * @return list<MiddlewareCall>
+     */
+    private function callsTo(array $methods, array $nodes): array
+    {
+        $calls = [];
+        foreach ($this->parser->findNodes($nodes, Expr\CallLike::class) as $call) {
+            if (($call instanceof Expr\MethodCall || $call instanceof Expr\StaticCall)
+                && $call->name instanceof Identifier && in_array($call->name->toLowerString(), $methods, true)) {
+                $calls[spl_object_id($call)] = $call;
+            }
+        }
+        usort($calls, fn (Expr\MethodCall|Expr\StaticCall $a, Expr\MethodCall|Expr\StaticCall $b): int => $a->name->getStartFilePos() <=> $b->name->getStartFilePos());
+
+        return $calls;
+    }
+
+    /**
+     * Add what the providers under app/Providers/, the route files and the rest of
+     * bootstrap/app.php register on the router or the Kernel, which they do after the
+     * configurator ran, to the classes each alias may name, among them UNNAMED for what
+     * a name that cannot be read is given. Gives those and each change to a group: its
+     * name, the method, lowercased, the entries it gives, and whether it surely runs. A call
+     * that sets or drops every name at once counts as one that defines, or removes from, a
+     * group of any name. Every register() runs before any boot(), in an order between providers
+     * that is not known, and a callback or another method that may run (see sourceScopes()) may
+     * run after both. As in externalLoads(), a provider is taken to be registered.
+     *
+     * @param  array<string, list<string|null>>  $aliases
+     * @return array{array<string, list<string|null>>, list<array{string|null, string, list<string|null>, bool}>}
+     */
+    private function withProviderAliases(array $aliases): array
+    {
+        $methods = ['aliasmiddleware', 'middlewaregroup', 'removemiddlewarefromgroup', 'pushmiddlewaretogroup', 'prependmiddlewaretogroup', 'appendmiddlewaretogroup', ...self::NAME_SETTERS];
+        $routeParser = new BootstrapRouteParser($this->getBasePath(), $this->parser);
+        $phases = ['register' => [], 'boot' => [], 'later' => []];
+
+        foreach ([...$routeParser->phpFilesUnder('app/Providers'), ...$routeParser->phpFilesUnder('routes'), $this->buildPath('bootstrap', 'app.php')] as $file) {
+            $source = strtolower(FileParser::readFile($file) ?? '');
+            if (array_filter($methods, fn (string $method): bool => str_contains($source, $method)) === []) {
+                continue;
+            }
+
+            $ast = $this->resolveNamesForMatching($this->parser->parseFile($file));
+            $scopes = $this->sourceScopes($file);
+            $placed = [];
+            foreach ($this->parser->findNodes($ast, Stmt\ClassMethod::class) as $method) {
+                $phase = $method instanceof Stmt\ClassMethod ? $method->name->toLowerString() : '';
+                if (! $method instanceof Stmt\ClassMethod || ! in_array($phase, ['register', 'boot'], true)) {
+                    continue;
+                }
+                $body = $method->stmts ?? [];
+                $sure = $this->sureCalls($body);
+                $inCallbacks = $this->callsTo($methods, $this->parser->findNodes($body, Node\FunctionLike::class));
+                foreach ($this->callsTo($methods, $body) as $call) {
+                    if (! in_array($call, $inCallbacks, true)) {
+                        $placed[spl_object_id($call)] = true;
+                        $phases[$phase][$file][] = [$call, isset($sure[spl_object_id($call)])];
+                    }
+                }
+            }
+            foreach ($this->callsTo($methods, $ast) as $call) {
+                if (! isset($placed[spl_object_id($call)]) && $this->scopeOf($call, $call, $scopes)[0]) {
+                    $phases['later'][$file][] = [$call, false];
+                }
+            }
+        }
+
+        $edits = [];
+        foreach ($phases as $files) {
+            $outcomes = [];
+            $wild = [];
+            foreach ($files as $calls) {
+                $registered = [];
+                foreach ($calls as [$call, $surely]) {
+                    $name = $this->middlewareName($this->callArgument($call, 0, 'name') ?? $this->callArgument($call, 0, 'group'));
+                    $target = $this->aliasTarget($this->callArgument($call, 1, 'class'));
+                    $method = $call->name instanceof Identifier ? $call->name->toLowerString() : '';
+
+                    if (in_array($method, self::NAME_SETTERS, true)) {
+                        // Dropping every group adds nothing to any
+                        $edits[] = [null, $method === 'flushmiddlewaregroups' ? $method : 'middlewaregroup', [null], false];
+                    } elseif ($method !== 'aliasmiddleware') {
+                        $edits[] = [$name, $method, $this->middlewareList($this->callArgument($call, 1, 'middleware')) ?? [null], $surely];
+                    } elseif ($name === null) {
+                        $wild[] = self::UNNAMED;
+                    } else {
+                        $registered[$name] = $surely ? [$target] : [...($registered[$name] ?? $aliases[$name] ?? [$name]), $target];
+                    }
+                }
+                foreach ($registered as $name => $targets) {
+                    $outcomes[$name] = [...($outcomes[$name] ?? []), ...$targets];
+                }
+            }
+            $aliases = array_map(fn (array $targets): array => [...$targets, ...$wild], $outcomes + $aliases);
+        }
+
+        return [$aliases, $edits];
+    }
+
+    /**
+     * The literal array a variable holds when a function's body assigns it one and mentions it
+     * nowhere else but where it is read, or the expression itself.
+     *
+     * @param  array<Node>  $body
+     */
+    private function assignedArray(?Expr $value, array $body): ?Expr
+    {
+        if (! $value instanceof Expr\Variable) {
+            return $value;
+        }
+
+        $mentions = array_filter($this->parser->findNodes($body, Expr\Variable::class), fn (Node $node): bool => $node instanceof Expr\Variable && $node->name === $value->name);
+        foreach ($this->parser->findNodes($body, Expr\Assign::class) as $assign) {
+            if (count($mentions) === 2 && $assign instanceof Expr\Assign && in_array($assign->var, $mentions, true) && $assign->expr instanceof Expr\Array_) {
+                return $assign->expr;
+            }
+        }
+
+        return $value;
+    }
+
+    /**
+     * The aliases an alias() argument registers, each with the classes it may name, and whether
+     * it registers any under a name that cannot be read, as an unpacked item or an argument that
+     * is not an array does. Such an item may override one before it, not one after it.
+     *
+     * @return array{array<string, list<string|null>>, bool}
+     */
+    private function aliasEntries(?Expr $argument): array
+    {
+        if (! $argument instanceof Expr\Array_) {
+            return [[], true];
+        }
+
+        $aliases = [];
+        $unnamed = false;
+
+        foreach ($argument->items as $item) {
+            if (! $item instanceof ArrayItem || ($item->key === null && ! $item->unpack)) {
+                continue;
+            }
+
+            $name = $item->unpack ? null : $this->middlewareName($item->key);
+            $target = $item->unpack ? null : $this->aliasTarget($item->value);
+
+            if ($name !== null && ! $this->isRenumbered($name)) {
+                $aliases[$name] = [$target];
+            } elseif ($name === null) {
+                $unnamed = true;
+                $aliases = array_map(fn (array $targets): array => [...$targets, self::UNNAMED], $aliases);
+            }
+        }
+
+        return [$aliases, $unnamed];
+    }
+
+    /**
+     * Whether a name is a whole number, which Middleware::getMiddlewareAliases() and
+     * getMiddlewareGroups() renumber as they merge what alias() and group() register, so nothing
+     * is registered under it.
+     */
+    private function isRenumbered(?string $name): bool
+    {
+        return $name !== null && (string) (int) $name === $name;
+    }
+
+    /**
+     * The class an alias names, or null when it cannot be read. Laravel follows an alias to a
+     * class only, so one that names the web or api group names a class of that name.
+     */
+    private function aliasTarget(?Expr $value): ?string
+    {
+        $target = $this->middlewareName($value);
+
+        return in_array($target, ['web', 'api'], true) ? '\\'.$target : $target;
+    }
+
+    /**
+     * The entries a group other than web surely ends up with, as written, or all it may end up
+     * with, from the calls that change it (see groupChanges()).
+     *
+     * @param  list<array{Expr\MethodCall, bool, string|null}>  $calls
+     * @return list<string|null>
+     */
+    private function groupEntries(string $name, array $calls, bool $possible): array
+    {
+        $changes = $this->groupChanges($calls, $possible);
+        $kept = array_diff($this->replacedEntries($changes['entries'] ?? self::NO_MAPS['groups'][$name] ?? [], $changes['replacements']), array_keys($changes['removals']));
+
+        return [...($possible || ! ($changes['unreadable'] || $changes['removalsUnknown']) ? $kept : []), ...$changes['additions']];
+    }
+
+    /**
+     * What the configurator calls on one group do to it, in the order they run. Mirrors the
+     * Middleware class: the last group() list wins, each replacement of an entry replaces the
+     * one before, and insertBeforeInGroup() and insertAfterInGroup() are a replacement of the
+     * entry they name by itself, or by what already replaces it, and the inserted middleware. So
+     * an insert beside an entry the group does not hold adds nothing. A call that may not run
+     * leaves only what the group holds with and without it, or with $possible all of both.
+     *
+     * 'entries' and 'line' are those of the last group() call, null and 0 without one. A list
+     * that cannot be read is one null entry. 'unreadable' tells whether a removal list, or the
+     * entry a replacement names, cannot be read, and 'removalsUnknown' whether an
+     * entry of a removal list cannot.
+     *
+     * @param  list<array{Expr\MethodCall, bool, string|null}>  $calls  Each with whether it surely runs
+     * @return GroupChanges
+     */
+    private function groupChanges(array $calls, bool $possible = false): array
+    {
+        $changes = ['entries' => null, 'line' => 0, 'replacements' => [], 'replacementLines' => [], 'removals' => [], 'additions' => [], 'unreadable' => false, 'removalsUnknown' => false];
+
+        foreach ($calls as [$call, $surely]) {
+            $method = $call->name instanceof Identifier ? $call->name->toLowerString() : '';
+            $line = $call->name->getStartLine();
+            $modifies = $method === 'web' || $method === 'api';
+            $list = fn (int $position, string $name): ?array => $this->middlewareList($this->callArgument($call, $position, $name));
+            $removing = [];
+            $adding = [];
+            $replacing = [];
+
+            if ($modifies) {
+                $adding = [...($list(0, 'append') ?? [null]), ...($list(1, 'prepend') ?? [null])];
+                $removing = $list(2, 'remove');
+
+                $replace = $this->callArgument($call, 3, 'replace');
+                $changes['unreadable'] = $changes['unreadable'] || ($replace !== null && ! $replace instanceof Expr\Array_);
+                foreach ($replace instanceof Expr\Array_ ? $replace->items : [] as $item) {
+                    $replacing[] = $item instanceof ArrayItem && ! $item->unpack
+                        ? [$item->key !== null ? $this->middlewareName($item->key) : null, $this->middlewareList($item->value) ?? [null]]
+                        : [null, [null]];
+                }
+            } elseif ($method === 'group') {
+                $changes['entries'] = $this->withCall($surely, $possible, $changes['entries'] ?? [], $list(1, 'middleware') ?? [null]);
+                $changes['line'] = $line;
+            } elseif ($method === 'appendtogroup' || $method === 'prependtogroup') {
+                $adding = $list(1, 'middleware') ?? [null];
+            } elseif ($method === 'removefromgroup') {
+                $removing = $list(1, 'middleware');
+            } else {
+                $search = $this->middlewareName($this->callArgument($call, 1, 'search'));
+                $middleware = $list(2, $method === 'replaceingroup' ? 'replace' : 'middleware') ?? [null];
+                $current = $search !== null ? $changes['replacements'][$search] ?? [$search] : [];
+                $replacing[] = [$search, match ($method) {
+                    'insertbeforeingroup' => [...$middleware, ...$current],
+                    'insertafteringroup' => [...$current, ...$middleware],
+                    default => $middleware,
+                }];
+            }
+
+            foreach ($replacing as [$search, $middleware]) {
+                if ($search !== null) {
+                    $changes['replacements'][$search] = $this->withCall($surely, $possible, $changes['replacements'][$search] ?? [$search], $middleware);
+                    $changes['replacementLines'][$search] = $line;
+                } else {
+                    // It may reach the group or not, so it only counts among what the group may hold
+                    $changes['unreadable'] = $changes['unreadable'] || ! str_starts_with($method, 'insert');
+                    $adding = [...$adding, ...($possible ? $middleware : [])];
+                }
+            }
+
+            $changes['additions'] = $this->withCall($surely, $possible, $changes['additions'], [...$changes['additions'], ...$adding]);
+            $changes['unreadable'] = $changes['unreadable'] || $removing === null;
+            foreach ($surely || ! $possible ? $removing ?? [] : [] as $name) {
+                if ($name === null) {
+                    $changes['removalsUnknown'] = true;
+                } else {
+                    $changes['removals'][$name] ??= $line;
+                }
+            }
+        }
+
+        return $changes;
+    }
+
+    /**
+     * What a list holds after a call that changes it (see groupChanges()).
+     *
+     * @param  list<string|null>  $before
+     * @param  list<string|null>  $after
+     * @return list<string|null>
+     */
+    private function withCall(bool $surely, bool $possible, array $before, array $after): array
+    {
+        return match (true) {
+            $surely => $after,
+            $possible => array_values(array_unique([...$before, ...$after])),
+            default => array_values(array_intersect($before, $after)),
+        };
+    }
+
+    /**
+     * A group's entries with each replaced one swapped for its replacements, in one pass.
+     *
+     * @param  list<string|null>  $entries
+     * @param  array<string, list<string|null>>  $replacements
+     * @return list<string|null>
+     */
+    private function replacedEntries(array $entries, array $replacements): array
+    {
+        $replaced = [];
+        foreach ($entries as $entry) {
+            array_push($replaced, ...($entry !== null ? $replacements[$entry] ?? [$entry] : [null]));
+        }
+
+        return $replaced;
+    }
+
+    /**
+     * The middleware entries of a bootstrap/app.php web group resolve to, through the groups and
+     * aliases registered (see middlewareListEntries()): class names with any :parameters, or
+     * null for one that is not settled, as some outcome may make it CSRF middleware and another
+     * not (see settled()). The entries as written when a provider defines the web group itself.
+     *
+     * @param  list<string|null>  $names
+     * @return list<string|null>
+     */
+    private function webGroupEntries(array $names): array
+    {
+        $resolved = [];
+        foreach ($names as $name) {
+            array_push($resolved, ...$this->settled(...$this->webGroupOutcomes([$name])));
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * What web group entries resolve to in each outcome of $bootstrapMaps.
+     *
+     * @param  list<string|null>  $names
+     * @return array{list<string|null>, list<string|null>}
+     */
+    private function webGroupOutcomes(array $names): array
+    {
+        $outcome = fn (array $maps): array => isset($maps['groups']['web']) ? $names : $this->resolvedNames($names, ['aliases' => $maps['aliases'], 'groups' => $maps['groups'] + ['web' => []]]);
+
+        return [$outcome($this->bootstrapMaps[0]), $outcome($this->bootstrapMaps[1])];
+    }
+
+    /**
+     * What a group's entries resolve to in one outcome (see middlewareListEntries()), with null
+     * for one that cannot be read. A name not registered in sight stands for itself.
+     *
+     * @param  list<string|null>  $names
+     * @param  MiddlewareMaps  $maps
+     * @return list<string|null>
+     */
+    private function resolvedNames(array $names, array $maps): array
+    {
+        return array_map(fn (array $entry): ?string => $entry[0], $this->middlewareListEntries($names, $maps['groups'], $maps['aliases'], true));
+    }
+
+    /**
+     * The CSRF middleware name a web group entry is reported by: that of the first CSRF
+     * middleware it resolves to (see webGroupEntries() and csrfMiddlewareNamed()), or null when
+     * it resolves to none.
+     */
+    private function webGroupEntryCsrfName(string $entry): ?string
+    {
+        foreach ($this->webGroupEntries([$entry]) as $name) {
+            $named = $name !== null ? $this->csrfMiddlewareNamed($name) : null;
+            if ($named !== null) {
+                return $named;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -2579,165 +3248,149 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * then replacements apply, then removals, then prepends and appends. Replacements and
      * removals match the exact class string in the group, so naming a class the group does not
      * hold, such as ValidateCsrfToken on Laravel 13 where the default group lists
-     * PreventRequestForgery, changes nothing. CSRF middleware added back by a prepend or append
-     * keeps the group protected.
+     * PreventRequestForgery, changes nothing. An insert beside an entry is a replacement that
+     * keeps it (see groupChanges()). CSRF middleware added back by a prepend or append
+     * keeps the group protected. Aliases and nested groups resolve only when the finished group
+     * runs, so an entry is matched as written and then judged by what it resolves to (see
+     * webGroupEntries()): removing the class leaves an alias of it in place, and removing the
+     * alias takes its check away.
      *
      * @param  list<Expr\MethodCall>  $calls
+     * @param  array<int, true>  $sure  The calls that surely run (see sureCalls())
      * @param  array<int, Issue>  &$issues
      * @param  bool  $opaque  Whether withMiddleware() is given something other than a closure
      */
-    private function checkWebGroupInBootstrap(array $calls, string $file, array &$issues, bool $opaque): void
+    private function checkWebGroupInBootstrap(array $calls, array $sure, string $file, array &$issues, bool $opaque): void
     {
-        /** @var array{entries: list<string|null>, line: int}|null $group */
-        $group = null;
-        /** @var array<string, array{0: string|null, 1: int}> $replacements */
-        $replacements = [];
-        /** @var array<string, int> $removals */
-        $removals = [];
-        /** @var list<string|null> $additions */
-        $additions = [];
-        // A removal or replacement that cannot be read leaves the group unknown, and so does a
-        // withMiddleware() not given a closure, whose calls are not read at all; an append or
-        // prepend that cannot be read only adds entries, so the ones the group keeps stay known
-        $unreadable = $opaque;
-        $additionsUnreadable = false;
-        $removalsUnknown = false;
+        $webCalls = [];
+        $mayCalls = [];
+        foreach ($this->callsTo(['web', ...self::GROUP_METHODS], $calls) as $call) {
+            $method = $call->name instanceof Identifier ? $call->name->toLowerString() : '';
 
-        foreach ($calls as $call) {
-            if (! $call->name instanceof Identifier) {
-                continue;
-            }
-
-            $line = $call->name->getStartLine();
-            $method = $call->name->toLowerString();
-            $removing = [];
-
-            if ($method === 'web') {
-                $lists = [
-                    $this->middlewareList($this->callArgument($call, 2, 'remove')),
-                    $this->middlewareList($this->callArgument($call, 0, 'append')),
-                    $this->middlewareList($this->callArgument($call, 1, 'prepend')),
-                ];
-                $unreadable = $unreadable || $lists[0] === null;
-                $additionsUnreadable = $additionsUnreadable || $lists[1] === null || $lists[2] === null;
-                $removing = $lists[0] ?? [];
-                $additions = array_merge($additions, $lists[1] ?? [], $lists[2] ?? []);
-
-                $replace = $this->callArgument($call, 3, 'replace');
-                $unreadable = $unreadable || ($replace !== null && ! $replace instanceof Expr\Array_);
-                foreach ($replace instanceof Expr\Array_ ? $replace->items : [] as $item) {
-                    $search = $item instanceof ArrayItem && $item->key !== null ? $this->middlewareName($item->key) : null;
-
-                    if ($item instanceof ArrayItem && $search !== null) {
-                        $replacements[$search] = [$this->middlewareName($item->value), $line];
-                    } else {
-                        $unreadable = true;
-                    }
-                }
-            } elseif ($this->isWebGroupName($this->callArgument($call, 0, 'group'))) {
-                $middleware = $this->middlewareList($this->callArgument($call, 1, 'middleware'));
-
-                switch ($method) {
-                    case 'group':
-                        // The last group() call wins; a list that cannot be read holds unknown entries
-                        $group = ['entries' => $middleware ?? [null], 'line' => $line];
-                        break;
-
-                    case 'appendtogroup':
-                    case 'prependtogroup':
-                        $additionsUnreadable = $additionsUnreadable || $middleware === null;
-                        $additions = array_merge($additions, $middleware ?? []);
-                        break;
-
-                    case 'removefromgroup':
-                        $unreadable = $unreadable || $middleware === null;
-                        $removing = $middleware ?? [];
-                        break;
-
-                    case 'replaceingroup':
-                        $search = $this->middlewareName($this->callArgument($call, 1, 'search'));
-
-                        if ($search !== null) {
-                            $replacements[$search] = [$this->middlewareName($this->callArgument($call, 2, 'replace')), $line];
-                        } else {
-                            $unreadable = true;
-                        }
-                        break;
-                }
-            }
-
-            $removalsUnknown = $removalsUnknown || in_array(null, $removing, true);
-            foreach ($removing as $name) {
-                if ($name !== null && ! isset($removals[$name])) {
-                    $removals[$name] = $line;
-                }
+            if ($call instanceof Expr\MethodCall && $this->chainStartsAtVariable($call) && ($method === 'web' || $this->isWebGroupName($this->callArgument($call, 0, 'group')))) {
+                $webCalls[] = [$call, true, 'web'];
+                $mayCalls[] = [$call, isset($sure[spl_object_id($call)]), 'web'];
             }
         }
 
+        $changes = $this->groupChanges($webCalls);
+        ['replacements' => $replacements, 'removals' => $removals, 'additions' => $additions, 'removalsUnknown' => $removalsUnknown] = $changes;
+        // A removal or replacement that cannot be read leaves the group unknown, and so does a
+        // withMiddleware() not given a closure, whose calls are not read at all; an append
+        // or prepend that cannot be read only adds entries, so the ones the group keeps stay known
+        $unreadable = $opaque || $changes['unreadable'];
+
         $found = [];
-        $entries = $group['entries'] ?? [$this->defaultWebCsrfMiddleware()];
+        $entries = $changes['entries'] ?? $this->defaultWebGroup();
         // An entry that cannot be read may be CSRF middleware, so a CSRF name may match it
         $unknown = in_array(null, $entries, true);
+        // Replacements apply in one pass over the group, before removals, which take exact names
+        $replaced = $this->replacedEntries($entries, $replacements);
+        $kept = array_values(array_diff($replaced, array_keys($removals)));
 
-        if ($group !== null && ! $unknown && ! $this->listHoldsCsrf($entries)) {
+        // An entry the group ends up with that is not settled, such as a possible alias, may be CSRF middleware too
+        if ($changes['entries'] !== null && ! $unknown && ! in_array(null, $this->webGroupEntries($kept), true)
+            && ! $this->listHoldsCsrf($this->webGroupEntries($entries))) {
             $found[] = $this->createIssueWithSnippet(
                 message: 'web middleware group redefined without CSRF middleware',
                 filePath: $file,
-                lineNumber: $group['line'],
+                lineNumber: $changes['line'],
                 severity: Severity::High,
                 recommendation: 'Include PreventRequestForgery (ValidateCsrfToken before Laravel 13) in the web group passed to group(). Without it, every web route accepts forged requests.',
                 metadata: [
                     'file' => 'bootstrap/app.php',
                     'laravel_version' => '11+',
                     'status' => 'missing_from_web',
-                    'line' => $group['line'],
+                    'line' => $changes['line'],
                     'severity_reason' => 'High rather than Critical because a CSRF subclass whose parents cannot be read, such as a vendor class, is not recognised',
                 ]
             );
         }
 
-        foreach ($replacements as $search => [$replacement, $line]) {
-            $replaced = $this->csrfMiddlewareNamed($search);
+        foreach ($replacements as $search => $replacement) {
+            $search = (string) $search;
+            $name = $this->webGroupEntryCsrfName($search);
+            $resolved = $this->webGroupEntries($replacement);
 
-            // Swapping in an application subclass such as App\Http\Middleware\VerifyCsrfToken keeps protection
-            if ($replaced === null
-                || (! $unknown && ! in_array($search, $entries, true))
-                || ($replacement !== null && $this->listHoldsCsrf([$replacement]))) {
+            // Swapping in an application subclass such as App\Http\Middleware\VerifyCsrfToken keeps
+            // protection, and so does a list that holds the class itself
+            if ($name === null
+                || (! in_array($search, $entries, true) && ! ($unknown && $this->namesCsrfMiddleware($search)))
+                || $this->listHoldsCsrf($resolved)) {
                 continue;
             }
 
-            $found[] = $this->webGroupReplacementIssue($replaced, $replacement, $file, $line);
+            $found[] = $this->webGroupReplacementIssue($name, in_array(null, $resolved, true) ? null : implode(', ', $replacement), $file, $changes['replacementLines'][$search]);
         }
 
-        // Replacements apply in one pass over the group, before removals
-        foreach ($entries as $index => $entry) {
-            if ($entry !== null && isset($replacements[$entry])) {
-                $entries[$index] = $replacements[$entry][0];
-            }
-        }
-
-        $unknown = in_array(null, $entries, true);
-
-        // The group the routes run with: removals take exact names, then prepends and appends join
-        $final = [...array_diff($entries, array_keys($removals)), ...$additions];
+        // The group the routes run with: prepends and appends join after the removals
+        $final = [...$kept, ...$additions];
+        $resolved = $this->webGroupEntries($final);
         $csrfIn = fn (array $names): array => array_values(array_map($this->groupEntry(...), array_filter($names, fn (?string $name): bool => $name !== null && $this->namesCsrfMiddleware($name))));
-        $this->webGroupCsrf = $unreadable || $additionsUnreadable || in_array(null, $final, true) ? null : $csrfIn($final);
-        $this->webGroupCsrfKept = $this->webGroupCsrf === null && ! $unreadable && ! $removalsUnknown && ! $unknown ? $csrfIn($final) : null;
+        // What the group may hold when a call that may not run does not
+        $may = $this->groupChanges($mayCalls, true);
+        // Middleware put beside an entry that cannot be read may be in the group too
+        $beside = $this->webGroupEntries(array_values(array_diff($may['additions'], $additions)));
+        $this->webGroupCsrf = $unreadable || in_array(null, [...$final, ...$beside], true) || $this->listHoldsCsrf($beside)
+            ? null
+            : $this->modelledWebGroupCsrf($csrfIn, $final);
+        // An entry that a replacement or removal takes out stays only where that call may not run
+        $possible = $this->webGroupOutcomes([...array_diff($this->replacedEntries($may['entries'] ?? $entries, $may['replacements']), array_keys($may['removals'])), ...$final])[1];
+        $this->webGroupMayHold = $this->webGroupCsrf === null || in_array(null, $possible, true) ? null : $csrfIn($possible);
+        $this->webGroupCsrfKept = $this->webGroupCsrf === null && ! $unreadable && ! $removalsUnknown && ! $unknown ? $csrfIn($resolved) : null;
 
         foreach ($removals as $name => $line) {
-            $removed = $this->csrfMiddlewareNamed($name);
+            $name = (string) $name;
+            $removed = $this->webGroupEntryCsrfName($name);
 
-            if ($removed !== null && ($unknown || in_array($name, $entries, true))) {
+            if ($removed !== null && (in_array($name, $replaced, true) || (in_array(null, $replaced, true) && $this->namesCsrfMiddleware($name)))) {
                 $found[] = $this->webGroupRemovalIssue($removed, $file, $line);
             }
         }
 
-        // Prepends and appends run last, so CSRF middleware added there protects the group
-        if ($this->listHoldsCsrf($additions)) {
+        // Prepends and appends run last, so CSRF middleware added there protects the group, and
+        // so does an entry no removal or replacement takes out, when every one of them is read
+        if ($this->listHoldsCsrf($this->webGroupEntries($additions))
+            || (! $unreadable && ! $removalsUnknown && $this->listHoldsCsrf($resolved))) {
             return;
         }
 
         array_push($issues, ...$found);
+    }
+
+    /**
+     * The CSRF middleware a readable web group holds, all of which an exclusion has to remove:
+     * what it surely holds, or, when that is none, all it may hold, unless part of that cannot
+     * be read, as removing what is known then proves nothing. Beside an entry that is not
+     * settled, whose check may stay, only a class written in the group itself is surely held.
+     *
+     * @param  callable(list<string|null>): list<string>  $csrfIn
+     * @param  list<string|null>  $final  The finished group as written
+     * @return list<string>
+     */
+    private function modelledWebGroupCsrf(callable $csrfIn, array $final): array
+    {
+        [$sure, $possible] = $this->webGroupOutcomes($final);
+
+        return $csrfIn(in_array(null, $sure, true) ? $final : $sure) ?: (in_array(null, $possible, true) ? [] : $csrfIn($possible));
+    }
+
+    /**
+     * The entries of the default web group, as Middleware::getMiddlewareGroups() lists them, but
+     * for the 'auth.session' authenticateSessions() adds.
+     *
+     * @return list<string>
+     */
+    private function defaultWebGroup(): array
+    {
+        return [
+            'Illuminate\\Cookie\\Middleware\\EncryptCookies',
+            'Illuminate\\Cookie\\Middleware\\AddQueuedCookiesToResponse',
+            'Illuminate\\Session\\Middleware\\StartSession',
+            'Illuminate\\View\\Middleware\\ShareErrorsFromSession',
+            $this->defaultWebCsrfMiddleware(),
+            'Illuminate\\Routing\\Middleware\\SubstituteBindings',
+        ];
     }
 
     /**
@@ -2821,7 +3474,7 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      */
     private function namesCsrfMiddleware(string $name): bool
     {
-        return $this->csrfMiddlewareIn($name) !== null || $this->csrfChain(explode(':', $name, 2)[0]) === 'framework';
+        return $this->csrfNames[$name] ??= $this->csrfMiddlewareIn($name) !== null || $this->csrfChain(explode('|', explode(':', $name, 2)[0])[0]) === 'framework';
     }
 
     /**
@@ -3727,10 +4380,10 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
         if (in_array('web', $names, true)) {
             // With the group not settled, any CSRF class is assumed to be in it, as namesStripCsrf()
             // assumes before Laravel 13; on 13 every CSRF class extends PreventRequestForgery anyway
-            if ($this->webGroupCsrf === null) {
+            if ($this->webGroupMayHold === null) {
                 return false;
             }
-            $names = [...$names, ...$this->webGroupCsrf];
+            $names = [...$names, ...$this->webGroupMayHold];
         }
         foreach ($applied as $class) {
             if (! $this->excludedBy($class, $names)) {
@@ -4245,7 +4898,8 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
 
     /**
      * The CSRF state of a middleware list and an excluded list: whether the list names 'web',
-     * the CSRF classes it applies itself, what is excluded, and whether the list names 'api'.
+     * the CSRF classes it applies itself, what is excluded, and whether the list names 'api',
+     * each name read as what it resolves to (see routeMiddleware()).
      *
      * @param  list<string|null>  $middleware
      * @param  list<string|null>  $excluded
@@ -4253,6 +4907,9 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      */
     private function csrfState(array $middleware, array $excluded): array
     {
+        $middleware = $this->routeMiddleware($middleware);
+        $excluded = $this->routeMiddleware($excluded, true);
+
         return [
             'group' => in_array('web', $middleware, true),
             'applied' => array_values(array_filter($middleware, fn (?string $name): bool => $name !== null && $this->namesCsrfMiddleware($name))),
@@ -4260,6 +4917,56 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
             'api' => in_array('api', $middleware, true),
             'unread' => in_array(null, $middleware, true) || in_array(null, $excluded, true),
         ];
+    }
+
+    /**
+     * The names a route applies or excludes, with each group and alias bootstrap/app.php and the
+     * providers register read as the middleware it resolves to, as
+     * MiddlewareNameResolver::resolve() does for both lists: a group first, then an alias, whose
+     * :parameters pass on to its class. 'web' stays a name, which csrfState() reads, also inside
+     * another group. 'api' does so only where it is written itself: a group that holds it may run
+     * beside a session, which makes its routes no stateless ones. A name that is not settled (see
+     * settled()) stays as written, and an excluded one removes all its readable registrations
+     * may hold.
+     *
+     * @param  list<string|null>  $names
+     * @return list<string|null>
+     */
+    private function routeMiddleware(array $names, bool $excluding = false): array
+    {
+        $resolved = [];
+        foreach ($names as $name) {
+            array_push($resolved, ...($name !== null ? $this->routeNames[(int) $excluding][$name] ??= $this->routeName($name, $excluding) : [null]));
+        }
+
+        return $resolved;
+    }
+
+    /**
+     * What one name a route applies or excludes resolves to (see routeMiddleware()).
+     *
+     * @return list<string>
+     */
+    private function routeName(string $name, bool $excluding): array
+    {
+        if (in_array($name, ['web', 'api'], true)) {
+            return [$name];
+        }
+
+        $parts = explode(':', $name, 2);
+        $parameters = isset($parts[1]) ? ":{$parts[1]}" : '';
+        $outcomes = [];
+        foreach ($this->bootstrapMaps as $maps) {
+            unset($maps['aliases']['web'], $maps['groups']['web']);
+            $outcomes[] = isset($maps['groups'][$name])
+                ? $this->resolvedNames([$name], $maps)
+                : array_map(fn (?string $class): ?string => $class !== null ? $class.$parameters : null, $maps['aliases'][$parts[0]] ?? [$parts[0]]);
+        }
+        [$sure, $possible] = $outcomes;
+        $settled = $this->settled($sure, $possible);
+        $names = array_values(array_filter($excluding ? [$name, ...$possible] : $settled, is_string(...)));
+
+        return $settled === [null] && ! $excluding ? [$name] : $names;
     }
 
     /**
@@ -4609,20 +5316,25 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * decides: the entry equals an excluded name as written, so '\App\X' and App\X::class
      * differ, or it is a subclass of one, which ReflectionClass::isSubclassOf() settles in any
      * letter case and whether or not the name has a leading backslash. A class is not a subclass
-     * of itself, so only the exact string removes the entry itself.
+     * of itself, so only the exact string removes the entry itself. An entry that may be any of
+     * several classes, 'A|B' (see readMiddlewareMaps()), is dropped when one of them is.
      *
      * @param  list<string>  $excluded
      */
     private function excludedBy(string $entry, array $excluded): bool
     {
-        if (in_array($entry, $excluded, true)) {
-            return true;
+        $classes = explode(':', $entry, 2)[0];
+        foreach (explode('|', $classes) as $class) {
+            $class .= substr($entry, strlen($classes));
+            // isSubclassOf() matches class names case-insensitively
+            $parents = array_map(strtolower(...), array_slice($this->csrfAncestors($class), 1));
+            if (in_array($class, $excluded, true)
+                || array_intersect($parents, array_map(fn (string $name): string => strtolower(ltrim($name, '\\')), $excluded)) !== []) {
+                return true;
+            }
         }
 
-        // isSubclassOf() matches class names case-insensitively
-        $parents = array_map(strtolower(...), array_slice($this->csrfAncestors($entry), 1));
-
-        return array_intersect($parents, array_map(fn (string $name): string => strtolower(ltrim($name, '\\')), $excluded)) !== [];
+        return false;
     }
 
     /**

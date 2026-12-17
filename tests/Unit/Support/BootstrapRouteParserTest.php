@@ -3384,6 +3384,54 @@ PHP;
     }
 
     /**
+     * @dataProvider routerVariableChainProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('routerVariableChainProvider')]
+    public function test_group_chain_reads_a_registrar_off_a_variable_known_to_hold_the_router(string $code, array $expected): void
+    {
+        $tempDir = $this->createTempDir([
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Routing\\Router;\nuse Illuminate\\Support\\Facades\\Route;\n\n{$code}\n",
+            'routes/kiosk.php' => '<?php',
+        ]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+            $chains = [];
+            foreach ($parser->getExternalRouteFileLoads() as $load) {
+                $last = end($load['calls']);
+                if ($last !== false) {
+                    $chains[] = array_map(fn (MethodCall|StaticCall $call): string => $call->name instanceof Node\Identifier ? $call->name->toString() : '', $parser->groupChain($last));
+                }
+            }
+
+            $this->assertSame([$expected], $chains);
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function routerVariableChainProvider(): array
+    {
+        $body = "    \$kiosk = \$r->prefix('kiosk');\n    \$kiosk->group(base_path('routes/kiosk.php'));\n";
+
+        return [
+            'group callback parameter' => ["Route::domain('shop.test')->group(function (\$r) {\n{$body}});", ['prefix', 'group']],
+            'typed parameter' => ["\$map = function (Router \$r) {\n{$body}};", ['prefix', 'group']],
+            'captured' => ["Route::domain('shop.test')->group(function (\$r) {\n    Route::name('kiosk.')->group(function () use (\$r) {\n{$body}    });\n});", ['prefix', 'group']],
+            'after the scope requires a file' => ["Route::domain('shop.test')->group(function (\$r) {\n    \$kiosk = \$r->prefix('kiosk');\n    require __DIR__.'/extra.php';\n    \$kiosk->group(base_path('routes/kiosk.php'));\n});", ['group']],
+            'handed on' => ["Route::domain('shop.test')->group(function (\$r) {\n    \$kiosk = \$r->prefix('kiosk');\n    \$copy = \$kiosk;\n    \$kiosk->group(base_path('routes/kiosk.php'));\n});", ['group']],
+            'in a group on a registrar not read' => ["\$shop = Route::domain('shop.test');\n\$shop->group(function (\$r) {\n{$body}});\nrequire __DIR__.'/extra.php';", ['group']],
+            'parameter shadowed in an arrow function' => ["Route::domain('shop.test')->group(function (\$r) {\n    Route::name('kiosk.')->group(fn (\$q, \$r = null) => \$r->group(base_path('routes/kiosk.php')));\n});", ['group']],
+            'overwritten by a loop' => ["Route::domain('shop.test')->group(function (\$r) {\n    foreach (areas() as \$r) {\n        \$r->load();\n    }\n{$body}});", ['group']],
+        ];
+    }
+
+    /**
      * @dataProvider capturedRegistrarProvider
      *
      * @param  list<string>  $expected

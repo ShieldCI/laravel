@@ -8694,6 +8694,78 @@ PHP;
     }
 
     /**
+     * @dataProvider capturedCallbackRegistrarProvider
+     */
+    #[DataProvider('capturedCallbackRegistrarProvider')]
+    public function test_a_registrar_off_the_callback_router_is_read_where_a_group_callback_imports_it(string $around, string $own, string $body, bool $reported): void
+    {
+        $routes = "Route::{$around}->group(function (\$r) {\n    \$limited = \$r->{$own};\n    {$body}\n});\n";
+        $login = "Route::post('/session/login', [SessionController::class, 'store']);";
+        $inline = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\n".str_replace('%s', "function () use (\$limited) {\n        {$login}\n        \$limited->get('/session', [SessionController::class, 'show']);\n    }", $routes)]);
+        $file = $this->analyzeRoutesOnly([
+            'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))->withRouting(then: function () {\n".str_replace('%s', "base_path('routes/portal.php')", $routes)."})->create();\n",
+            'routes/portal.php' => "<?php\n\n{$login}\n",
+        ]);
+
+        foreach ([$inline, $file] as $result) {
+            if ($reported) {
+                $this->assertSame(['Login route "/session/login" lacks rate limiting protection'], $this->issueMessages($result));
+            } else {
+                $this->assertPassed($result);
+            }
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string, string, bool}>
+     */
+    public static function capturedCallbackRegistrarProvider(): array
+    {
+        $throttled = ["prefix('account')", "middleware('throttle:5,1')"];
+        $stripped = ["middleware('throttle:5,1')", "withoutMiddleware('throttle:5,1')"];
+        $nested = "\$r->prefix('v1')->group(function () use (\$limited) {\n        \$limited->group(%s);\n    });";
+
+        return [
+            'throttled by its own group' => [...$throttled, '$limited->group(%s);', false],
+            'throttled in a nested group callback' => [...$throttled, $nested, false],
+            'throttled, and returned by the callback' => [...$throttled, "\$limited->group(%s);\n    return \$limited;", false],
+            'throttle excluded by its own group' => [...$stripped, '$limited->group(%s);', true],
+            'throttle excluded in a nested group callback' => [...$stripped, $nested, true],
+            'throttle excluded, and returned by the callback' => [...$stripped, "\$limited->group(%s);\n    return \$limited;", true],
+        ];
+    }
+
+    /**
+     * @dataProvider loopExitRouteProvider
+     */
+    #[DataProvider('loopExitRouteProvider')]
+    public function test_middleware_on_a_held_route_in_a_loop_is_read_up_to_an_exit(string $group, string $body, bool $reported): void
+    {
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\nRoute::{$group}->group(function (\$r) {\n    foreach (['eu', 'us'] as \$region) {\n        \$route = \$r->post('/session/login', [SessionController::class, 'store']);\n        {$body}\n    }\n});\n"]);
+
+        if ($reported) {
+            $this->assertSame(['Login route "/session/login" lacks rate limiting protection'], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function loopExitRouteProvider(): array
+    {
+        $throttle = "\$route->middleware('throttle:5,1');";
+        $exit = "if (\$region === 'us') {\n            break;\n        }";
+
+        return [
+            'throttled before the break' => ["prefix('account')", "{$throttle}\n        {$exit}", false],
+            'throttled after the break' => ["prefix('account')", "{$exit}\n        {$throttle}", true],
+            'other middleware before the break' => ["prefix('account')", "\$route->middleware('verified');\n        {$exit}", true],
+        ];
+    }
+
+    /**
      * @dataProvider shadowedRouterProvider
      */
     #[DataProvider('shadowedRouterProvider')]

@@ -10498,6 +10498,262 @@ PHP));
     }
 
     /**
+     * @dataProvider loopExitAfterTheMiddlewareProvider
+     */
+    #[DataProvider('loopExitAfterTheMiddlewareProvider')]
+    public function test_web_added_through_a_route_variable_before_a_loop_exit_is_credited(string $code): void
+    {
+        $this->assertPassed($this->analyzeRouteFile("<?php\n\n{$code}\n"));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function loopExitAfterTheMiddlewareProvider(): array
+    {
+        $route = "\$route = Route::post(\$path, [PayoutController::class, 'store']);\n";
+        $web = "\$route->middleware('web');\n";
+        $exit = fn (string $exit): string => "if (\$path === '/refunds') {\n    {$exit};\n}\n";
+        $loop = fn (string $body): string => "foreach (['/payouts', '/refunds'] as \$path) {\n{$body}}";
+
+        return [
+            'break in a branch' => [$loop($route.$web.$exit('break'))],
+            'continue in a branch' => [$loop($route.$web.$exit('continue'))],
+            'break ending the body' => [$loop($route.$web."break;\n")],
+            'continue ending the body' => [$loop($route.$web."continue;\n")],
+            'continue before the route is made' => [$loop($exit('continue').$route.$web)],
+            'break before the route is made' => [$loop($exit('break').$route.$web)],
+            'break 2 in a nested loop' => [$loop("foreach (['eu', 'us'] as \$region) {\n".$route.$web.$exit('break 2')."}\n")],
+            'continue 2 in a nested loop' => [$loop("foreach (['eu', 'us'] as \$region) {\n".$route.$web.$exit('continue 2')."}\n")],
+            'break 2 in a loop after the middleware' => [$loop($route.$web."foreach (['eu', 'us'] as \$region) {\n".$exit('break 2')."}\n")],
+            'break in an inner loop before the middleware' => [$loop($route."foreach (['eu', 'us'] as \$region) {\n".$exit('break')."}\n".$web)],
+            'continue 2 in a switch after the middleware' => [$loop($route.$web."switch (\$path) {\n    case '/refunds':\n        continue 2;\n}\n")],
+            'break in a loop before the middleware, at the top of the file' => ["\$path = '/payouts';\n".$route."foreach (['eu', 'us'] as \$region) {\n    break;\n}\n".$web],
+            'break in a for loop' => ["for (\$i = 0; \$i < 3; \$i++) {\n\$path = \"/payouts/{\$i}\";\n".$route.$web."if (\$i === 1) {\n    break;\n}\n}"],
+            'break in a while loop' => ["while (\$path = array_shift(\$paths)) {\n".$route.$web.$exit('break').'}'],
+            'break in a do loop' => ["do {\n\$path = '/payouts';\n".$route.$web.$exit('break').'} while (false);'],
+            'a second route after the break' => [$loop($route.$web.$exit('break')."\$route = Route::put(\$path, [PayoutController::class, 'update']);\n".$web)],
+            'a second loop reusing the variable' => [$loop($route.$web.$exit('break'))."\n".$loop(str_replace('post', 'put', $route).$web.$exit('continue'))],
+        ];
+    }
+
+    /**
+     * @dataProvider loopExitBeforeTheMiddlewareProvider
+     *
+     * @param  list<int>  $lines
+     */
+    #[DataProvider('loopExitBeforeTheMiddlewareProvider')]
+    public function test_web_a_loop_exit_may_skip_is_not_credited(string $code, array $lines): void
+    {
+        $result = $this->analyzeRouteFile("<?php\n\n{$code}\n");
+
+        $this->assertFailed($result);
+        $this->assertSame($lines, array_map(fn ($issue) => $issue->location?->line, $result->getIssues()));
+        foreach ($result->getIssues() as $issue) {
+            $this->assertStringContainsString('no "web" middleware detected', $issue->message);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, list<int>}>
+     */
+    public static function loopExitBeforeTheMiddlewareProvider(): array
+    {
+        $route = "\$route = Route::post(\$path, [PayoutController::class, 'store']);\n";
+        $web = "\$route->middleware('web');\n";
+        $exit = fn (string $exit): string => "if (\$path === '/refunds') {\n    {$exit};\n}\n";
+        $loop = fn (string $body): string => "foreach (['/payouts', '/refunds'] as \$path) {\n{$body}}";
+
+        return [
+            'break between' => [$loop($route.$exit('break').$web), [4]],
+            'continue between' => [$loop($route.$exit('continue').$web), [4]],
+            'break between in a for loop' => ["for (\$i = 0; \$i < 3; \$i++) {\n".$route."if (\$i === 1) {\n    break;\n}\n".$web.'}', [4]],
+            'continue between in a do loop' => ["do {\n".$route.$exit('continue').$web.'} while (false);', [4]],
+            'break 2 between in a nested loop' => [$loop("foreach (['eu', 'us'] as \$region) {\n".$route.$exit('break 2').$web."}\n"), [5]],
+            'break 2 in an inner loop between' => [$loop($route."foreach (['eu', 'us'] as \$region) {\n".$exit('break 2')."}\n".$web), [4]],
+            'break 2 in an inner loop before its own route' => [$loop($route."foreach (['eu', 'us'] as \$region) {\n".$exit('break 2')."\$region = 'eu';\n}\n".$web), [4]],
+            'break 3 in a switch in an inner loop between' => [$loop($route."foreach (['eu', 'us'] as \$region) {\nswitch (\$region) {\n    case 'us':\n        break 3;\n}\n}\n".$web), [4]],
+            'unconditional break between' => [$loop($route."break;\n".$web), [4]],
+            'web only in the branch that breaks' => [$loop($route."if (\$path === '/refunds') {\n    \$route->middleware('web');\n    break;\n}\n"), [4]],
+            'other middleware and a break' => [$loop($route."\$route->middleware('auth');\n".$exit('break')), [4]],
+            'no middleware and a break' => [$loop($route.$exit('break')), [4]],
+            'the first of two routes' => [$loop($route.$exit('break')."\$route = Route::post(\$path.'/void', [PayoutController::class, 'void']);\n".$web), [4]],
+            'web added in another loop' => [$loop($route.$exit('break'))."\n".$loop($web), [4]],
+            'web excluded after the break' => [$loop($route.$web.$exit('break')."\$route->withoutMiddleware('web');\n"), [4]],
+        ];
+    }
+
+    /**
+     * @dataProvider callbackRouterRouteVariableProvider
+     */
+    #[DataProvider('callbackRouterRouteVariableProvider')]
+    public function test_web_added_through_a_route_variable_made_on_a_callback_router_is_credited(string $code): void
+    {
+        $this->assertPassed($this->analyzeRouteFile("<?php\n\nuse Illuminate\\Contracts\\Routing\\Registrar;\nuse Illuminate\\Routing\\Router;\n\n{$code}\n"));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function callbackRouterRouteVariableProvider(): array
+    {
+        $body = fn (string $router): string => "    \$route = \${$router}->post('/', [PayoutController::class, 'store']);\n    \$route->middleware('web');\n";
+
+        return [
+            'typed Router' => ["Route::prefix('payouts')->group(function (Router \$r) {\n".$body('r').'});'],
+            'nullable Router' => ["Route::prefix('payouts')->group(function (?Router \$r) {\n".$body('r').'});'],
+            'typed Registrar' => ["Route::prefix('payouts')->group(function (Registrar \$registrar) {\n".$body('registrar').'});'],
+            'untyped' => ["Route::prefix('payouts')->group(function (\$r) {\n".$body('r').'});'],
+            'named $router' => ["Route::prefix('payouts')->group(function (\$router) {\n".$body('router').'});'],
+            'static closure' => ["Route::prefix('payouts')->group(static function (\$r) {\n".$body('r').'});'],
+            'attribute array group' => ["Route::group(['prefix' => 'payouts'], function (\$r) {\n".$body('r').'});'],
+            'nested group' => ["Route::prefix('payouts')->group(function (\$r) {\n    \$r->prefix('eu')->group(function (\$nested) {\n".$body('nested')."    });\n});"],
+            'captured by a nested closure' => ["Route::prefix('payouts')->group(function (\$r) {\n    Route::prefix('eu')->group(function () use (\$r) {\n".$body('r')."    });\n});"],
+            'loop in the callback' => ["Route::prefix('payouts')->group(function (\$r) {\n    foreach (['/eu', '/us'] as \$path) {\n".$body('r')."        if (\$path === '/eu') {\n            continue;\n        }\n    }\n});"],
+            'typed closure held in a variable' => ["\$payouts = function (Router \$r) {\n".$body('r')."};\nRoute::prefix('payouts')->group(\$payouts);"],
+            'arrow function around a nested callback' => ["Route::prefix('payouts')->group(fn (\$r) => \$r->prefix('eu')->group(function (\$nested) {\n".$body('nested').'}));'],
+            'nullsafe verb' => ["Route::prefix('payouts')->group(function (?Router \$r) {\n    \$route = \$r?->post('/', [PayoutController::class, 'store']);\n    \$route?->middleware('web');\n});"],
+            'before a group on the router' => ["Route::prefix('payouts')->group(function (\$r) {\n".$body('r')."    \$r->prefix('eu')->group(function (\$nested) {\n        \$nested->get('/', [PayoutController::class, 'index']);\n    });\n});"],
+            'after a group on the router' => ["Route::prefix('payouts')->group(function (\$r) {\n    \$r->prefix('eu')->group(function (\$nested) {\n        \$nested->get('/', [PayoutController::class, 'index']);\n    });\n".$body('r').'});'],
+            'web group on a registrar it builds' => ["Route::prefix('payouts')->group(function (\$r) {\n    \$web = \$r->middleware('web');\n    \$web->group(function () {\n        Route::post('/', [PayoutController::class, 'store']);\n    });\n});"],
+        ];
+    }
+
+    /**
+     * @dataProvider uncreditedCallbackRouterRouteVariableProvider
+     */
+    #[DataProvider('uncreditedCallbackRouterRouteVariableProvider')]
+    public function test_a_route_variable_made_on_a_callback_router_without_web_is_reported(string $group, string $body, string $reason): void
+    {
+        $result = $this->analyzeRouteFile(<<<PHP
+<?php
+
+Route::{$group}->group(function (\$r) {
+    \$route = \$r->post('/', [PayoutController::class, 'store']);
+    {$body}
+});
+PHP);
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertStringContainsString($reason, $result->getIssues()[0]->message);
+        $this->assertSame(4, $result->getIssues()[0]->location?->line);
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function uncreditedCallbackRouterRouteVariableProvider(): array
+    {
+        $missing = 'no "web" middleware detected';
+        $stripped = 'the CSRF middleware is excluded from it';
+
+        return [
+            'nothing added' => ["prefix('payouts')", '', $missing],
+            'other middleware added' => ["prefix('payouts')", "\$route->middleware('auth');", $missing],
+            'web added after a return' => ["prefix('payouts')", "if (config('payouts.api')) {\n        return;\n    }\n    \$route->middleware('web');", $missing],
+            'web added then excluded' => ["prefix('payouts')", "\$route->middleware('web');\n    \$route->withoutMiddleware('web');", $stripped],
+            'group web excluded' => ["middleware('web')", "\$route->withoutMiddleware('web');", $stripped],
+            'web added then the route handed to a list' => ["prefix('payouts')", "\$route->middleware('web');\n    \$routes = [\$route];\n    \$routes[0]->withoutMiddleware('web');", $missing],
+            'web added then the route handed to another variable' => ["prefix('payouts')", "\$route->middleware('web');\n    \$alias = \$route;\n    \$alias->withoutMiddleware('web');", $missing],
+        ];
+    }
+
+    /**
+     * @dataProvider unreadRegistrarVariableProvider
+     */
+    #[DataProvider('unreadRegistrarVariableProvider')]
+    public function test_a_route_variable_in_a_group_on_a_registrar_that_is_not_read_is_left_alone(string $code): void
+    {
+        // Whether the registrar gives the route web is not known, so the calls on the route
+        // alone do not tell that it lacks it
+        $group = "\$portal->group(function (\$r) {\n    \$entry = \$r->post('/payouts', [PayoutController::class, 'store']);\n    \$entry->name('payouts.store');\n});";
+
+        $this->assertPassed($this->analyzeRouteFile("<?php\n\n".str_replace('{group}', $group, $code)."\n"));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unreadRegistrarVariableProvider(): array
+    {
+        return [
+            'before a require' => ["\$portal = Route::middleware('web');\n{group}\nrequire __DIR__.'/extra.php';"],
+            'made in a loop' => ["foreach (['eu', 'us'] as \$area) {\n    \$portal = Route::middleware('web')->prefix(\$area);\n    {group}\n}"],
+            'imported by its own group' => ["Route::prefix('eu')->group(function (\$routes) {\n    \$portal = \$routes->middleware('web');\n    \$portal->group(function (\$r) use (\$portal) {\n        \$entry = \$r->post('/payouts', [PayoutController::class, 'store']);\n        \$entry->name('payouts.store');\n    });\n});"],
+            'in a group on a registrar that is read' => ["Route::prefix('eu')->group(function () {\n    foreach (['a', 'b'] as \$area) {\n        \$portal = Route::middleware('web');\n        {group}\n    }\n});"],
+        ];
+    }
+
+    public function test_web_added_through_a_route_variable_in_a_group_on_the_router_variable_is_credited(): void
+    {
+        $this->assertPassed($this->analyzeRouteFile(<<<'PHP'
+<?php
+
+$router->prefix('payouts')->group(function ($r) {
+    $route = $r->post('/payouts', [PayoutController::class, 'store']);
+    $route->middleware('web');
+});
+PHP));
+    }
+
+    public function test_a_group_on_a_registrar_that_is_not_read_leaves_a_later_group_read(): void
+    {
+        $this->assertPassed($this->analyzeRouteFile(<<<'PHP'
+<?php
+
+foreach (['eu', 'us'] as $area) {
+    $portal = Route::prefix($area);
+    $portal->group(function () {});
+}
+Route::prefix('payouts')->group(function ($r) {
+    $route = $r->post('/payouts', [PayoutController::class, 'store']);
+    $route->middleware('web');
+});
+PHP));
+    }
+
+    public function test_a_route_variable_in_a_group_nested_in_one_that_is_not_read_is_left_alone(): void
+    {
+        $this->assertPassed($this->analyzeRouteFile(<<<'PHP'
+<?php
+
+foreach (['eu', 'us'] as $area) {
+    $portal = Route::middleware('web')->prefix($area);
+    $portal->group(function ($q) {
+        $q->name('payouts.')->group(function ($r) {
+            $route = $r->post('/payouts', [PayoutController::class, 'store']);
+            $route->name('store');
+        });
+    });
+}
+PHP));
+    }
+
+    /**
+     * @dataProvider variableNotHoldingTheRouterProvider
+     */
+    #[DataProvider('variableNotHoldingTheRouterProvider')]
+    public function test_a_route_like_call_on_a_variable_not_known_to_hold_the_router_changes_no_route(string $code): void
+    {
+        $this->assertPassed($this->analyzeRouteFile("<?php\n\n{$code}\n"));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function variableNotHoldingTheRouterProvider(): array
+    {
+        $body = "    \$sent = \$client->post('/payouts', ['amount' => 5]);\n    \$sent->withoutMiddleware('web');\n";
+
+        return [
+            'second callback parameter' => ["Route::middleware('web')->group(function (\$r, \$client) {\n{$body}});"],
+            'callback router overwritten' => ["Route::middleware('web')->group(function (\$client) {\n    \$client = new PayoutClient();\n{$body}});"],
+            'parameter of a closure no group runs' => ["\$send = function (\$client) {\n{$body}};"],
+        ];
+    }
+
+    /**
      * @dataProvider uncreditedLoopRouteVariableProvider
      */
     #[DataProvider('uncreditedLoopRouteVariableProvider')]

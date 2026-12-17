@@ -41,7 +41,7 @@ use ShieldCI\Concerns\ResolvesClassNames;
  * A group counts as throttled by the middleware MiddlewareThrottleDetector recognises,
  * with class names resolved against the imports of the file that declares the group.
  *
- * @phpstan-type RouteFileWalk array{loads: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, routesFrom: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, closures: list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>, groups: array<int, list<Node\Expr>>, stacks: array<int, non-empty-list<MethodCall|StaticCall>>, held: list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: list<non-empty-list<MethodCall|StaticCall>>, lines: list<array{start: int, end: int}>}>, unfollowed: list<Node\FunctionLike>, excluding: list<int>, bindings: array<int, string>}
+ * @phpstan-type RouteFileWalk array{loads: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, routesFrom: list<array{file: string, calls: list<MethodCall|StaticCall>, node: Node}>, closures: list<array{closure: Node, calls: non-empty-list<MethodCall|StaticCall>}>, groups: array<int, list<Node\Expr>>, stacks: array<int, non-empty-list<MethodCall|StaticCall>>, held: list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: list<non-empty-list<MethodCall|StaticCall>>, lines: list<array{start: int, end: int}>}>, unfollowed: list<Node\FunctionLike>, excluding: list<int>, bindings: array<int, string>, unread: bool}
  * @phpstan-type RouterHold 'router'|'registrar'|'name'|null
  */
 class BootstrapRouteParser
@@ -73,6 +73,12 @@ class BootstrapRouteParser
      * @internal An implementation detail of login-throttling, outside this package's backward-compatibility promise.
      */
     public const ROUTE_ON_ROUTER = 'shieldci.routeOnRouter';
+
+    /**
+     * The node attribute pathBindings() sets to true on a group callback's router, whatever
+     * its name, where a variable is assigned a chain on it, so groupChain() reads the chain.
+     */
+    private const HELD_ROUTER = 'shieldci.heldRouter';
 
     /**
      * What a walk knows a variable holds (see {@see self::routerHold()}): the router itself,
@@ -1172,9 +1178,10 @@ class BootstrapRouteParser
      * built that registrar and set its attributes, as the walk of the tree reads the variable
      * (see {@see self::HELD_VALUE}), less the group() calls earlier statements made, which
      * registered their own routes. The chain is continued that way only when it then starts at
-     * the router (see {@see self::isRouteRoot()}), and then ends at the last group() written in
-     * it, as a call after that changes the registrar only for later groups. Each ->attribute(...) call is read as the
-     * call it stands for (see {@see self::attributeStandIn()}). A variable is read only in a
+     * the router (see {@see self::isRouteRoot()} and {@see self::HELD_ROUTER}), and then ends
+     * at the last group() written in it, as a call after that changes the registrar only for
+     * later groups. Each ->attribute(...) call is read as the call it stands for (see
+     * {@see self::attributeStandIn()}). A variable is read only in a
      * tree this parser has walked: a file its other methods read, or a tree given to
      * {@see self::routerGroupRoutes()} or {@see self::routerGroupCalls()}.
      *
@@ -1207,7 +1214,7 @@ class BootstrapRouteParser
             }
         }
         $root = $node instanceof MethodCall ? self::heldValue($node->var) : $node->class;
-        if (! $held || ! $this->isRouteRoot($root, [])) {
+        if (! $held || ! ($this->isRouteRoot($root, []) || $root->getAttribute(self::HELD_ROUTER) === true)) {
             return array_map($this->attributeStandIn(...), $written);
         }
 
@@ -1348,7 +1355,7 @@ class BootstrapRouteParser
      */
     public function routerGroupRoutes(array $ast): array
     {
-        $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => []];
+        $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => [], 'unread' => false];
         $routers = [];
         $paths = [];
         $values = [];
@@ -1866,7 +1873,7 @@ class BootstrapRouteParser
     private function walkFile(string $path): array
     {
         if (! isset($this->walks[$path])) {
-            $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => []];
+            $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => [], 'unread' => false];
             $routers = [];
             $paths = [];
             $values = [];
@@ -1917,7 +1924,7 @@ class BootstrapRouteParser
             $scopeValues = $this->functionVariables($node, $values);
             if (! $node instanceof Node\Expr\ArrowFunction) {
                 // An imported variable the function writes any other way is not read either
-                $writes = $this->pathBindings($node->getStmts() ?? [], $this->references($node), routers: $scope);
+                $writes = $this->pathBindings($node->getStmts() ?? [], $this->references($node), routers: $scope, unread: $walk['unread']);
                 $walk['bindings'] += $writes['bindings'];
                 $scopePaths = $writes['disabled'] ? [] : array_diff_key($scopePaths, $writes['untracked']);
                 $scopeValues = $writes['disabled'] ? [] : array_diff_key($scopeValues, $writes['untracked']);
@@ -1988,6 +1995,10 @@ class BootstrapRouteParser
             }
         }
 
+        // What a group on a registrar variable the walk does not read gives its routes is not known
+        $around = $walk['unread'];
+        $walk['unread'] = $around || ($node instanceof MethodCall && $node->name instanceof Identifier && $node->name->toLowerString() === 'group' && $this->isUnreadChain($node, $routers, $values));
+
         if ($this->isGroupCall($node, $routers)) {
             $routes = $this->resolvedRoutes($node->args, $paths);
             $walk['groups'][spl_object_id($node)] = $routes;
@@ -2014,6 +2025,7 @@ class BootstrapRouteParser
         foreach ($children as $child) {
             $this->walkRouteNode($child, $groups, $routers, $paths, $values, $dir, $walk);
         }
+        $walk['unread'] = $around;
 
         if ($bound !== null) {
             [$name, $assigned, $values[$name]] = $bound;
@@ -2231,6 +2243,65 @@ class BootstrapRouteParser
     }
 
     /**
+     * Marks a group callback's router {@see self::HELD_ROUTER} where a scope assigns a variable
+     * a chain on it, when the scope does not write the router and hands on no variable it
+     * assigns, as other code may then change what that holds. A call that sets an attribute on
+     * the router makes a fresh registrar, so it writes neither.
+     *
+     * @param  array<Node>  $statements
+     * @param  array<int, string>  $candidates
+     * @param  array<int, Node\Expr>  $assigned
+     * @param  array<string, mixed>  $entry  Variables that hold the router or a registrar on entry
+     * @param  callable(array<string, true>): (array<string, true>|null)  $written  The variables the scope writes, given those that hold the router itself, or null when it may write any
+     */
+    private function markCallbackRouter(array $statements, array $candidates, array $assigned, array $entry, callable $written): void
+    {
+        $given = array_fill_keys(array_diff(array_keys($entry, self::HOLDS_ROUTER, true), $candidates), true);
+        $roots = array_filter(array_map($this->chainRoot(...), $assigned), fn (Node $root): bool => $root instanceof Node\Expr\Variable && is_string($root->name) && isset($given[$root->name]));
+        $writes = $roots !== [] ? $written($given) : null;
+        if ($writes === null || $this->aliasedVariables($statements, array_fill_keys($candidates, true), false, $candidates, array_diff_key($given, $writes)) !== []) {
+            return;
+        }
+        foreach ($roots as $root) {
+            if ($root instanceof Node\Expr\Variable && is_string($root->name) && ! isset($writes[$root->name])) {
+                $root->setAttribute(self::HELD_ROUTER, true);
+            }
+        }
+    }
+
+    /**
+     * Whether a chain is on a variable that does not hold the router, and groupChain() does not
+     * read it to the router: the walk reads no value for it, or one that starts at a router
+     * markCallbackRouter() left unmarked.
+     *
+     * @param  array<string, RouterHold>  $routers
+     * @param  array<string, Node\Expr>  $values
+     */
+    private function isUnreadChain(MethodCall $chain, array $routers, array $values): bool
+    {
+        $root = $this->chainRoot($chain);
+        if (! $root instanceof Node\Expr\Variable || ! is_string($root->name) || (! isset($values[$root->name]) && ($routers[$root->name] ?? null) === self::HOLDS_ROUTER)) {
+            return false;
+        }
+        $root = $this->chainRoot($values[$root->name] ?? $root);
+        while (($value = self::heldValue($root)) !== $root) {
+            $root = $this->chainRoot($value);
+        }
+
+        return $root instanceof Node\Expr\Variable && $root->name !== 'router' && $root->getAttribute(self::HELD_ROUTER) !== true;
+    }
+
+    /** What a chain of method calls starts at. */
+    private function chainRoot(Node\Expr $node): Node\Expr
+    {
+        while ($node instanceof MethodCall) {
+            $node = $node->var;
+        }
+
+        return $node;
+    }
+
+    /**
      * The statements a function scope runs in order: the file's, including those of a
      * namespace block, or a function's body.
      *
@@ -2279,9 +2350,10 @@ class BootstrapRouteParser
      * @param  bool  $globals  Whether \$GLOBALS or a function declared in the scope may reach its variables as globals, as they may a file's own unless the file is a route file
      * @param  bool  $fileScope  Whether the scope is a file's own, whose variables \$GLOBALS anywhere in it may reach
      * @param  array<string, mixed>  $routers  Variables that hold the router or a registrar on entry, such as a group callback's router (see {@see self::functionRouters()})
+     * @param  bool  $unread  Whether the scope is in a group on a registrar variable that is not read
      * @return array{bindings: array<int, string>, untracked: array<string, true>, disabled: bool}
      */
-    private function pathBindings(array $statements, array $references = [], bool $globals = true, bool $fileScope = false, array $routers = []): array
+    private function pathBindings(array $statements, array $references = [], bool $globals = true, bool $fileScope = false, array $routers = [], bool $unread = false): array
     {
         $entry = $routers;
         // The variables holding the router or a registrar so far, in statement order, so a
@@ -2294,8 +2366,8 @@ class BootstrapRouteParser
         $holdsRegistrar = [];
         // Variables a statement changes as they are read is not read for: one whose loop body
         // changes it before assigning it, which may change another iteration's route, and one
-        // holding a route that a statement which may leave the scope came between, as the
-        // route is registered before it leaves
+        // holding a route that a statement which may leave the scope, or the iteration that
+        // made the route, came between, as the route is registered before it leaves
         $conflicted = [];
         // Per variable, the loop bodies (see loopBodyStatements()) that assigned it so far
         $assignedIn = [];
@@ -2307,18 +2379,16 @@ class BootstrapRouteParser
         // than one assigning it afresh, leaves it unread
         $loopBound = [];
         foreach ($this->loopBodyStatements($statements) as [$statement, $body, $loops]) {
-            foreach ($loopBound as $name => $loop) {
+            foreach (array_intersect_key($loopBound, $loopBound !== [] ? $this->namedVariables($statement) : []) as $name => $loop) {
                 if (in_array($loop, $loops, true)) {
                     continue;
                 }
                 $fresh = $statement instanceof Node\Stmt\Expression && $statement->expr instanceof Node\Expr\Assign
                     && $statement->expr->var instanceof Node\Expr\Variable && $statement->expr->var->name === $name;
-                if ($fresh ? $this->touchesVariable($statement->expr->expr, $name) : $this->touchesVariable($statement, $name)) {
+                if (! $fresh || array_key_exists($name, $this->namedVariables($statement->expr->expr))) {
                     $conflicted[$name] = true;
                 }
-                if ($fresh || isset($conflicted[$name])) {
-                    unset($loopBound[$name]);
-                }
+                unset($loopBound[$name]);
             }
 
             $value = $statement instanceof Node\Stmt\Expression && $statement->expr instanceof Node\Expr\Assign
@@ -2378,6 +2448,9 @@ class BootstrapRouteParser
                     $exited[$name] = true;
                 }
             }
+            if ($loops !== [] && ($levels = $this->leavesIteration([$statement])) > 0) {
+                $exited += array_fill_keys(array_keys(array_intersect($loopBound, array_slice($loops, -$levels))), true);
+            }
         }
 
         // The variables assigned nothing but chains on the router, and written no other way,
@@ -2401,6 +2474,9 @@ class BootstrapRouteParser
             }
             $untracked += $conflicted;
         } while (array_intersect_key($routers, $untracked) !== []);
+        if (! $unread) {
+            $this->markCallbackRouter($statements, $candidates, $assigned, $entry, fn (array $given): ?array => $this->untrackedVariables($statements, $direct, $references, $routers, $globals, $itself + $given));
+        }
         if ($routers !== []) {
             // The router a group callback is given, while the scope writes it no way
             $callbackRouters = array_diff_key(array_filter($entry, fn (mixed $hold): bool => $hold === self::HOLDS_ROUTER), array_flip($candidates), $untracked);
@@ -2413,8 +2489,8 @@ class BootstrapRouteParser
     /**
      * A scope's own statements, each with 0, in order, and in their place the statements of
      * each loop body among them, recursively, each with spl_object_id() of its loop: the
-     * statements one iteration runs in order. A body that holds a break or a continue is left
-     * out, as an iteration may stop before a later statement.
+     * statements one iteration runs in order, unless a break or a continue ends it sooner (see
+     * {@see self::leavesIteration()}).
      *
      * Each statement also carries the loops whose bodies hold it, outermost first.
      *
@@ -2438,54 +2514,56 @@ class BootstrapRouteParser
 
     /**
      * Whether a statement is a loop whose body loopBodyStatements() reads as statements of
-     * its own: one with no break or continue that leaves its iteration (see leavesIteration()).
+     * its own.
      *
      * @phpstan-assert-if-true Node\Stmt\Foreach_|Node\Stmt\For_|Node\Stmt\While_|Node\Stmt\Do_ $statement
      */
     private function readsLoopBody(Node $statement): bool
     {
-        return ($statement instanceof Node\Stmt\Foreach_ || $statement instanceof Node\Stmt\For_
-            || $statement instanceof Node\Stmt\While_ || $statement instanceof Node\Stmt\Do_) && ! $this->leavesIteration($statement->stmts);
+        return $statement instanceof Node\Stmt\Foreach_ || $statement instanceof Node\Stmt\For_
+            || $statement instanceof Node\Stmt\While_ || $statement instanceof Node\Stmt\Do_;
     }
 
     /**
-     * Whether a statement reads or writes a variable, outside the body of a loop
+     * The variables a statement reads or writes, outside the body of a loop
      * loopBodyStatements() reads statement by statement, which it reads there instead.
+     *
+     * @return array<string, true>
      */
-    private function touchesVariable(Node $statement, string $name): bool
+    private function namedVariables(Node $statement): array
     {
+        $names = [];
         $pending = $this->readsLoopBody($statement)
-            ? array_values(array_filter($this->childNodes($statement), fn (Node $child): bool => ! in_array($child, $statement->stmts, true)))
+            ? array_values(array_filter($this->childNodes($statement), fn (Node $child): bool => ! $child instanceof Node\Stmt))
             : [$statement];
         while ($pending !== []) {
             $node = array_pop($pending);
-            if ($node instanceof Node\Expr\Variable && $node->name === $name) {
-                return true;
+            if ($node instanceof Node\Expr\Variable && is_string($node->name)) {
+                $names[$node->name] = true;
             }
             array_push($pending, ...$this->childNodes($node));
         }
 
-        return false;
+        return $names;
     }
 
     /**
-     * Whether a loop body holds a break or a continue that leaves the loop's iteration: one
-     * at its own level, or one in a nested loop or switch whose level, 1 unless written, reaches
-     * past them, such as break 2 in a switch. One whose level is not a literal counts too.
-     * A function declared in the body is not read.
+     * How many of the loops around some statements a break or a continue in them may end the
+     * iteration of: the furthest any reaches, its level, 1 unless written, less the loops and
+     * switches among them that hold it, so break 2 in a switch leaves one. One whose level is
+     * not a literal counts as leaving them all. A function declared in them is not read.
      *
      * @param  array<Node>  $statements
      */
-    private function leavesIteration(array $statements): bool
+    private function leavesIteration(array $statements): int
     {
+        $levels = 0;
         $pending = array_map(fn (Node $node): array => [$node, 0], $statements);
         while ($pending !== []) {
             [$node, $depth] = array_pop($pending);
             if ($node instanceof Node\Stmt\Break_ || $node instanceof Node\Stmt\Continue_) {
-                $level = $node->num === null ? 1 : ($node->num instanceof Node\Scalar\Int_ ? $node->num->value : null);
-                if ($level === null || $level > $depth) {
-                    return true;
-                }
+                $level = $node->num === null ? 1 : ($node->num instanceof Node\Scalar\Int_ ? $node->num->value : PHP_INT_MAX);
+                $levels = max($levels, $level - $depth);
             }
             if ($node instanceof Node\FunctionLike) {
                 continue;
@@ -2497,7 +2575,7 @@ class BootstrapRouteParser
             }
         }
 
-        return false;
+        return $levels;
     }
 
     /**

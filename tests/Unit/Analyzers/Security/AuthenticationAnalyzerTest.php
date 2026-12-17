@@ -13410,6 +13410,37 @@ PHP);
     /**
      * @return array<string, array{string, list<string>}>
      */
+    public static function registrarOffACallbackRouterProvider(): array
+    {
+        $post = 'POST closure route without authentication middleware';
+        $inner = "Route::%s->group(function (\$r) {\n    \$admin = \$r->%s;\n    \$admin->%s;\n});";
+        $nested = "group(function () {\n        Route::post('/x', fn () => 1);\n    })";
+        $verb = "post('/x', fn () => 1)";
+
+        return [
+            'a group on a registrar with auth' => [sprintf($inner, "middleware('auth')", "middleware('auth')", $nested), []],
+            'a group on a registrar with auth, in a group without' => [sprintf($inner, "prefix('a')", "middleware('auth')", $nested), []],
+            'a group on a registrar without auth' => [sprintf($inner, "prefix('a')", "middleware('throttle')", $nested), [$post]],
+            'a group on a registrar excluding auth' => [sprintf($inner, "middleware('auth')", "withoutMiddleware('auth')", $nested), [$post]],
+            'a route on a registrar with auth' => [sprintf($inner, "prefix('a')", "middleware('auth')", $verb), []],
+        ];
+    }
+
+    /**
+     * @dataProvider registrarOffACallbackRouterProvider
+     *
+     * @param  list<string>  $expected
+     */
+    #[DataProvider('registrarOffACallbackRouterProvider')]
+    public function test_reads_a_registrar_held_off_a_callback_router_of_any_name(string $routes, array $expected): void
+    {
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes($routes)));
+        $this->assertSame($expected, $this->issueMessages($this->analyzeWebRoutes(str_replace('$r', '$router', $routes))));
+    }
+
+    /**
+     * @return array<string, array{string, list<string>}>
+     */
     public static function capturingGroupInABranchProvider(): array
     {
         $group = 'Route group without authentication middleware';

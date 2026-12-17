@@ -749,9 +749,13 @@ class Reporter implements ReporterInterface
         );
     }
 
+    /**
+     * The upload is the one output that leaves the machine, so secrets are hidden here and
+     * nowhere else: the console and the JSON file still show the line as it is in the source.
+     */
     public function toApi(AnalysisReport $report): array
     {
-        return $report->toArray();
+        return (new ReportRedactor(base_path()))->redact($report->toArray());
     }
 
     protected function getPackageVersion(): string

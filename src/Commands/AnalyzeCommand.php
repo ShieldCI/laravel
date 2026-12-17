@@ -28,6 +28,7 @@ use ShieldCI\Enums\TriggerSource;
 use ShieldCI\Support\CiEnvironmentDetector;
 use ShieldCI\Support\MemoryLimit;
 use ShieldCI\Support\Reporter;
+use ShieldCI\Support\ReportRedactor;
 use ShieldCI\Support\ResultCaveat;
 use ShieldCI\ValueObjects\AnalysisReport;
 use ShieldCI\ValueObjects\FailureNotification;
@@ -816,8 +817,8 @@ class AnalyzeCommand extends Command
                 metadata: $this->buildFailureMetadata(),
             );
 
-            $client->sendFailureNotification($notification->toArray());
-        } catch (\Exception $e) {
+            $client->sendFailureNotification((new ReportRedactor(base_path()))->redact($notification->toArray()));
+        } catch (\Throwable $e) {
             // Silently fail — failure notifications should never interrupt the command flow
         }
     }

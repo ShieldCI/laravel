@@ -6599,6 +6599,161 @@ PHP;
         $this->assertPassed($result);
     }
 
+    /**
+     * @param  array<string, string>  $files
+     *
+     * @dataProvider loginAliasProvider
+     */
+    #[DataProvider('loginAliasProvider')]
+    public function test_login_route_alias_is_read_as_laravel_registers_it(array $files, bool $throttled): void
+    {
+        $result = $this->analyzeApp($files + [
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\LoginController;\n\nRoute::post('/login', [LoginController::class, 'store'])->middleware('cap:5,1');\n",
+        ]);
+
+        $throttled ? $this->assertPassed($result) : $this->assertFailed($result);
+        $this->assertSame($throttled ? [] : ['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * The aliases an app registers, and whether 'cap' then names a throttle.
+     *
+     * @return array<string, array{array<string, string>, bool}>
+     */
+    public static function loginAliasProvider(): array
+    {
+        $bootstrap = static fn (string $body): array => ['bootstrap/app.php' => self::laravel11Bootstrap($body)];
+        $kernel = static fn (string $properties): array => ['app/Http/Kernel.php' => self::appKernel($properties)];
+        $throttle = "['cap' => \\Illuminate\\Routing\\Middleware\\ThrottleRequests::class]";
+        $other = "['cap' => \\Illuminate\\Cookie\\Middleware\\EncryptCookies::class]";
+        $unrelated = "['locale' => \\App\\Http\\Middleware\\SetLocale::class]";
+        $call = static fn (string $aliases): string => "\$middleware->alias({$aliases});\n        ";
+        $arrow = static fn (string $chain): array => ['bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure()->withMiddleware(fn (\$m) => \$m{$chain})->create();\n"];
+
+        return [
+            'one call, a throttle' => [$bootstrap($call($throttle)), true],
+            'one call, not a throttle' => [$bootstrap($call($other)), false],
+            'last call is the throttle' => [$bootstrap($call($other).$call($throttle)), true],
+            'last call is not the throttle' => [$bootstrap($call($throttle).$call($other)), false],
+            'name only in the earlier call' => [$bootstrap($call($throttle).$call($unrelated)), false],
+            'earlier call replaced by an empty one' => [$bootstrap($call($throttle).$call('[]')), false],
+            'chain ending in the throttle' => [$bootstrap("\$middleware->alias({$other})->alias({$throttle});"), true],
+            'chain starting with the throttle' => [$bootstrap("\$middleware->alias({$throttle})->alias({$other});"), false],
+            'arrow function ending in the throttle' => [$arrow("->alias({$other})->alias({$throttle})"), true],
+            'arrow function starting with the throttle' => [$arrow("->alias({$throttle})->alias({$other})"), false],
+            'later call after an unrelated condition' => [$bootstrap($call($throttle)."if (PHP_OS_FAMILY === 'Linux') {\n            \$middleware->trustProxies('*');\n        }\n        ".$call($other)), false],
+            'later call in a condition' => [$bootstrap($call($throttle)."if (PHP_OS_FAMILY === 'Linux') {\n            {$call($other)}}"), true],
+            'chain in a condition ending in the throttle' => [$bootstrap("if (PHP_OS_FAMILY === 'Linux') {\n            \$middleware->alias({$other})->alias({$throttle});\n        }"), true],
+            'later call in a short-circuit' => [$bootstrap($call($throttle)."PHP_OS_FAMILY === 'Linux' && {$call($other)}"), true],
+            'later call after an early return' => [$bootstrap($call($throttle)."if (PHP_OS_FAMILY === 'Linux') {\n            return;\n        }\n        ".$call($other)), true],
+            'throttle in a condition, then an unrelated one' => [$bootstrap("if (PHP_OS_FAMILY === 'Linux') {\n            {$call($throttle)}}\n        if (PHP_OS_FAMILY === 'Darwin') {\n            {$call($unrelated)}}"), true],
+            'later call spreading a list it cannot read' => [$bootstrap($call($throttle).$call("[...\$shared, 'locale' => \\App\\Http\\Middleware\\SetLocale::class]")), true],
+            'later call given a variable' => [$bootstrap($call($throttle).$call('$shared')), true],
+            'later alias() on another object' => [$bootstrap($call($throttle)."\$registry->alias({$other});"), true],
+            'another withMiddleware() callback' => [['bootstrap/app.php' => str_replace('->create()', "->withMiddleware(function (Middleware \$middleware): void {\n        {$call($unrelated)}})\n    ->create()", self::laravel11Bootstrap($call($throttle)))], true],
+            'duplicate key ending in the throttle' => [$bootstrap($call('['.trim($other, '[]').', '.trim($throttle, '[]').']')), true],
+            'duplicate key starting with the throttle' => [$bootstrap($call('['.trim($throttle, '[]').', '.trim($other, '[]').']')), false],
+            'nullsafe call before the throttle' => [$bootstrap("\$middleware?->alias({$throttle});\n        ".$call($throttle)), true],
+            'conditional throttle before an unrelated call' => [$bootstrap("if (PHP_OS_FAMILY === 'Linux') {\n            {$call($throttle)}}\n        ".$call($unrelated)), false],
+            'conditional throttle after an unrelated call' => [$bootstrap($call($unrelated)."if (PHP_OS_FAMILY === 'Linux') {\n            {$call($throttle)}}"), true],
+            'later call spreading a list beside the throttle' => [$bootstrap($call($other).$call('[...$shared, '.trim($throttle, '[]').']')), true],
+            'returned call is the throttle' => [$bootstrap($call($other)."return \$middleware->alias({$throttle});"), true],
+            'throttle before another call in its chain' => [$bootstrap($call($other)."\$middleware->alias({$throttle})->trustProxies('*');"), true],
+            'arrow function dropping the throttle' => [$arrow("->alias({$throttle})->alias({$unrelated})"), false],
+            'callback given by name' => [['bootstrap/app.php' => str_replace('withMiddleware(function', 'withMiddleware(callback: function', self::laravel11Bootstrap($call($other).$call($throttle)))], true],
+            'later call after a return' => [$bootstrap($call($throttle)."return;\n        ".$call($other)), true],
+            'conditional throttle after another is dropped' => [$bootstrap($call($other).$call($unrelated)."if (PHP_OS_FAMILY === 'Linux') {\n            {$call($throttle)}}"), true],
+            'later call after a condition whose closure returns' => [$bootstrap($call($throttle)."if (PHP_OS_FAMILY === 'Linux') {\n            \$middleware->redirectGuestsTo(function () {\n                return '/login';\n            });\n        }\n        ".$call($other)), false],
+            'later call with a duplicate key' => [$bootstrap($call($throttle).$call('['.trim($unrelated, '[]').', '.trim($unrelated, '[]').']')), false],
+            'Kernel $middlewareAliases throttle over $routeMiddleware' => [$kernel("protected \$routeMiddleware = {$other};\n    protected \$middlewareAliases = {$throttle};"), true],
+            'Kernel $routeMiddleware throttle under $middlewareAliases' => [$kernel("protected \$routeMiddleware = {$throttle};\n    protected \$middlewareAliases = {$other};"), false],
+            'Kernel $routeMiddleware throttle declared last' => [$kernel("protected \$middlewareAliases = {$other};\n    protected \$routeMiddleware = {$throttle};"), false],
+            'Kernel $routeMiddleware name $middlewareAliases lacks' => [$kernel("protected \$routeMiddleware = {$throttle};\n    protected \$middlewareAliases = {$unrelated};"), true],
+        ];
+    }
+
+    /**
+     * @dataProvider replacedThrottleAliasProvider
+     */
+    #[DataProvider('replacedThrottleAliasProvider')]
+    public function test_throttle_alias_a_later_call_drops_is_the_framework_one_again(string $first, string $last): void
+    {
+        $result = $this->analyzeApp([
+            'bootstrap/app.php' => self::laravel11Bootstrap("\$middleware->alias(['throttle' => {$first}]);\n        \$middleware->alias(['locale' => \\App\\Http\\Middleware\\SetLocale::class]);\n        {$last}"),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\LoginController;\n\nRoute::post('/login', [LoginController::class, 'store'])->middleware('throttle:5,1');\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function replacedThrottleAliasProvider(): array
+    {
+        $other = '\\Illuminate\\Cookie\\Middleware\\EncryptCookies::class';
+
+        return [
+            'not a throttle, dropped' => [$other, ''],
+            'a throttle, dropped, then replaced in a condition' => ['\\Illuminate\\Routing\\Middleware\\ThrottleRequests::class', "if (PHP_OS_FAMILY === 'Linux') {\n            \$middleware->alias(['throttle' => {$other}]);\n        }"],
+        ];
+    }
+
+    /**
+     * @dataProvider replacedFrameworkThrottleProvider
+     */
+    #[DataProvider('replacedFrameworkThrottleProvider')]
+    public function test_framework_throttle_alias_is_replaced_only_by_a_call_not_known_to_be_conditional(string $bootstrap, bool $throttled): void
+    {
+        $result = $this->analyzeApp([
+            'bootstrap/app.php' => $bootstrap,
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\LoginController;\n\nRoute::post('/login', [LoginController::class, 'store'])->middleware('throttle:5,1');\n",
+        ]);
+
+        $throttled ? $this->assertPassed($result) : $this->assertFailed($result);
+        $this->assertSame($throttled ? [] : ['Login route "/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * bootstrap/app.php files that register 'throttle' as a class that does not throttle,
+     * and whether the framework's throttle may still be the one in force.
+     *
+     * @return array<string, array{string, bool}>
+     */
+    public static function replacedFrameworkThrottleProvider(): array
+    {
+        $alias = "\$middleware->alias(['throttle' => \\Illuminate\\Cookie\\Middleware\\EncryptCookies::class]);";
+        $throttle = "\$middleware->alias(['throttle' => \\Illuminate\\Routing\\Middleware\\ThrottleRequests::class]);";
+        $unrelated = "\$middleware->alias(['locale' => \\App\\Http\\Middleware\\SetLocale::class]);";
+        $testing = "env('APP_ENV') === 'testing'";
+        $if = "if ({$testing}) {\n            {$alias}\n        }";
+
+        return [
+            'in an if' => [self::laravel11Bootstrap($if), true],
+            'in an else' => [self::laravel11Bootstrap("if ({$testing}) {\n        } else {\n            {$alias}\n        }"), true],
+            'in a short-circuit' => [self::laravel11Bootstrap("{$testing} && {$alias}"), true],
+            'in a ternary' => [self::laravel11Bootstrap("{$testing} ? ".rtrim($alias, ';').' : null;'), true],
+            'in a match arm' => [self::laravel11Bootstrap("match (env('APP_ENV')) {\n            'testing' => ".rtrim($alias, ';').",\n            default => null,\n        };"), true],
+            'in a switch case' => [self::laravel11Bootstrap("switch (env('APP_ENV')) {\n            case 'testing':\n                {$alias}\n        }"), true],
+            'after an early return' => [self::laravel11Bootstrap("if (! ({$testing})) {\n            return;\n        }\n        {$alias}"), true],
+            'after an early return beside a closure that returns' => [self::laravel11Bootstrap("if (! ({$testing})) {\n            return;\n        } else {\n            \$middleware->redirectGuestsTo(function () {\n                return '/login';\n            });\n        }\n        {$alias}"), true],
+            'right of an or' => [self::laravel11Bootstrap("app()->isProduction() || {$alias}"), true],
+            'right of a null coalesce' => [self::laravel11Bootstrap("env('CUSTOM_THROTTLE') ?? {$alias}"), true],
+            'in a foreach' => [self::laravel11Bootstrap("foreach (array_filter([{$testing}]) as \$on) {\n            {$alias}\n        }"), true],
+            'in a catch' => [self::laravel11Bootstrap("try {\n            \\App\\Support\\Boot::check();\n        } catch (\\Throwable) {\n            {$alias}\n        }"), true],
+            'in an if, before an unrelated call' => [self::laravel11Bootstrap("{$if}\n        {$unrelated}"), true],
+            'in an if, after an unrelated call' => [self::laravel11Bootstrap("{$unrelated}\n        {$if}"), true],
+            'throttle in an if, then a call in a closure' => [self::laravel11Bootstrap("if ({$testing}) {\n            {$throttle}\n        }\n        tap(\$middleware, function (\$middleware) {\n            {$alias}\n        });"), true],
+            'unconditional' => [self::laravel11Bootstrap($alias), false],
+            'in an if, before an unconditional one' => [self::laravel11Bootstrap("{$if}\n        {$alias}"), false],
+            'unconditional, before one in an if' => [self::laravel11Bootstrap("{$alias}\n        {$if}"), false],
+            'left of a short-circuit' => [self::laravel11Bootstrap(rtrim($alias, ';')." && {$testing};"), false],
+            'in a try' => [self::laravel11Bootstrap("try {\n            {$alias}\n        } catch (\\Throwable) {\n        }"), false],
+            'in a closure the callback runs' => [self::laravel11Bootstrap("tap(\$middleware, function (\$middleware) {\n            {$alias}\n        });"), false],
+            'in a callback held in a variable' => ["<?php\n\nuse Illuminate\\Foundation\\Application;\n\n\$configure = function (\$middleware) {\n    {$alias}\n};\n\nreturn Application::configure()->withMiddleware(\$configure)->create();\n", false],
+        ];
+    }
+
     public function test_route_to_a_controller_whose_parent_throttles_passes(): void
     {
         $parent = <<<'PHP'

@@ -17,6 +17,7 @@ use ShieldCI\Concerns\DetectsLaravelVersion;
 use ShieldCI\Concerns\ReadsMiddlewareConfigurator;
 use ShieldCI\Concerns\TracksImportedNames;
 use ShieldCI\Support\BootstrapRouteParser;
+use ShieldCI\Support\FunctionScopeIndex;
 use ShieldCI\Support\MiddlewareThrottleDetector;
 
 /**
@@ -2933,7 +2934,11 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
     /**
      * Route middleware aliases the app registers, mapped to their classes: the
      * Kernel's $middlewareAliases / $routeMiddleware (Laravel 10 and earlier) and
-     * $middleware->alias([...]) in bootstrap/app.php (Laravel 11+).
+     * $middleware->alias([...]) in bootstrap/app.php (Laravel 11+). Laravel merges
+     * $middlewareAliases over $routeMiddleware, and each alias() call replaces every alias
+     * set by the calls before it. Only a call that surely runs (see configuratorCallRuns()) and
+     * whose entries are all read takes an earlier alias away, and one that runs on a
+     * condition does not take away the 'throttle' Laravel registers itself.
      *
      * Runs before any other file's imports are tracked, so it leaves no table to
      * put back.
@@ -2951,9 +2956,11 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
             $this->trackFileImports($ast);
             foreach ($this->parser->findNodes($ast, Node\Stmt\Property::class) as $property) {
                 foreach ($property instanceof Node\Stmt\Property ? $property->props : [] as $prop) {
-                    if (in_array($prop->name->toString(), ['middlewareAliases', 'routeMiddleware'], true)
+                    $name = $prop->name->toString();
+                    if (in_array($name, ['middlewareAliases', 'routeMiddleware'], true)
                         && $prop->default instanceof Node\Expr\Array_) {
-                        $aliases += $this->aliasesIn($prop->default);
+                        $read = $this->aliasesIn($prop->default);
+                        $aliases = $name === 'middlewareAliases' ? $read + $aliases : $aliases + $read;
                     }
                 }
             }
@@ -2963,15 +2970,117 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         if (file_exists($bootstrapPath)) {
             $ast = $this->parser->parseFile($bootstrapPath);
             $this->trackFileImports($ast);
-            foreach ($this->parser->findMethodCalls($ast, 'alias') as $call) {
-                $first = $call instanceof Node\Expr\MethodCall ? ($call->args[0] ?? null) : null;
-                if ($first instanceof Node\Arg && $first->value instanceof Node\Expr\Array_) {
-                    $aliases += $this->aliasesIn($first->value);
+            $custom = [];
+            $frameworkThrottle = [];
+            $index = new FunctionScopeIndex($ast);
+            $runs = $this->configuratorCallRuns($ast, $index);
+            $calls = array_filter($this->parser->findMethodCalls($ast, 'alias'), static fn (Node $call): bool => $call instanceof Node\Expr\MethodCall);
+            // As written, but a chain, whose calls share a start, keeps its last call first where
+            // it may not run: an alias already read is not replaced there
+            $order = static fn (Node\Expr\MethodCall $call): array => [$call->getStartFilePos(), ($runs[spl_object_id($call)] ?? false) ? $call->name->getStartFilePos() : 0];
+            usort($calls, static fn (Node\Expr\MethodCall $a, Node\Expr\MethodCall $b): int => $order($a) <=> $order($b));
+            foreach ($calls as $call) {
+                $first = $call->args[0] ?? null;
+                if (! $first instanceof Node\Arg || ! $first->value instanceof Node\Expr\Array_) {
+                    continue;
+                }
+
+                $read = $this->aliasesIn($first->value);
+                $surelyRuns = $runs[spl_object_id($call)] ?? null;
+                if ($surelyRuns === false || ($surelyRuns === null && $this->runsOnCondition($call, $index))) {
+                    $frameworkThrottle += array_intersect_key($read, ['throttle' => true]);
+                }
+                if ($surelyRuns !== true) {
+                    $custom += array_diff_key($read, $frameworkThrottle);
+                } elseif (array_filter($first->value->items, fn (Node\ArrayItem $item): bool => $this->aliasesIn(new Node\Expr\Array_([$item])) === []) === []) {
+                    // Dropping the app's 'throttle' brings back the framework's, which a later
+                    // call that may not run does not take away either
+                    $frameworkThrottle += array_intersect_key($custom, ['throttle' => true]);
+                    $custom = $read;
+                } else {
+                    $custom = $read + $custom;
                 }
             }
+            $aliases += $custom;
         }
 
         return $aliases;
+    }
+
+    /**
+     * Whether calls in the withMiddleware() callback in bootstrap/app.php run whenever the
+     * callback does, by spl_object_id(): true for those chained from the callback's parameter
+     * in a statement of its own body, false for any after a statement that may return early.
+     * Any other call is left out, as is every call when withMiddleware() is called more than
+     * once, as each callback configures a Middleware of its own.
+     *
+     * @param  array<Node>  $ast
+     * @return array<int, bool>
+     */
+    private function configuratorCallRuns(array $ast, FunctionScopeIndex $index): array
+    {
+        $with = $this->parser->findMethodCalls($ast, 'withMiddleware');
+        $callback = count($with) === 1 && $with[0] instanceof Node\Expr\MethodCall ? $this->callArgument($with[0], 0, 'callback') : null;
+        $parameter = $callback instanceof Node\Expr\Closure || $callback instanceof Node\Expr\ArrowFunction ? ($callback->params[0]->var ?? null) : null;
+        if (! $callback instanceof Node\FunctionLike || ! $parameter instanceof Node\Expr\Variable) {
+            return [];
+        }
+
+        $runs = [];
+        $returned = false;
+        foreach ($callback->getStmts() ?? [] as $statement) {
+            if ($returned) {
+                foreach ($this->parser->findNodes([$statement], Node\Expr\MethodCall::class) as $call) {
+                    $runs[spl_object_id($call)] = false;
+                }
+
+                continue;
+            }
+
+            if (! $statement instanceof Node\Stmt\Expression && ! $statement instanceof Node\Stmt\Return_) {
+                // A return in a nested function leaves only that function
+                foreach ($this->parser->findNodes([$statement], Node\Stmt\Return_::class) as $return) {
+                    $returned = $returned || $index->scopeOf($return) === $index->scopeOf($statement);
+                }
+
+                continue;
+            }
+
+            $chain = [];
+            for ($expr = $statement->expr; $expr instanceof Node\Expr\MethodCall; $expr = $expr->var) {
+                $chain[spl_object_id($expr)] = true;
+            }
+            if ($expr instanceof Node\Expr\Variable && $expr->name === $parameter->name) {
+                $runs += $chain;
+            }
+            $returned = $statement instanceof Node\Stmt\Return_;
+        }
+
+        return $runs;
+    }
+
+    /**
+     * Whether a call sits in code that runs only on some condition: a branch, a loop body
+     * (not that of do-while, which runs once), a catch, or the right operand of &&, ||, and,
+     * or or ??.
+     */
+    private function runsOnCondition(Node $call, FunctionScopeIndex $index): bool
+    {
+        for ($node = $call; ($parent = $index->parentOf($node)) !== null; $node = $parent) {
+            $conditional = match (true) {
+                $parent instanceof Node\Stmt\If_, $parent instanceof Node\Stmt\While_, $parent instanceof Node\Expr\Ternary => $node !== $parent->cond,
+                $parent instanceof Node\Expr\BinaryOp\BooleanAnd, $parent instanceof Node\Expr\BinaryOp\BooleanOr,
+                $parent instanceof Node\Expr\BinaryOp\LogicalAnd, $parent instanceof Node\Expr\BinaryOp\LogicalOr,
+                $parent instanceof Node\Expr\BinaryOp\Coalesce => $node === $parent->right,
+                default => $parent instanceof Node\Stmt\Case_ || $parent instanceof Node\MatchArm || $parent instanceof Node\Stmt\For_
+                    || $parent instanceof Node\Stmt\Foreach_ || $parent instanceof Node\Stmt\Catch_,
+            };
+            if ($conditional) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

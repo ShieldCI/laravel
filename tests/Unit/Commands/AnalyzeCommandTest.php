@@ -5862,6 +5862,33 @@ PHP);
 
     /** @test */
     #[Test]
+    public function a_failure_notification_is_redacted_like_a_report(): void
+    {
+        $message = 'Unable to boot: kJ83hdQ0zLm29XvbT5 is not a valid license, '.implode('', ['AIza', 'SyD3x9K2mQ7rT5vW8yB1nC4fG6hJ0kL2pZs']);
+        $manager = Mockery::mock(AnalyzerManager::class);
+        $manager->shouldReceive('getAnalyzers')->andThrow(new RuntimeException($message));
+        $manager->shouldIgnoreMissing();
+        $app = $this->app;
+        $this->assertNotNull($app);
+        $app->instance(AnalyzerManager::class, $manager);
+        config(['app.url' => 'https://admin:Hunter2Pass@acme.test', 'app.name' => 'Shop']);
+        Http::fake(['api.test.shieldci.com/api/reports/failure' => Http::response(['success' => true])]);
+
+        $withoutUpload = [Artisan::call('shield:analyze'), Artisan::output()];
+        $withUpload = [Artisan::call('shield:analyze', ['--report' => true]), Artisan::output()];
+
+        $this->assertSame($withoutUpload, $withUpload);
+        $this->assertStringContainsString('kJ83hdQ0zLm29XvbT5', $withUpload[1]);
+
+        $request = Http::recorded()->map(static fn (array $pair): mixed => $pair[0]->data())->first();
+        $this->assertSame('Unable to boot: *** is not a valid license, ***', data_get($request, 'error_message'));
+        $this->assertSame('https://***:***@acme.test', data_get($request, 'metadata.app_url'));
+        $this->assertSame('Shop', data_get($request, 'metadata.app_name'));
+        $this->assertSame('uncaught_exception', data_get($request, 'failure_reason'));
+    }
+
+    /** @test */
+    #[Test]
     public function a_failure_notification_is_sent_when_truncation_splits_a_multibyte_character(): void
     {
         // The sanitizer caps the message at 500 bytes, which can cut a two-byte character in

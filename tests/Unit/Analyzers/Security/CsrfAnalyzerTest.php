@@ -4470,6 +4470,738 @@ PHP));
         ];
     }
 
+    /**
+     * @dataProvider bootstrapMiddlewareAliasProvider
+     *
+     * @param  list<string>  $messages
+     */
+    #[DataProvider('bootstrapMiddlewareAliasProvider')]
+    public function test_bootstrap_web_group_entry_is_read_by_the_alias_or_group_it_names(string $statement, array $messages): void
+    {
+        $default = version_compare(app()->version(), '13.0.0', '>=') ? 'PreventRequestForgery' : 'ValidateCsrfToken';
+
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'bootstrap/app.php' => $this->bootstrapConfiguring(str_replace('DefaultCsrf', "\\Illuminate\\Foundation\\Http\\Middleware\\{$default}", $statement)),
+        ]);
+
+        $this->assertSame(
+            array_map(fn (string $message): string => str_replace('DefaultCsrf', $default, $message), $messages),
+            array_map(fn ($issue) => $issue->message, $result->getIssues()),
+        );
+    }
+
+    /**
+     * Each case: the withMiddleware() statements, with DefaultCsrf for the class the running
+     * Laravel's web group holds, and the messages reported.
+     *
+     * @return array<string, array{string, list<string>}>
+     */
+    public static function bootstrapMiddlewareAliasProvider(): array
+    {
+        $app = '\\App\\Http\\Middleware\\VerifyCsrfToken::class';
+        $guard = '\\App\\Http\\Middleware\\FormTokenGuard::class';
+        $other = '\\App\\Http\\Middleware\\ShareViewState::class';
+        $session = '\\Illuminate\\Session\\Middleware\\StartSession::class';
+        $alias = "\$middleware->alias(['csrf' => {$app}]);";
+        $group = "\$middleware->group('web', [{$session}, 'csrf']);";
+        $bare = "\$middleware->group('web', [{$session}]);";
+        $redefined = ['web middleware group redefined without CSRF middleware'];
+        $removed = ['DefaultCsrf removed from web middleware group'];
+        $aliasRemoved = ['VerifyCsrfToken removed from web middleware group'];
+
+        return [
+            // Protected: the entry resolves to CSRF middleware
+            'alias registered before the group' => ["{$alias} {$group}", []],
+            'alias registered after the group' => ["{$group} {$alias}", []],
+            'alias chained before the group' => ["\$middleware->alias(['csrf' => {$app}])->group('web', [{$session}, 'csrf']);", []],
+            'alias chained after the group' => ["\$middleware->group('web', [{$session}, 'csrf'])->alias(['csrf' => {$app}]);", []],
+            'alias of the framework class' => ["\$middleware->alias(['csrf' => DefaultCsrf::class]); {$group}", []],
+            'alias of a subclass without a CSRF name' => ["\$middleware->alias(['csrf' => {$guard}]); {$group}", []],
+            'alias of a string' => ["\$middleware->alias(['csrf' => 'App\\Http\\Middleware\\FormTokenGuard']); {$group}", []],
+            'alias of a string with a leading backslash' => ["\$middleware->alias(['csrf' => '\\App\\Http\\Middleware\\FormTokenGuard']); {$group}", []],
+            'alias with parameters' => ["{$alias} \$middleware->group('web', [{$session}, 'csrf:strict']);", []],
+            'alias given by argument name' => ["\$middleware->alias(aliases: ['csrf' => {$app}]); {$group}", []],
+            'alias after a closure that returns' => ["\$middleware->redirectGuestsTo(function () { return '/login'; }); {$alias} {$group}", []],
+            'alias added by appendToGroup()' => ["{$alias} {$bare} \$middleware->appendToGroup('web', 'csrf');", []],
+            'alias added by prependToGroup()' => ["{$alias} {$bare} \$middleware->prependToGroup('web', ['csrf']);", []],
+            'alias added by web(append:)' => ["{$alias} {$bare} \$middleware->web(append: 'csrf');", []],
+            'alias added by web(prepend:)' => ["{$alias} {$bare} \$middleware->web(prepend: ['csrf']);", []],
+            'alias replaces the class in web(replace:)' => ["{$alias} \$middleware->web(replace: [DefaultCsrf::class => 'csrf']);", []],
+            'alias replaces the class in replaceInGroup()' => ["{$alias} \$middleware->replaceInGroup('web', DefaultCsrf::class, 'csrf');", []],
+            'class removed and the alias appended' => ["{$alias} \$middleware->web(remove: DefaultCsrf::class, append: 'csrf');", []],
+            'class removed while the alias stays' => ["{$alias} \$middleware->group('web', [{$app}, 'csrf']); \$middleware->removeFromGroup('web', {$app});", []],
+            'alias removed while the class stays' => ["{$alias} \$middleware->group('web', [{$app}, 'csrf']); \$middleware->removeFromGroup('web', 'csrf');", []],
+            'group holding the class' => ["\$middleware->group('form', [{$app}]); \$middleware->group('web', [{$session}, 'form']);", []],
+            'group holding the alias' => ["{$alias} \$middleware->group('form', ['csrf']); \$middleware->group('web', [{$session}, 'form']);", []],
+            'group the class is appended to' => ["\$middleware->appendToGroup('form', {$app}); \$middleware->group('web', [{$session}, 'form']);", []],
+            'group whose entry is replaced with the class' => ["\$middleware->group('form', [{$other}])->replaceInGroup('form', {$other}, {$app}); \$middleware->group('web', ['form']);", []],
+            'group name wins over an alias' => ["\$middleware->alias(['form' => {$other}]); \$middleware->group('form', [{$app}]); \$middleware->group('web', ['form']);", []],
+            'nested groups that hold each other' => ["\$middleware->group('form', ['inner']); \$middleware->group('inner', ['form', {$app}]); \$middleware->group('web', ['form']);", []],
+            'alias unpacked before the literal key' => ["\$middleware->alias([...\$more, 'csrf' => {$app}]); {$group}", []],
+
+            'alias inserted after an entry' => ["{$alias} {$bare} \$middleware->insertAfterInGroup('web', {$session}, 'csrf');", []],
+            'alias inserted before an entry' => ["{$alias} {$bare} \$middleware->insertBeforeInGroup('web', {$session}, ['csrf']);", []],
+            'class inserted after an entry' => ["{$bare} \$middleware->insertAfterInGroup('web', {$session}, {$app});", []],
+            'class inserted into a nested group' => ["\$middleware->group('form', [{$other}]); \$middleware->insertAfterInGroup('form', {$other}, {$app}); \$middleware->group('web', [{$session}, 'form']);", []],
+            'class removed and inserted beside a default entry' => ["\$middleware->web(remove: DefaultCsrf::class)->insertAfterInGroup('web', {$session}, {$app});", []],
+            'class inserted beside an inserted entry replacement' => ["{$bare} \$middleware->replaceInGroup('web', {$session}, {$other})->insertAfterInGroup('web', {$session}, {$app});", []],
+            'other middleware inserted beside the class' => ["\$middleware->insertBeforeInGroup('web', DefaultCsrf::class, {$other});", []],
+            'class replaced with a list that holds it in replaceInGroup()' => ["\$middleware->replaceInGroup('web', DefaultCsrf::class, [{$other}, DefaultCsrf::class]);", []],
+            'class replaced with a list that holds it in web(replace:)' => ["\$middleware->web(replace: [DefaultCsrf::class => [{$other}, DefaultCsrf::class]]);", []],
+            'class replaced with a list that holds an alias' => ["{$alias} \$middleware->web(replace: [DefaultCsrf::class => [{$other}, 'csrf']]);", []],
+            'group with the class chained last' => ["\$middleware->group('web', [{$session}])->group('web', [{$session}, {$app}]);", []],
+            'class chained in as the last replacement' => ["\$middleware->replaceInGroup('web', DefaultCsrf::class, {$other})->replaceInGroup('web', DefaultCsrf::class, {$app});", []],
+            'alias() assigned to a variable' => ["\$m = \$middleware->alias(['csrf' => {$app}]); {$group}", []],
+            'alias() on a variable assigned the configurator chain' => ["\$m = \$middleware->trimStrings(); \$m->alias(['csrf' => {$app}]); {$group}", []],
+
+            // Not settled: no finding
+            'entry inserted that cannot be read' => ["{$bare} \$middleware->insertAfterInGroup('web', {$session}, \$guard);", []],
+            'class inserted into a nested group beside an entry that cannot be read' => ["\$middleware->group('form', [{$other}])->insertAfterInGroup('form', \$entry, {$app}); \$middleware->group('web', ['form']);", []],
+            'api group an unreadable append may protect' => ["\$middleware->api(append: \$extra); \$middleware->group('web', [{$session}, 'api']);", []],
+            'alias with a computed target' => ["\$middleware->alias(['csrf' => config('form.guard')]); {$group}", []],
+            'alias registered conditionally' => ["if (\$strict) { {$alias} } {$group}", []],
+            'alias replaced conditionally' => ["{$alias} if (\$strict) { \$middleware->alias(['csrf' => {$other}]); } {$group}", []],
+            'alias replaced after an early return' => ["{$alias} {$group} if (\$strict) { return; } \$middleware->alias(['csrf' => {$other}]);", []],
+            'group that cannot be read' => ["\$middleware->group('form', \$entries); \$middleware->group('web', ['form']);", []],
+            'group a conditional append may protect' => ["\$middleware->group('form', [{$other}]); if (\$strict) { \$middleware->appendToGroup('form', {$app}); } \$middleware->group('web', ['form']);", []],
+
+            // Reported: the entry resolves to no CSRF middleware
+            'alias of another class' => ["\$middleware->alias(['csrf' => {$other}]); {$group}", $redefined],
+            'class inserted beside an entry the group does not hold' => ["{$bare} \$middleware->insertAfterInGroup('web', {$other}, {$app});", $redefined],
+            'class inserted beside an entry that cannot be read' => ["{$bare} \$middleware->insertAfterInGroup('web', \$entry, {$app});", $redefined],
+            'other class inserted beside an entry that cannot be read' => ["{$bare} \$middleware->insertAfterInGroup('web', \$entry, {$other});", $redefined],
+            'insert overwritten by a later replacement' => ["{$bare} \$middleware->insertAfterInGroup('web', {$session}, {$app})->replaceInGroup('web', {$session}, {$other});", $redefined],
+            'class inserted into a nested group beside an entry it does not hold' => ["\$middleware->insertAfterInGroup('form', {$other}, {$app}); \$middleware->group('web', ['form']);", $redefined],
+            'class removed and an entry inserted that cannot be read' => ["\$middleware->web(remove: DefaultCsrf::class)->insertAfterInGroup('web', {$session}, \$guard);", $removed],
+            'class replaced with a list without CSRF middleware' => ["\$middleware->replaceInGroup('web', DefaultCsrf::class, [{$other}, {$session}]);", ['DefaultCsrf replaced in web middleware group']],
+            'class replaced with an empty list' => ['$middleware->web(replace: [DefaultCsrf::class => []]);', ['DefaultCsrf replaced in web middleware group']],
+            'group without the class chained last' => ["\$middleware->group('web', [{$session}, {$app}])->group('web', [{$session}]);", $redefined],
+            'class chained out by the last replacement' => ["\$middleware->replaceInGroup('web', DefaultCsrf::class, {$app})->replaceInGroup('web', DefaultCsrf::class, {$other});", ['DefaultCsrf replaced in web middleware group']],
+            'api group with a readable prepend' => ["\$middleware->api(prepend: [{$other}]); \$middleware->group('web', [{$session}, 'api']);", $redefined],
+            'api group with a readable removal and replacement' => ["\$middleware->api(remove: {$session}, replace: [{$session} => {$other}]); \$middleware->group('web', [{$session}, 'api']);", $redefined],
+            'no alias registered' => [$group, $redefined],
+            'alias registered but not in the group' => ["{$alias} {$bare}", $redefined],
+            'alias replaced by a later alias() call' => ["{$alias} \$middleware->alias(['view' => {$other}]); {$group}", $redefined],
+            'alias replaced by a later chained alias() call' => ["\$middleware->alias(['csrf' => {$app}])->alias(['view' => {$other}]); {$group}", $redefined],
+            'alias key that looks like CSRF middleware' => ["\$middleware->alias(['VerifyCsrfToken' => {$other}]); \$middleware->group('web', [{$session}, 'VerifyCsrfToken']);", $redefined],
+            'alias of an alias' => ["\$middleware->alias(['csrf' => {$app}, 'form' => 'csrf']); \$middleware->group('web', ['form']);", $redefined],
+            'class entries beside a computed alias() argument' => ["\$middleware->alias(\$aliases); \$middleware->group('web', [{$session}, 'throttle:web']);", $redefined],
+            'entry removed beside a computed alias() argument' => ["\$middleware->alias(\$aliases); {$group} \$middleware->removeFromGroup('web', 'csrf');", $redefined],
+            'group without CSRF middleware' => ["\$middleware->group('form', [{$other}]); \$middleware->group('web', ['form']);", $redefined],
+            'group the class is removed from' => ["\$middleware->group('form', [{$app}]); \$middleware->removeFromGroup('form', {$app}); \$middleware->group('web', ['form']);", $redefined],
+            'group holding itself' => ["\$middleware->group('form', ['form']); \$middleware->group('web', ['form']);", $redefined],
+            'alias removed from the group' => ["{$alias} {$group} \$middleware->removeFromGroup('web', 'csrf');", $aliasRemoved],
+            'alias swapped in and then removed' => ["{$alias} \$middleware->web(replace: [DefaultCsrf::class => 'csrf'], remove: 'csrf');", $aliasRemoved],
+            'group entry removed' => ["\$middleware->group('form', [{$app}]); \$middleware->group('web', ['form']); \$middleware->web(remove: ['form']);", $aliasRemoved],
+            'alias replaced in the group' => ["{$alias} {$group} \$middleware->replaceInGroup('web', 'csrf', {$other});", ['VerifyCsrfToken replaced in web middleware group']],
+            'class replaced with an alias of another class' => ["\$middleware->alias(['csrf' => {$other}]); \$middleware->web(replace: [DefaultCsrf::class => 'csrf']);", ['DefaultCsrf replaced in web middleware group']],
+            'class removed and an alias of another class appended' => ["\$middleware->alias(['csrf' => {$other}]); \$middleware->web(remove: DefaultCsrf::class, append: 'csrf');", $removed],
+            'class removed and an unregistered name appended' => ["\$middleware->web(remove: DefaultCsrf::class, append: 'csrf');", $removed],
+            // Nothing registered under a name that cannot be read answers for one not registered in sight
+            'alias that may be registered inserted' => ["\$middleware->alias(\$aliases); {$bare} \$middleware->insertAfterInGroup('web', {$session}, 'csrf');", $redefined],
+            'computed alias() argument' => ["\$middleware->alias(\$aliases); {$group}", $redefined],
+            'aliases unpacked' => ["\$middleware->alias([...\$aliases]); {$group}", $redefined],
+            'alias with a computed key' => ["\$middleware->alias([\$name => {$app}]); {$group}", $redefined],
+            'configurator handed to a helper' => ["FormGuard::register(\$middleware); {$group}", $redefined],
+            'group changed under a computed name' => ["\$middleware->group('form', [{$other}]); \$middleware->group(\$name, [{$app}]); \$middleware->group('web', ['form']);", $redefined],
+            'class under a constant name' => ["\$middleware->alias([Alias::CSRF => {$app}]); {$group}", $redefined],
+            'class replaced beside a computed alias() argument' => ["\$middleware->alias(\$aliases); \$middleware->web(replace: [DefaultCsrf::class => 'csrf']);", ['DefaultCsrf replaced in web middleware group']],
+            // An append that cannot be read does not answer for a removal, whether a variable or a possible alias
+            'class removed and a possible alias appended' => ["\$middleware->alias(\$aliases); \$middleware->web(remove: DefaultCsrf::class, append: 'csrf');", $removed],
+        ];
+    }
+
+    /**
+     * @dataProvider listReplacementSeverityProvider
+     */
+    #[DataProvider('listReplacementSeverityProvider')]
+    public function test_replacement_by_a_list_without_csrf_middleware_is_graded_by_whether_it_is_read(string $list, Severity $severity, ?string $replacement): void
+    {
+        $result = $this->analyzeBootstrapMiddleware(
+            "\$middleware->group('web', [\\App\\Http\\Middleware\\VerifyCsrfToken::class]);\n        \$middleware->replaceInGroup('web', \\App\\Http\\Middleware\\VerifyCsrfToken::class, {$list});"
+        );
+
+        $this->assertIssueCount(1, $result);
+        $this->assertSame('VerifyCsrfToken replaced in web middleware group', $result->getIssues()[0]->message);
+        $this->assertEquals($severity, $result->getIssues()[0]->severity);
+        $this->assertSame($replacement, $result->getIssues()[0]->metadata['replacement']);
+    }
+
+    /**
+     * @return array<string, array{string, Severity, string|null}>
+     */
+    public static function listReplacementSeverityProvider(): array
+    {
+        return [
+            'a list that is read' => ["['auth', 'verified']", Severity::High, 'auth, verified'],
+            'a list with an entry that cannot be read' => ["['auth', \$guard]", Severity::Medium, null],
+        ];
+    }
+
+    /**
+     * @dataProvider providerAliasProvider
+     */
+    #[DataProvider('providerAliasProvider')]
+    public function test_alias_a_provider_registers_is_read(string $method, bool $webReported, bool $routeReported, string $statement = ''): void
+    {
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'app/Providers/FormServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse App\\Http\\Middleware\\FormTokenGuard;\nuse App\\Http\\Middleware\\ShareViewState;\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass FormServiceProvider extends ServiceProvider\n{\n    {$method}\n}\n",
+            'bootstrap/app.php' => $this->bootstrapConfiguring("{$statement} \$middleware->group('web', ['csrf']);"),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware('csrf');\n",
+        ]);
+
+        $messages = array_map(fn ($issue) => $issue->message, $result->getIssues());
+        $this->assertSame($webReported, in_array('web middleware group redefined without CSRF middleware', $messages, true));
+        $this->assertSame($routeReported, in_array('POST route in custom route file missing CSRF protection - no "web" middleware detected', $messages, true));
+    }
+
+    /**
+     * Each case: the provider's methods, whether the web group and a custom route that both name
+     * 'csrf' are reported, and a withMiddleware() statement.
+     *
+     * @return array<string, array{0: string, 1: bool, 2: bool, 3?: string}>
+     */
+    public static function providerAliasProvider(): array
+    {
+        $alias = "Route::aliasMiddleware('csrf', FormTokenGuard::class);";
+        $other = "Route::aliasMiddleware('csrf', ShareViewState::class);";
+        $bootstrap = "\$middleware->alias(['csrf' => \\App\\Http\\Middleware\\FormTokenGuard::class]);";
+
+        return [
+            'boot() on the Route facade' => ["public function boot(): void { {$alias} }", false, false],
+            'boot() on the container router' => ["public function boot(): void { \$this->app['router']->aliasMiddleware('csrf', FormTokenGuard::class); }", false, false],
+            'boot() in a chain' => ["public function boot(): void { Route::aliasMiddleware('view', ShareViewState::class)->aliasMiddleware('csrf', FormTokenGuard::class); }", false, false],
+            'register()' => ["public function register(): void { {$alias} }", false, false],
+            'another class' => ["public function boot(): void { {$other} }", true, true],
+            'another class over a bootstrap alias' => ["public function boot(): void { {$other} }", true, true, $bootstrap],
+            'a method Laravel never runs' => ["public function unused(): void { {$alias} }", true, true],
+            // A name that cannot be read is no reason to withhold the web group finding
+            'a computed name' => ['public function boot(): void { foreach ($this->guards as $name => $class) { Route::aliasMiddleware($name, $class); } }', true, true],
+            'a class under a constant name' => ['public function boot(): void { Route::aliasMiddleware(self::CSRF, FormTokenGuard::class); }', true, true],
+            'a group under a computed name' => ['public function boot(): void { foreach ($this->groups as $group) { Route::middlewareGroup($group, [FormTokenGuard::class]); } }', true, true],
+            'aliases the Kernel sets' => ["public function boot(): void { \$this->app->make(\\Illuminate\\Contracts\\Http\\Kernel::class)->setMiddlewareAliases(['csrf' => FormTokenGuard::class]); }", true, true],
+            'groups the Kernel sets' => ["public function boot(): void { \$this->app->make(\\Illuminate\\Contracts\\Http\\Kernel::class)->setMiddlewareGroups(['csrf' => [FormTokenGuard::class]]); }", true, true],
+            'flushed groups' => ['public function boot(): void { Route::flushMiddlewareGroups(); }', true, true],
+            // Not settled: the web group is not reported, and the route stays reported
+            'a class that cannot be read' => ["public function boot(): void { Route::aliasMiddleware('csrf', config('form.guard')); }", false, true],
+            'a conditional call' => ["public function boot(): void { if (\$this->app->isLocal()) { {$alias} } }", false, true],
+            'a computed name beside a bootstrap alias' => ['public function boot(): void { foreach ($this->guards as $name => $class) { Route::aliasMiddleware($name, $class); } }', false, true, $bootstrap],
+        ];
+    }
+
+    /**
+     * @dataProvider possibleRegistrationProvider
+     *
+     * @param  list<string>  $messages
+     */
+    #[DataProvider('possibleRegistrationProvider')]
+    public function test_name_that_may_be_registered_is_judged_by_everything_it_may_name(string $statement, string $provider, string $route, array $messages): void
+    {
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'app/Providers/FormServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse App\\Http\\Middleware\\FormTokenGuard;\nuse App\\Http\\Middleware\\ShareViewState;\nuse App\\Http\\Middleware\\VerifyCsrfToken;\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass FormServiceProvider extends ServiceProvider\n{\n    {$provider}\n}\n",
+            'bootstrap/app.php' => $this->bootstrapConfiguring($statement),
+            'routes/partner.php' => "<?php\n\n{$route}\n",
+        ]);
+
+        $this->assertSame($messages, array_map(fn ($issue) => $issue->severity->value.': '.$issue->message, $result->getIssues()));
+    }
+
+    /**
+     * Each case: the withMiddleware() statements, the provider's methods, a custom route file's
+     * route, and the severity and message of each finding.
+     *
+     * @return array<string, array{string, string, string, list<string>}>
+     */
+    public static function possibleRegistrationProvider(): array
+    {
+        $guard = '\\App\\Http\\Middleware\\FormTokenGuard::class';
+        $token = '\\App\\Http\\Middleware\\VerifyCsrfToken::class';
+        $view = '\\App\\Http\\Middleware\\ShareViewState::class';
+        $session = '\\Illuminate\\Session\\Middleware\\StartSession::class';
+        $locale = "Route::aliasMiddleware('locale', ShareViewState::class);";
+        $group = "\$middleware->group('web', [{$session}, 'locale']);";
+        $form = "\$middleware->group('web', [{$session}, 'form']);";
+        $csrfGroup = "\$middleware->group('web', [{$session}, 'csrf']);";
+        $redefined = ['high: web middleware group redefined without CSRF middleware'];
+        $missing = ['high: POST route in custom route file missing CSRF protection - no "web" middleware detected'];
+        $post = fn (string $name): string => "Route::post('/orders', OrderController::class)->middleware('{$name}');";
+        $alias = "\$middleware->alias(['csrf' => {$guard}]);";
+        $maybe = "if (\$strict) { {$alias} }";
+        $six = implode(' ', array_map(fn (int $mode): string => "if (\$mode === {$mode}) { \$middleware->appendToGroup('form', 'step{$mode}'); }", range(1, 6)));
+        $override = "Route::aliasMiddleware('csrf', ShareViewState::class);";
+        $restore = "Route::aliasMiddleware('csrf', FormTokenGuard::class);";
+
+        return [
+            // Every class the name may get is read, and none is CSRF middleware
+            'registered in a helper method' => [$group, "public function boot(): void { \$this->names(); } private function names(): void { {$locale} }", '', $redefined],
+            'registered in a method named as a callable' => [$group, "public function boot(): void { \$this->app->booted([\$this, 'names']); } public function names(): void { {$locale} }", '', $redefined],
+            'registered after an early return' => [$group, "public function boot(): void { if (\$this->app->runningInConsole()) { return; } {$locale} }", '', $redefined],
+            'registered in a callback' => [$group, "public function boot(): void { \$this->callAfterResolving('router', function (\$router) { \$router->aliasMiddleware('locale', ShareViewState::class); }); }", '', $redefined],
+            'registered conditionally in bootstrap' => ["if (\$strict) { \$middleware->alias(['locale' => {$view}]); } {$group}", '', '', $redefined],
+            'registered again conditionally' => ["\$middleware->alias(['locale' => {$view}]); {$group}", "public function boot(): void { if (\$this->app->isLocal()) { {$locale} } }", '', $redefined],
+            'registered as two classes' => [$group, "public function boot(): void { {$locale} Route::aliasMiddleware('locale', \\Illuminate\\Session\\Middleware\\AuthenticateSession::class); }", '', $redefined],
+            'replacement that is never CSRF middleware' => ["\$middleware->group('web', [{$guard}]); \$middleware->replaceInGroup('web', {$guard}, 'locale');", "public function boot(): void { \$this->names(); } private function names(): void { {$locale} }", '', ['high: FormTokenGuard replaced in web middleware group']],
+            'computed name of a readable class' => ["\$middleware->alias([\$name => {$view}]); {$group}", '', '', $redefined],
+            'registered by an array a variable holds' => ["\$aliases = ['locale' => {$view}]; \$middleware->alias(\$aliases); {$group}", '', '', $redefined],
+            'registered by an array a variable may hold' => ["\$aliases = ['locale' => {$view}]; if (\$strict) { \$aliases['locale'] = \$guard; } \$middleware->alias(\$aliases); {$group}", '', '', $redefined],
+            'conditional removal from a group' => ["\$middleware->group('form', [{$view}, {$session}]); if (\$strict) { \$middleware->removeFromGroup('form', {$session}); } {$form}", '', '', $redefined],
+            'removal from a group that cannot be read' => ["\$middleware->group('form', [{$view}]); \$middleware->removeFromGroup('form', \$names); {$form}", '', '', $redefined],
+            'conditional append to a group' => ["\$middleware->group('form', [{$view}]); if (\$strict) { \$middleware->appendToGroup('form', 'auth'); } {$form}", '', '', $redefined],
+            'register() overridden in boot()' => [$csrfGroup, "public function boot(): void { Route::aliasMiddleware('csrf', ShareViewState::class); } public function register(): void { Route::aliasMiddleware('csrf', FormTokenGuard::class); }", '', $redefined],
+
+            // Some class it may get is CSRF middleware, so the web group is not reported and a route is
+            'CSRF class in one branch' => ["if (\$strict) { \$middleware->alias(['csrf' => {$guard}]); } else { \$middleware->alias(['csrf' => {$view}]); } {$csrfGroup}", '', $post('csrf'), $missing],
+            'CSRF class removed conditionally' => ["\$middleware->group('form', [{$guard}]); if (\$strict) { \$middleware->removeFromGroup('form', {$guard}); } {$form}", '', $post('form'), $missing],
+            'CSRF class in one switch case' => ["switch (\$mode) { case 1: \$middleware->alias(['csrf' => {$guard}]); break; case 2: \$middleware->alias(['csrf' => {$view}]); } {$csrfGroup}", '', $post('csrf'), $missing],
+            'CSRF class in a loop' => ["foreach (\$modes as \$mode) { \$middleware->alias(['csrf' => {$guard}]); } {$csrfGroup}", '', $post('csrf'), $missing],
+            'CSRF class in a try block' => ["try { \$middleware->alias(['csrf' => {$guard}]); } catch (\\Throwable) { } {$csrfGroup}", '', $post('csrf'), $missing],
+
+            'CSRF class conditional after six other conditions' => [$six.$maybe, '', $post('csrf'), $missing],
+            'CSRF class overridden conditionally after six other conditions' => ["{$alias} {$six} if (\$strict) { \$middleware->alias(['csrf' => {$view}]); }", '', $post('csrf'), $missing],
+            'CSRF class lost when a try block stops' => [$alias, "public function boot(): void { try { {$override} \$this->names(); {$restore} } catch (\\Throwable \$e) { } }", $post('csrf'), $missing],
+            'CSRF class lost when a loop breaks' => [$alias, "public function boot(): void { foreach (\$this->modes as \$mode) { {$override} if (\$mode) { break; } {$restore} } }", $post('csrf'), $missing],
+            'CSRF class after a statement that may return' => ["if (\$strict) { return; } {$alias}", '', $post('csrf'), $missing],
+            'CSRF class dropped by a later alias() call that may run' => ["{$alias} if (\$strict) { \$middleware->alias(['view' => {$view}]); }", '', $post('csrf'), $missing],
+            'CSRF class under a whole number, which Laravel renumbers' => ["\$middleware->alias(['7' => {$guard}]); \$middleware->group('8', [{$guard}]);", '', "{$post('7')}\n{$post('8')}", [...$missing, ...$missing]],
+
+            // What may run together is not followed, so these are reported as well
+            'CSRF class in both branches' => ["if (\$strict) { \$middleware->alias(['csrf' => {$guard}]); } else { \$middleware->alias(['csrf' => {$token}, 'view' => {$view}]); } {$csrfGroup}", '', $post('csrf'), $missing],
+            'CSRF class in each of three branches' => ["if (\$strict) { \$middleware->alias(['csrf' => {$guard}]); } elseif (\$mode) { \$middleware->alias(['csrf' => {$token}]); } else { \$middleware->alias(['csrf' => {$guard}]); }", '', $post('csrf'), $missing],
+            'CSRF class registered only in a helper method' => ['', "public function boot(): void { \$this->names(); } private function names(): void { Route::aliasMiddleware('csrf', FormTokenGuard::class); }", $post('csrf'), $missing],
+            'group given CSRF middleware in both branches' => ["if (\$strict) { \$middleware->group('form', [{$guard}]); } else { \$middleware->group('form', ['web']); }", '', $post('form'), $missing],
+            // and this web group is not
+            'CSRF alias overridden on every path' => ["\$middleware->alias(['csrf' => {$guard}]); if (\$strict) { \$middleware->alias(['csrf' => {$view}]); } else { \$middleware->alias([]); } {$csrfGroup}", '', '', []],
+
+            // Every class it may get is CSRF middleware
+            'CSRF class registered by an assigned or returned chain' => ["\$configured = \$middleware->alias(['csrf' => {$guard}]); return \$middleware->group('form', ['csrf']);", '', "{$post('csrf')} {$post('form')}", []],
+            'CSRF class after a callback that returns' => ["\$middleware->redirectGuestsTo(function () { return '/login'; }); {$alias}", '', $post('csrf'), []],
+            'CSRF class a provider registers under a whole number' => ['', "public function boot(): void { Route::aliasMiddleware('7', FormTokenGuard::class); }", $post('7'), []],
+            'CSRF class registered again in a helper method' => ["\$middleware->alias(['csrf' => {$guard}]); {$csrfGroup}", "public function boot(): void { if (\$this->app->isLocal()) { \$this->names(); } } private function names(): void { Route::aliasMiddleware('csrf', FormTokenGuard::class); }", $post('csrf'), []],
+
+            // A replacement or insert in a group nothing defines does not create it
+            'alias beside a replacement in an undefined group' => ["\$middleware->alias(['form' => {$guard}]); \$middleware->replaceInGroup('form', 'auth', {$view}); {$form}", '', $post('form'), []],
+            'alias beside an insert in an undefined group' => ["\$middleware->alias(['form' => {$guard}]); \$middleware->insertAfterInGroup('form', 'auth', {$view}); {$form}", '', $post('form'), []],
+            'alias beside a removal, which creates the group' => ["\$middleware->alias(['form' => {$guard}]); \$middleware->removeFromGroup('form', 'auth'); {$form}", '', $post('form'), [...$redefined, ...$missing]],
+
+            // A group a provider defines is not read
+            'group a provider defines again' => ["\$middleware->group('form', [{$guard}]); {$form}", "public function boot(): void { Route::middlewareGroup('form', [ShareViewState::class]); }", $post('form'), [...$redefined, ...$missing]],
+            'group a provider removes from' => ["\$middleware->group('form', [{$guard}]); {$form}", "public function boot(): void { Route::removeMiddlewareFromGroup('form', FormTokenGuard::class); }", $post('form'), [...$redefined, ...$missing]],
+            'web group a provider defines again' => ["\$middleware->alias(['csrf' => {$guard}]); {$csrfGroup}", "public function boot(): void { Route::middlewareGroup('web', [ShareViewState::class]); }", '', $redefined],
+            'group defined in a method Laravel never runs' => ["\$middleware->group('form', [{$guard}]); {$form}", "public function unused(): void { Route::middlewareGroup('form', [ShareViewState::class]); }", $post('form'), []],
+
+            // A group that holds 'api' may run beside a session
+            'group of api with a session' => ["\$middleware->group('spa', [\\Illuminate\\Cookie\\Middleware\\EncryptCookies::class, {$session}, 'api']);", '', $post('spa'), $missing],
+            'group of api with a session in a nested group' => ["\$middleware->group('state', [{$session}]); \$middleware->group('spa', ['api', 'state']);", '', $post('spa'), $missing],
+            'group of api with a session around a loaded file' => ["\$middleware->group('spa', [{$session}, 'api']);", '', "Route::middleware('spa')->group(function () { Route::post('/orders', OrderController::class); });", $missing],
+            'group of api without a session' => ["\$middleware->group('mobile', ['throttle:mobile', 'api']);", '', $post('mobile'), $missing],
+            'group of api beside a session the route starts' => ["\$middleware->group('mobile', ['api', 'throttle:60,1']);", '', "Route::middleware([{$session}, 'mobile', 'auth'])->post('/orders', OrderController::class);", $missing],
+            'group of api in a group that starts a session' => ["\$middleware->group('mobile', ['api', 'throttle:60,1']);", '', "Route::middleware({$session})->group(function () { Route::post('/orders', OrderController::class)->middleware('mobile'); });", $missing],
+            'api beside a group' => ["\$middleware->group('mobile', ['throttle:60,1']);", '', "Route::post('/orders', OrderController::class)->middleware(['mobile', 'api']);", []],
+        ];
+    }
+
+    /**
+     * @dataProvider unsettledRegistrationProvider
+     *
+     * @param  list<string>  $messages
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('unsettledRegistrationProvider')]
+    public function test_route_is_credited_only_by_what_nothing_else_may_change(string $statement, string $provider, string $route, array $messages, array $files = []): void
+    {
+        $default = version_compare(app()->version(), '13.0.0', '>=') ? 'PreventRequestForgery' : 'ValidateCsrfToken';
+
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'app/Providers/FormServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse App\\Http\\Middleware\\FormTokenGuard;\nuse App\\Http\\Middleware\\ShareViewState;\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass FormServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        {$provider}\n    }\n}\n",
+            'bootstrap/app.php' => $this->bootstrapConfiguring(str_replace('DefaultCsrf', "\\Illuminate\\Foundation\\Http\\Middleware\\{$default}", $statement)),
+            'routes/partner.php' => str_replace('DefaultCsrf', "\\Illuminate\\Foundation\\Http\\Middleware\\{$default}", "<?php\n\n{$route}\n"),
+            ...$files,
+        ]);
+
+        $this->assertSame(str_replace('DefaultCsrf', $default, $messages), array_map(fn ($issue) => $issue->severity->value.': '.$issue->message, $result->getIssues()));
+    }
+
+    /**
+     * Each case: the withMiddleware() statements, with DefaultCsrf for the class the running
+     * Laravel's web group holds, a provider's boot() statements, a custom route file's route,
+     * the severity and message of each finding, and further files.
+     *
+     * @return array<string, array{0: string, 1: string, 2: string, 3: list<string>, 4?: array<string, string>}>
+     */
+    public static function unsettledRegistrationProvider(): array
+    {
+        $guard = '\\App\\Http\\Middleware\\FormTokenGuard::class';
+        $token = '\\App\\Http\\Middleware\\VerifyCsrfToken::class';
+        $view = '\\App\\Http\\Middleware\\ShareViewState::class';
+        $session = '\\Illuminate\\Session\\Middleware\\StartSession::class';
+        $alias = "\$middleware->alias(['csrf' => {$guard}]);";
+        $form = "\$middleware->group('form', [{$guard}]);";
+        $redefined = 'high: web middleware group redefined without CSRF middleware';
+        $missing = 'high: POST route in custom route file missing CSRF protection - no "web" middleware detected';
+        $stripped = 'high: POST route in custom route file missing CSRF protection - the CSRF middleware is excluded from it';
+        $excluded = 'high: POST route excludes the CSRF middleware through withoutMiddleware() or excluded_middleware';
+        $post = fn (string $name, string $without = ''): string => "Route::post('/orders', OrderController::class)->middleware('{$name}')".($without !== '' ? "->withoutMiddleware({$without})" : '').';';
+        $each = fn (string $call): string => implode(' ', array_map(fn (int $step): string => str_replace('STEP', "step{$step}", $call), range(1, 40)));
+        $levels = implode(' ', array_map(fn (int $level): string => "\$middleware->group('left{$level}', ['left".($level + 1)."', 'right".($level + 1)."']); \$middleware->group('right{$level}', ['left".($level + 1)."', 'right".($level + 1)."']);", range(1, 40)));
+
+        return [
+            // As many conditional calls as an application makes
+            'forty conditional appends' => ["{$form} ".$each("if (\$strict) { \$middleware->appendToGroup('form', 'STEP'); }"), '', $post('form'), []],
+            'forty conditional api() calls' => ["{$form} ".$each("if (\$strict) { \$middleware->api(append: 'STEP'); }"), '', $post('form'), []],
+            'forty appends to a group that cannot be read' => ["{$form} ".$each("\$middleware->appendToGroup(\$group, '\\\\App\\\\Http\\\\Middleware\\\\STEP');"), '', $post('form'), []],
+            'forty conditional inserts' => ["{$form} ".$each("if (\$strict) { \$middleware->insertAfterInGroup('form', {$guard}, 'STEP'); }"), '', $post('form'), []],
+            'forty levels of two nested groups' => ["{$levels} \$middleware->group('left41', [{$guard}]);", '', $post('left1'), []],
+
+            // What goes beside an entry that cannot be read may not be added
+            'alias inserted into the web group' => ["{$alias} \$middleware->group('web', [{$session}]); \$middleware->insertAfterInGroup('web', \$entry, 'csrf');", '', '', [$redefined]],
+            'alias replacing an entry of the web group' => ["{$alias} \$middleware->web(remove: DefaultCsrf::class); \$middleware->replaceInGroup('web', \$entry, 'csrf');", '', '', ['critical: DefaultCsrf removed from web middleware group']],
+            'alias replacing an entry of the web group by web()' => ["{$alias} \$middleware->web(remove: DefaultCsrf::class, replace: [\$entry => 'csrf']);", '', '', ['critical: DefaultCsrf removed from web middleware group']],
+            'web group inserted into a group' => ["\$middleware->group('form', [{$view}]); \$middleware->insertAfterInGroup('form', \$entry, 'web');", '', $post('form'), [$missing]],
+            'alias inserted into a group' => ["{$alias} \$middleware->group('form', [{$view}]); \$middleware->insertAfterInGroup('form', \$entry, 'csrf');", '', $post('form'), [$missing]],
+
+            // A name that cannot be read may be that of any group or alias
+            'group a provider may empty' => [$form, 'foreach ($this->groups as $group) { Route::removeMiddlewareFromGroup($group, FormTokenGuard::class); }', $post('form'), [$missing]],
+            'group a provider may define' => [$form, 'foreach ($this->groups as $group => $list) { Route::middlewareGroup($group, $list); }', $post('form'), [$missing]],
+            'group beside pushes to groups of any name' => [$form, 'foreach ($this->groups as $group) { Route::pushMiddlewareToGroup($group, ShareViewState::class); }', $post('form'), []],
+            'alias a group of a provider may hide' => [$alias, 'foreach ($this->groups as $group => $list) { Route::middlewareGroup($group, $list); }', $post('csrf'), [$missing]],
+            'alias beside groups a provider may empty' => [$alias, 'foreach ($this->groups as $group) { Route::removeMiddlewareFromGroup($group, FormTokenGuard::class); }', $post('csrf'), []],
+            'web group beside groups a provider may empty' => ["\$middleware->group('form', [{$view}]); \$middleware->group('web', ['form']);", 'foreach ($this->groups as $group) { Route::removeMiddlewareFromGroup($group, FormTokenGuard::class); }', '', [$redefined]],
+            'alias before the configurator is handed on' => ["{$alias} FormGuard::register(\$middleware);", '', $post('csrf'), [$missing]],
+            'group before the configurator is handed on' => ["{$form} FormGuard::register(\$middleware);", '', $post('form'), [$missing]],
+            'alias before groups of any name' => ["{$alias} foreach (\$groups as \$name => \$list) { \$middleware->group(\$name, \$list); }", '', $post('csrf'), [$missing]],
+            'web group before the configurator is handed on' => ["{$alias} \$middleware->group('web', ['csrf']); FormGuard::register(\$middleware);", '', '', []],
+            'readable class appended to groups of any name' => ["foreach (['web', 'api'] as \$group) { \$middleware->appendToGroup(\$group, {$view}); } \$middleware->group('web', [{$session}, 'locale']);", '', '', [$redefined]],
+            'alias appended to groups of any name' => ["{$alias} foreach (['web', 'api'] as \$group) { \$middleware->appendToGroup(\$group, 'csrf'); } \$middleware->group('web', [{$session}, 'locale']);", '', '', [$redefined]],
+
+            'web group beside a provider group of a constant name' => ["{$form} \$middleware->group('web', [{$session}, 'form']);", 'Route::middlewareGroup(self::FORMS, [ShareViewState::class]);', '', []],
+            'web group beside a provider removal from a group of a constant name' => ["{$form} \$middleware->group('web', [{$session}, 'form']);", "Route::removeMiddlewareFromGroup(self::FORMS, 'locale');", '', []],
+            'web group whose group a provider defines beside groups of any name' => ["{$form} \$middleware->group('web', [{$session}, 'form']);", "foreach (\$this->groups as \$group => \$list) { Route::middlewareGroup(\$group, \$list); } Route::middlewareGroup('form', [ShareViewState::class]);", '', [$redefined]],
+            'web group whose alias is read beside aliases of any name' => ["\$middleware->alias(['locale' => {$view}]); \$middleware->group('web', [{$session}, 'locale']);", 'foreach ($this->guards as $name => $class) { Route::aliasMiddleware($name, $class); }', '', [$redefined]],
+
+            // The last withMiddleware() call to register a name wins
+            'alias a later withMiddleware() replaces' => ["{$alias} })->withMiddleware(function (\$middleware) { \$middleware->alias(['csrf' => {$view}]);", '', $post('csrf'), [$missing]],
+            'alias a later withMiddleware() sets' => ["\$middleware->alias(['csrf' => {$view}]); })->withMiddleware(function (\$middleware) { {$alias}", '', $post('csrf'), []],
+            'alias a later withMiddleware() leaves' => ["{$alias} })->withMiddleware(function (\$middleware) { \$middleware->alias(['view' => {$view}]);", '', $post('csrf'), []],
+            'group a later withMiddleware() replaces' => ["{$form} })->withMiddleware(function (\$middleware) { \$middleware->group('form', [{$view}]);", '', $post('form'), [$missing]],
+            'group a later withMiddleware() appends to' => ["{$form} })->withMiddleware(function (\$middleware) { \$middleware->appendToGroup('form', {$view});", '', $post('form'), [$missing]],
+            'group a later withMiddleware() may replace' => ["{$form} })->withMiddleware(function (\$middleware) { \$middleware->group(\$name, [{$view}]);", '', $post('form'), [$missing]],
+            'alias a later withMiddleware() may replace' => ["{$alias} })->withMiddleware(function (\$middleware) { \$middleware->alias([\$name => {$view}]);", '', $post('csrf'), [$missing]],
+            'excluded alias a later withMiddleware() may replace' => ["\$middleware->alias(['csrf' => {$guard}, 'form' => {$guard}]); })->withMiddleware(function (\$middleware) { if (\$strict) { \$middleware->alias(['form' => {$view}]); }", '', $post('csrf', "'form'"), [$stripped]],
+            'web group a later withMiddleware() redefines' => ["\$middleware->group('web', [{$guard}]); })->withMiddleware(function (\$middleware) { \$middleware->web(remove: DefaultCsrf::class);", '', '', ['critical: DefaultCsrf removed from web middleware group']],
+
+            // Router and Kernel calls wherever they run
+            'alias registered when booted' => ["{$alias} })->booted(function () { \\Illuminate\\Support\\Facades\\Route::aliasMiddleware('csrf', {$view});", '', $post('csrf'), [$missing]],
+            'group defined when booted' => ["{$form} })->booted(function () { \\Illuminate\\Support\\Facades\\Route::middlewareGroup('form', [{$view}]);", '', $post('form'), [$missing]],
+            'alias registered in a route file' => [$alias, '', "Route::aliasMiddleware('csrf', {$view}); ".$post('csrf'), [$missing]],
+            'aliases the Kernel sets' => [$alias, '$this->app->make(\Illuminate\Contracts\Http\Kernel::class)->setMiddlewareAliases($this->aliases);', $post('csrf'), [$missing]],
+            'groups the Kernel sets' => [$form, '$this->app->make(\Illuminate\Contracts\Http\Kernel::class)->setMiddlewareGroups([]);', $post('form'), [$missing]],
+            'groups a provider flushes' => [$form, 'Route::flushMiddlewareGroups();', $post('form'), [$missing]],
+            'alias in a web group a provider pushes to' => ["{$alias} \$middleware->group('web', [{$session}, 'csrf']);", "Route::pushMiddlewareToGroup('web', {$view});", '', []],
+            'web group beside flushed groups' => ["\$middleware->group('form', [{$view}]); \$middleware->group('web', [{$session}, 'form']);", 'Route::flushMiddlewareGroups();', '', [$redefined]],
+            'alias a pushed group hides' => [$alias, "Route::pushMiddlewareToGroup('csrf', {$view});", $post('csrf'), [$missing]],
+            'group a provider pushes to' => [$form, "Route::pushMiddlewareToGroup('form', {$view});", $post('form'), []],
+            'web group beside a pushed group' => ["\$middleware->alias(['locale' => {$view}]); \$middleware->group('web', [{$session}, 'locale']);", "foreach (['web', 'api'] as \$group) { Route::pushMiddlewareToGroup(\$group, {$view}); } Route::pushMiddlewareToGroup('web', {$view});", '', [$redefined]],
+
+            // The configurator reaches code that is not read
+            'configurator held in a property' => ["{$alias} \$this->middleware = \$middleware;", '', $post('csrf'), [$missing]],
+            'configurator in a callable' => ["{$alias} array_map([\$middleware, 'alias'], \$aliases);", '', $post('csrf'), [$missing]],
+            'configurator method that cannot be read' => ["{$alias} \$middleware->{\$method}(\$aliases);", '', $post('csrf'), [$missing]],
+            'configurator returned' => ["{$alias} return \$middleware;", '', $post('csrf'), []],
+
+            // Names that cannot be read
+            'name that cannot be read after an alias' => ["\$middleware->alias(['csrf' => {$guard}, Alias::ROLE => \\App\\Http\\Middleware\\CheckRole::class]);", '', $post('csrf'), [$missing]],
+            'name that cannot be read before an alias' => ["\$middleware->alias([Alias::ROLE => \\App\\Http\\Middleware\\CheckRole::class, 'csrf' => {$guard}]);", '', $post('csrf'), []],
+            'name that cannot be read in a later withMiddleware()' => ["{$alias} })->withMiddleware(function (\$middleware) { \$middleware->alias([\$name => {$view}]); if (\$strict) { \$middleware->alias(['view' => {$view}]); }", '', $post('csrf'), [$missing]],
+            'name that cannot be read that a later alias() drops' => ["{$alias} })->withMiddleware(function (\$middleware) { \$middleware->alias([\$name => {$view}]); \$middleware->alias(['view' => {$view}]);", '', $post('csrf'), []],
+            'entry that cannot be read removed from a group' => ["{$form} \$middleware->removeFromGroup('form', \$entry);", '', $post('form'), [$missing]],
+            'list that holds an entry that cannot be read removed from a group' => ["{$form} \$middleware->removeFromGroup('form', [\$entry]);", '', $post('form'), [$missing]],
+            'alias that names the web group' => ["\$middleware->alias(['csrf' => 'web']);", '', $post('csrf'), [$missing]],
+            'configurator a closure binds' => ["{$alias} \$trust = function () use (\$middleware) { \$middleware->append({$view}); }; \$trust();", '', $post('csrf'), []],
+            'alias a callback registers before boot() does' => ['', "\$this->app->booted(fn () => Route::aliasMiddleware('csrf', ShareViewState::class)); Route::aliasMiddleware('csrf', FormTokenGuard::class);", $post('csrf'), [$missing]],
+            'either of two classes without a CSRF name' => ["{$alias} if (\$strict) { \$middleware->alias(['csrf' => \\App\\Http\\Middleware\\SessionGuard::class]); }", '', $post('csrf'), [], ['app/Http/Middleware/SessionGuard.php' => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass SessionGuard extends VerifyCsrfToken\n{\n}\n"]],
+
+            // A name that mentions CSRF middleware counts by it while it is not settled
+            'alias with a CSRF name registered out of sight' => ["\$middleware->alias(\$aliases); \$middleware->web(remove: DefaultCsrf::class, append: 'VerifyCsrfToken');", '', '', []],
+            'alias with a CSRF name excluded as written' => ["\$middleware->alias(['VerifyCsrfToken' => {$guard}]);", "if (\$this->strict) { Route::aliasMiddleware('VerifyCsrfToken', ShareViewState::class); }", $post('VerifyCsrfToken', "'VerifyCsrfToken'"), [$stripped]],
+
+            // Aliases given by a variable, or on anything but the configurator
+            'alias in an array a variable holds and changes' => ["\$aliases = ['csrf' => {$guard}]; \$aliases['csrf'] = {$view}; \$middleware->alias(\$aliases);", '', $post('csrf'), [$missing]],
+            'alias in an array beside another variable' => ["\$others = ['view' => {$view}]; \$aliases = ['csrf' => {$guard}]; \$middleware->alias(\$aliases);", '', $post('csrf'), []],
+            'alias() on another object' => ["app('form.registry')->alias(['csrf' => {$guard}]);", '', $post('csrf'), [$missing]],
+            'alias() on another class' => ["\\App\\Support\\FormRegistry::alias(['csrf' => {$guard}]);", '', $post('csrf'), [$missing]],
+
+            // Changes to the entries of the web group
+            'class replaced by named arguments' => ["\$middleware->replaceInGroup('web', search: DefaultCsrf::class, replace: {$guard});", '', '', []],
+            'prepended class beside a later insert' => ["\$middleware->web(prepend: ['auth', DefaultCsrf::class]); \$middleware->insertBeforeInGroup('web', 'auth', [{$view}]); \$middleware->group('web', [{$session}]);", '', '', []],
+            'replacement of a class the web group does not hold' => ["\$middleware->group('web', [{$session}]); \$middleware->replaceInGroup('web', DefaultCsrf::class, {$view});", '', '', [$redefined]],
+
+            // Entries of the web group that cannot be read
+            'unreadable removal beside a class the web group keeps' => ["\$middleware->group('web', [{$guard}, DefaultCsrf::class])->removeFromGroup('web', [DefaultCsrf::class, \$entry]);", '', '', ['critical: DefaultCsrf removed from web middleware group']],
+            'replacement of a class in a list that cannot be read' => ["\$middleware->group('web', [\$entry]); \$middleware->replaceInGroup('web', DefaultCsrf::class, {$view});", '', '', ['high: DefaultCsrf replaced in web middleware group']],
+            'removal of an alias from a list that cannot be read' => ["{$alias} \$middleware->group('web', [\$entry]); \$middleware->removeFromGroup('web', 'csrf');", '', '', []],
+
+            // An alias() call another one in its chain replaces registers nothing
+            'alias replaced in its chain' => ["\$middleware->group('web', [{$session}, 'csrf']); if (\$strict) { \$middleware->alias(['csrf' => {$token}])->alias(['csrf' => {$view}]); }", '', '', [$redefined]],
+
+            // An exclusion is judged by what the route surely applies
+            'class excluded beside one that may be added' => ["{$form} if (\$strict) { \$middleware->appendToGroup('form', {$token}); }", '', $post('form', $guard), [$stripped]],
+            'other class excluded beside one that may be added' => ["{$form} if (\$strict) { \$middleware->appendToGroup('form', {$token}); }", '', $post('form', $token), []],
+            'one of the classes an alias may name excluded' => ["{$alias} if (\$strict) { \$middleware->alias(['csrf' => {$token}]); }", '', $post('csrf', $guard), [$stripped]],
+            'one of the classes an alias may name with parameters excluded' => ["{$alias} if (\$strict) { \$middleware->alias(['csrf' => {$token}]); }", '', $post('csrf:strict', "{$guard}.':strict'"), [$stripped]],
+            'either class an alias may name' => ["{$alias} if (\$strict) { \$middleware->alias(['csrf' => {$token}]); }", '', $post('csrf'), []],
+            'class beside an alias that may name it or another excluded' => ["{$alias} if (\$strict) { \$middleware->alias(['csrf' => {$token}]); } \$middleware->group('form', [{$guard}]);", '', $post('form', $token), []],
+            'alias a group may hide excluded' => ["\$middleware->alias(['csrf' => {$guard}, 'form' => {$guard}]); if (\$strict) { \$middleware->group('form', [{$view}]); }", '', $post('csrf', "'form'"), [$stripped]],
+            'excluded alias a flushed group hid' => ["\$middleware->alias(['csrf' => {$guard}, 'form' => {$guard}]); \$middleware->group('form', [{$view}]);", 'Route::flushMiddlewareGroups();', $post('csrf', "'form'"), [$stripped]],
+            'excluded alias a provider takes for a group' => ["\$middleware->alias(['csrf' => {$guard}, 'form' => {$guard}]);", "Route::removeMiddlewareFromGroup('form', 'locale');", $post('csrf', "'form'"), [$stripped]],
+            'group a provider edits excluded' => ["{$alias} \$middleware->group('form', ['csrf', 'locale']);", "Route::removeMiddlewareFromGroup('form', 'locale');", $post('csrf', "'form'"), [$stripped]],
+            'web group that may hold the class excluded' => ["{$alias} if (\$strict) { \$middleware->group('form', [{$token}]); } \$middleware->group('web', [{$session}, 'csrf', 'form']);", '', "Route::post('/orders', OrderController::class)->middleware({$token})->withoutMiddleware('web');", [$stripped]],
+            'web group whose class may be replaced excluded' => ["if (\$strict) { \$middleware->replaceInGroup('web', DefaultCsrf::class, []); }", '', "Route::post('/orders', OrderController::class)->middleware(DefaultCsrf::class)->withoutMiddleware('web');", ['high: DefaultCsrf replaced in web middleware group', $stripped]],
+            'web group whose class may be removed excluded' => ['if ($strict) { $middleware->web(remove: DefaultCsrf::class); }', '', "Route::post('/orders', OrderController::class)->middleware(DefaultCsrf::class)->withoutMiddleware('web');", ['critical: DefaultCsrf removed from web middleware group', $stripped]],
+            'web group whose class is replaced excluded' => ["\$middleware->web(replace: [DefaultCsrf::class => {$token}]);", '', "Route::post('/orders', OrderController::class)->middleware(DefaultCsrf::class)->withoutMiddleware('web');", []],
+            'web group whose class is replaced excluded beside another subclass' => ["\$middleware->web(replace: [DefaultCsrf::class => {$token}]);", '', "Route::post('/orders', OrderController::class)->middleware({$guard})->withoutMiddleware('web');", []],
+            'web group excluded with the class the route applies' => ['$middleware->web(remove: DefaultCsrf::class);', '', "Route::post('/orders', OrderController::class)->middleware(DefaultCsrf::class)->withoutMiddleware([DefaultCsrf::class, 'web']);", ['critical: DefaultCsrf removed from web middleware group', $stripped]],
+            'web group with an unreadable prepend excluded' => ["\$middleware->group('web', [{$session}, {$guard}]); \$middleware->web(prepend: config('form.middleware'));", '', "Route::post('/orders', OrderController::class)->middleware({$token})->withoutMiddleware('web');", [$stripped]],
+            'web group with an unreadable append excluded' => ["\$middleware->group('web', [{$session}, {$guard}]); \$middleware->appendToGroup('web', config('form.middleware'));", '', "Route::post('/orders', OrderController::class)->middleware({$token})->withoutMiddleware('web');", [$stripped]],
+            'group a provider pushes to excluded' => [$form, "Route::pushMiddlewareToGroup('form', {$view});", "Route::post('/orders', OrderController::class)->middleware({$guard})->withoutMiddleware('form');", [$stripped]],
+            'web group without the class excluded' => ['$middleware->web(remove: DefaultCsrf::class);', '', "Route::post('/orders', OrderController::class)->middleware({$guard})->withoutMiddleware('web');", ['critical: DefaultCsrf removed from web middleware group']],
+
+            // A route on a group that holds a broken web group is judged as one on 'web' itself
+            'route on the web group without the class' => ['$middleware->web(remove: DefaultCsrf::class);', '', $post('web'), ['critical: DefaultCsrf removed from web middleware group']],
+            'route on a group of the web group without the class' => ["\$middleware->web(remove: DefaultCsrf::class); \$middleware->group('portal', ['web']);", '', $post('portal'), ['critical: DefaultCsrf removed from web middleware group']],
+
+            // Only a name registered in sight is excluded with what it holds
+            'alias excluded beside a group of a constant name' => ["\$middleware->alias(['auth' => {$view}]); \$middleware->group(RouteGroup::TENANT, [{$session}, DefaultCsrf::class]);", '', $post('web', "'auth'"), []],
+            'alias excluded beside groups a loop names' => ["\$middleware->alias(['auth' => {$view}]); foreach (['admin', 'partner'] as \$name) { \$middleware->group(\$name, [{$session}, DefaultCsrf::class]); }", '', $post('web', "'auth'"), []],
+            'alias excluded beside an alias of a constant name' => ["\$middleware->alias(['locale' => {$view}, Alias::CSRF => DefaultCsrf::class]);", '', $post('web', "'locale'"), []],
+            'alias excluded beside a provider alias of a constant name' => ["\$middleware->group('web', [{$guard}]); \$middleware->alias(['locale' => {$view}]);", 'Route::aliasMiddleware(self::CSRF, FormTokenGuard::class);', $post('web', "'locale'"), []],
+            'alias excluded beside a provider group of a constant name' => ["\$middleware->group('web', [{$guard}]); \$middleware->alias(['locale' => {$view}]);", 'Route::middlewareGroup(self::FORMS, [FormTokenGuard::class]);', $post('web', "'locale'"), []],
+            'group excluded beside a provider group of a constant name' => ["\$middleware->group('web', [{$guard}]); \$middleware->group('portal', [{$view}]);", 'Route::middlewareGroup(self::FORMS, [FormTokenGuard::class]);', $post('web', "'portal'"), []],
+
+            // What the web group holds beside it is not known, so the check may stay
+            'web class excluded beside a group a provider defines' => ["{$alias} \$middleware->group('web', [{$session}, 'spa', 'csrf']);", "Route::middlewareGroup('spa', [\\Illuminate\\Foundation\\Http\\Middleware\\PreventRequestForgery::class.':x', {$token}]);", '', [], ['routes/web.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->withoutMiddleware({$guard});\n"]],
+            'written web class excluded beside a group a provider defines' => ["\$middleware->group('web', [{$session}, 'spa', {$guard}]);", "Route::middlewareGroup('spa', [{$token}]);", '', [$excluded], ['routes/web.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->withoutMiddleware({$guard});\n"]],
+
+            'group beside an empty one of any name' => ["{$alias} \$middleware->group(\$name, []);", '', $post('csrf'), [$missing]],
+            'alias that may name the class excluded' => ["if (\$strict) { {$alias} } {$form}", '', $post('form', "'csrf'"), [$stripped]],
+        ];
+    }
+
+    /**
+     * Providers run in an order that is not known, so two that disagree leave an alias unsettled.
+     */
+    public function test_alias_two_providers_register_differently_is_not_credited(): void
+    {
+        $provider = fn (string $name, string $statements): string => "<?php\n\nnamespace App\\Providers;\n\nuse App\\Http\\Middleware\\FormTokenGuard;\nuse App\\Http\\Middleware\\ShareViewState;\nuse Illuminate\\Support\\Facades\\Route;\n\nclass {$name} extends \\Illuminate\\Support\\ServiceProvider\n{\n    public function boot(): void\n    {\n        {$statements}\n    }\n}\n";
+        $guard = "Route::aliasMiddleware('csrf', FormTokenGuard::class);";
+        $other = "Route::aliasMiddleware('csrf', ShareViewState::class);";
+
+        $reported = fn (string $first, string $second): int => count($this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'app/Providers/FirstServiceProvider.php' => $provider('FirstServiceProvider', $first),
+            'app/Providers/SecondServiceProvider.php' => $provider('SecondServiceProvider', $second),
+            'bootstrap/app.php' => $this->bootstrapConfiguring(''),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware('csrf');\n",
+        ])->getIssues());
+
+        $this->assertSame(0, $reported($guard, $guard));
+        $this->assertSame(0, $reported("{$other} {$guard}", $guard));
+        $this->assertSame(1, $reported($other, "{$guard} {$guard}"));
+        $this->assertSame(1, $reported("{$guard} {$guard}", $other));
+    }
+
+    /**
+     * The finished group holds an entry that cannot be read, which may be CSRF middleware, so
+     * the redefinition is not reported, as with that entry written in group() itself.
+     */
+    public function test_web_group_whose_entry_is_replaced_by_one_that_cannot_be_read_is_not_reported(): void
+    {
+        $group = "\$middleware->group('web', ['auth']);\n        ";
+
+        $this->assertPassed($this->analyzeBootstrapMiddleware($group."\$middleware->replaceInGroup('web', 'auth', \$guard);"));
+        $this->assertFailed($this->analyzeBootstrapMiddleware($group."\$middleware->replaceInGroup('web', 'auth', 'verified');"));
+        // Beside an entry that stays, what is replaced is not in the group
+        $this->assertFailed($this->analyzeBootstrapMiddleware($group."\$middleware->replaceInGroup('web', 'guest', \$guard);"));
+    }
+
+    /**
+     * @dataProvider wholeNumberNameProvider
+     *
+     * @param  list<string>  $messages
+     */
+    #[DataProvider('wholeNumberNameProvider')]
+    public function test_middleware_name_that_is_a_whole_number_is_read(string $statement, string $provider, array $messages): void
+    {
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'app/Providers/FormServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\n\nclass FormServiceProvider extends \\Illuminate\\Support\\ServiceProvider\n{\n    public function boot(): void\n    {\n        {$provider}\n    }\n}\n",
+            'bootstrap/app.php' => $this->bootstrapConfiguring($statement),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class);\n",
+        ]);
+
+        $this->assertSame([...$messages, 'POST route in custom route file missing CSRF protection - no "web" middleware detected'], array_map(fn ($issue) => $issue->message, $result->getIssues()));
+    }
+
+    /**
+     * Each case: the withMiddleware() statements, a provider's boot() statements, and the
+     * messages reported before that of an unprotected route.
+     *
+     * @return array<string, array{string, string, list<string>}>
+     */
+    public static function wholeNumberNameProvider(): array
+    {
+        $guard = '\\App\\Http\\Middleware\\FormTokenGuard::class';
+
+        return [
+            'group' => ["\$middleware->group('2', ['auth']);", '', []],
+            'group appended to' => ["\$middleware->appendToGroup('2', 'auth');", '', []],
+            'alias that cannot be read' => ["\$middleware->alias(['1' => config('forms.guard')]);", '', []],
+            'alias a provider may register' => ['$middleware->alias($aliases);', "if (\$this->app->isLocal()) { Route::aliasMiddleware('1', {$guard}); }", []],
+            'alias a provider registers' => ["\$middleware->group('web', ['1']);", "Route::aliasMiddleware('1', {$guard});", []],
+            'entry removed from the web group' => ["\$middleware->group('web', ['1'])->removeFromGroup('web', '1');", '', ['web middleware group redefined without CSRF middleware']],
+            'entry replaced in the web group' => ["\$middleware->group('web', ['1'])->replaceInGroup('web', '1', 'auth');", '', ['web middleware group redefined without CSRF middleware']],
+        ];
+    }
+
+    public function test_custom_file_loaded_through_an_api_group_with_a_session_is_reported(): void
+    {
+        $result = $this->analyzeRouteFiles([
+            'bootstrap/app.php' => $this->bootstrapConfiguring("\$middleware->group('spa', [\\Illuminate\\Session\\Middleware\\StartSession::class, 'api']);"),
+            'routes/partner.php' => "<?php\n\nRoute::middleware('spa')->group(base_path('routes/spa.php'));\n",
+            'routes/spa.php' => "<?php\n\nRoute::post('/orders', OrderController::class);\n",
+        ]);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('no "web" middleware detected', $result);
+    }
+
+    public function test_exclusion_beside_an_alias_a_provider_may_register_is_reported(): void
+    {
+        $files = [
+            ...self::aliasTargets(),
+            'app/Providers/FormServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\n\nclass FormServiceProvider extends \\Illuminate\\Support\\ServiceProvider\n{\n    public function boot(): void\n    {\n        if (\$this->app->isLocal()) {\n            Route::aliasMiddleware('locale', \\App\\Http\\Middleware\\ShareViewState::class);\n        }\n    }\n}\n",
+        ];
+        $alias = "\$middleware->alias(['csrf' => \\App\\Http\\Middleware\\FormTokenGuard::class]);";
+
+        $this->assertTrue($this->webPhpExclusionReported("{$alias} \$middleware->group('web', ['csrf', 'locale']);", "'csrf'", files: $files, literal: true));
+
+        // An exclusion has to remove every CSRF class the group may hold
+        $either = "if (\$strict) { \$middleware->alias(['csrf' => \\App\\Http\\Middleware\\FormTokenGuard::class]); } \$middleware->group('web', ['csrf', 'locale']);";
+        $this->assertTrue($this->webPhpExclusionReported($either, '\\App\\Http\\Middleware\\FormTokenGuard', files: $files));
+        $this->assertFalse($this->webPhpExclusionReported($either, "'locale'", files: $files, literal: true));
+    }
+
+    public function test_replacement_by_a_possible_alias_is_graded_by_whether_its_name_is_read(): void
+    {
+        foreach ([['$aliases', Severity::High], ["['csrf' => config('form.guard')]", Severity::Medium]] as [$aliases, $severity]) {
+            $result = $this->analyzeBootstrapMiddleware(
+                "\$middleware->alias({$aliases});\n        \$middleware->group('web', [\\App\\Http\\Middleware\\VerifyCsrfToken::class]);\n        \$middleware->replaceInGroup('web', \\App\\Http\\Middleware\\VerifyCsrfToken::class, 'csrf');"
+            );
+
+            $this->assertSame(['VerifyCsrfToken replaced in web middleware group'], array_map(fn ($issue) => $issue->message, $result->getIssues()));
+            $this->assertEquals($severity, $result->getIssues()[0]->severity);
+        }
+    }
+
+    public function test_classes_read_do_not_carry_over_to_the_next_analysis(): void
+    {
+        $files = [
+            ...self::aliasTargets(),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware(\\App\\Http\\Middleware\\FormTokenGuard::class);\n",
+        ];
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($this->createTempDirectory($files));
+        $analyzer->setPaths(['routes']);
+        $this->assertPassed($analyzer->analyze());
+
+        $files['app/Http/Middleware/FormTokenGuard.php'] = "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass FormTokenGuard\n{\n}\n";
+        $analyzer->setBasePath($this->createTempDirectory($files));
+        $this->assertIssueCount(1, $analyzer->analyze());
+    }
+
+    public function test_excluded_web_group_removes_a_class_that_extends_what_it_holds(): void
+    {
+        $bootstrap = ['bootstrap/app.php' => $this->bootstrapConfiguring("\$middleware->group('web', [\\App\\Http\\Middleware\\VerifyCsrfToken::class]);")];
+        $kernel = ['app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nclass Kernel extends \\Illuminate\\Foundation\\Http\\Kernel\n{\n    protected \$middleware = [];\n\n    protected \$middlewareGroups = ['web' => [\\App\\Http\\Middleware\\VerifyCsrfToken::class]];\n}\n"];
+        $files = [
+            ...self::aliasTargets(),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware(\\App\\Http\\Middleware\\FormTokenGuard::class)->withoutMiddleware('web');\n",
+        ];
+
+        // One analyzer, as what the web group of one application holds says nothing about the next.
+        // FormTokenGuard does not extend the application's VerifyCsrfToken, so it stays
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setPaths(['routes']);
+        foreach ([[$bootstrap, 0], [[], 1], [$kernel, 0]] as [$configuration, $reported]) {
+            $analyzer->setBasePath($this->createTempDirectory([...$files, ...$configuration]));
+            $this->assertIssueCount($reported, $analyzer->analyze());
+        }
+    }
+
+    public function test_group_one_provider_removes_from_and_another_pushes_to_may_hold_the_class(): void
+    {
+        $provider = fn (string $name, string $statement): string => "<?php\n\nnamespace App\\Providers;\n\nuse App\\Http\\Middleware\\FormTokenGuard;\nuse Illuminate\\Support\\Facades\\Route;\n\nclass {$name} extends \\Illuminate\\Support\\ServiceProvider\n{\n    public function boot(): void\n    {\n        {$statement}\n    }\n}\n";
+        $remove = "Route::removeMiddlewareFromGroup('form', FormTokenGuard::class);";
+        $push = "Route::pushMiddlewareToGroup('form', FormTokenGuard::class);";
+
+        foreach ([[$remove, $push], [$push, $remove]] as [$first, $second]) {
+            $result = $this->analyzeRouteFiles([
+                ...self::aliasTargets(),
+                'app/Providers/FirstServiceProvider.php' => $provider('FirstServiceProvider', $first),
+                'app/Providers/SecondServiceProvider.php' => $provider('SecondServiceProvider', $second),
+                'bootstrap/app.php' => $this->bootstrapConfiguring("\$middleware->group('form', ['auth']);"),
+                'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware(\\App\\Http\\Middleware\\FormTokenGuard::class)->withoutMiddleware('form');\n",
+            ]);
+
+            $this->assertIssueCount(1, $result);
+            $this->assertHasIssueContaining('the CSRF middleware is excluded from it', $result);
+        }
+    }
+
+    public function test_bootstrap_aliases_do_not_carry_over_to_the_next_analysis(): void
+    {
+        $files = [
+            ...self::aliasTargets(),
+            'bootstrap/app.php' => $this->bootstrapConfiguring("\$middleware->alias(['csrf' => \\App\\Http\\Middleware\\FormTokenGuard::class]); \$middleware->group('form', ['csrf']);"),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware('csrf');\nRoute::post('/returns', ReturnController::class)->middleware('form');\n",
+        ];
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($this->createTempDirectory($files));
+        $analyzer->setPaths(['routes']);
+        $this->assertPassed($analyzer->analyze());
+
+        unset($files['bootstrap/app.php']);
+        $analyzer->setBasePath($this->createTempDirectory($files));
+        $this->assertIssueCount(2, $analyzer->analyze());
+    }
+
+    /**
+     * Application middleware an alias may name: a CSRF class, a subclass without a CSRF name, and
+     * a class that checks no token.
+     *
+     * @return array<string, string>
+     */
+    private static function aliasTargets(): array
+    {
+        $class = fn (string $name, string $parent): string => "<?php\n\nnamespace App\\Http\\Middleware;\n\nclass {$name} extends \\Illuminate\\{$parent}\n{\n}\n";
+
+        return [
+            'app/Http/Middleware/VerifyCsrfToken.php' => self::APP_VERIFY_CSRF_TOKEN,
+            'app/Http/Middleware/FormTokenGuard.php' => $class('FormTokenGuard', 'Foundation\\Http\\Middleware\\VerifyCsrfToken'),
+            'app/Http/Middleware/ShareViewState.php' => $class('ShareViewState', 'Cookie\\Middleware\\EncryptCookies'),
+        ];
+    }
+
+    private function bootstrapConfiguring(string $statement): string
+    {
+        return "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(web: __DIR__.'/../routes/web.php')\n    ->withMiddleware(function (\$middleware) {\n        {$statement}\n    })\n    ->create();\n";
+    }
+
     public function test_removing_a_csrf_subclass_swapped_into_the_laravel_12_web_group_is_reported(): void
     {
         $tempDir = $this->createTempDirectory([
@@ -6210,6 +6942,137 @@ PHP,
             'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware(\\App\\Http\\Middleware\\FormTokenGuard::class);\n",
         ]);
         $this->assertFailed($result);
+        $this->assertHasIssueContaining('no "web" middleware detected', $result);
+    }
+
+    /**
+     * @dataProvider routeMiddlewareAliasProvider
+     */
+    #[DataProvider('routeMiddlewareAliasProvider')]
+    public function test_custom_route_middleware_is_read_by_the_alias_or_group_it_names(string $statement, string $route, ?string $message): void
+    {
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'bootstrap/app.php' => $this->bootstrapConfiguring($statement),
+            'routes/partner.php' => "<?php\n\n{$route}\n",
+        ]);
+
+        if ($message === null) {
+            $this->assertPassed($result);
+
+            return;
+        }
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining($message, $result);
+    }
+
+    /**
+     * Each case: the withMiddleware() statements, a route in a custom route file, and part of
+     * the message reported, or null for none.
+     *
+     * @return array<string, array{string, string, string|null}>
+     */
+    public static function routeMiddlewareAliasProvider(): array
+    {
+        $guard = '\\App\\Http\\Middleware\\FormTokenGuard::class';
+        $other = '\\App\\Http\\Middleware\\ShareViewState::class';
+        $alias = "\$middleware->alias(['csrf' => {$guard}]);";
+        $post = "Route::post('/orders', OrderController::class)";
+        $missing = 'no "web" middleware detected';
+        $excluded = 'the CSRF middleware is excluded from it';
+
+        return [
+            'alias' => [$alias, "{$post}->middleware('csrf');", null],
+            'alias in a list' => [$alias, "{$post}->middleware(['web.x', 'csrf']);", null],
+            'alias with parameters' => [$alias, "{$post}->middleware('csrf:strict');", null],
+            'alias on a group around the route' => [$alias, "Route::middleware('csrf')->group(function () { {$post}; });", null],
+            'alias on a resource' => [$alias, "Route::resource('orders', OrderController::class)->middleware('csrf');", null],
+            'group holding the class' => ["\$middleware->group('form', [{$guard}]);", "{$post}->middleware('form');", null],
+            'group holding the alias' => ["{$alias} \$middleware->group('form', ['csrf']);", "{$post}->middleware('form');", null],
+            'group holding web' => ["\$middleware->group('form', ['web', {$other}]);", "{$post}->middleware('form');", null],
+            'group holding the class beside an entry that cannot be read' => ["\$middleware->group('form', [\$entry, {$guard}]);", "{$post}->middleware('form');", null],
+
+            'group the class is inserted into' => ["\$middleware->group('form', [{$other}]); \$middleware->insertBeforeInGroup('form', {$other}, {$guard});", "{$post}->middleware('form');", null],
+            'alias() assigned to a variable' => ["\$m = \$middleware->alias(['csrf' => {$guard}]);", "{$post}->middleware('csrf');", null],
+
+            'group the class is never inserted into' => ["\$middleware->group('form', [{$other}]); \$middleware->insertAfterInGroup('form', 'auth', {$guard});", "{$post}->middleware('form');", $missing],
+            'no alias registered' => ['', "{$post}->middleware('csrf');", $missing],
+            'alias of another class' => ["\$middleware->alias(['csrf' => {$other}]);", "{$post}->middleware('csrf');", $missing],
+            'alias key that looks like CSRF middleware' => ["\$middleware->alias(['VerifyCsrfToken' => {$other}]);", "{$post}->middleware('VerifyCsrfToken');", $missing],
+            'alias replaced by a later alias() call' => ["{$alias} \$middleware->alias(['view' => {$other}]);", "{$post}->middleware('csrf');", $missing],
+            // Nothing proves a check runs, so the route stays reported
+            'computed alias() argument' => ['$middleware->alias($aliases);', "{$post}->middleware('csrf');", $missing],
+            'alias registered conditionally' => ["if (\$strict) { {$alias} }", "{$post}->middleware('csrf');", $missing],
+            'group without CSRF middleware' => ["\$middleware->group('form', [{$other}]);", "{$post}->middleware('form');", $missing],
+            'group that cannot be read' => ["\$middleware->group('form', \$entries);", "{$post}->middleware('form');", $missing],
+            'empty group' => ["\$middleware->group('form', []);", "{$post}->middleware('form');", $missing],
+            'web group with the alias excluded' => ["{$alias} \$middleware->group('web', ['csrf']);", "{$post}->middleware('web')->withoutMiddleware('csrf');", $excluded],
+            'web group with a group holding web excluded' => ["\$middleware->group('form', ['web']);", "{$post}->middleware('web')->withoutMiddleware('form');", $excluded],
+            'alias applied and excluded by its class' => [$alias, "{$post}->middleware('csrf')->withoutMiddleware({$guard});", $excluded],
+            'class applied and excluded by its alias' => [$alias, "{$post}->middleware({$guard})->withoutMiddleware('csrf');", $excluded],
+            'alias excluded with other parameters' => [$alias, "{$post}->middleware('csrf')->withoutMiddleware('csrf:strict');", null],
+        ];
+    }
+
+    /**
+     * @dataProvider aliasExclusionProvider
+     */
+    #[DataProvider('aliasExclusionProvider')]
+    public function test_exclusion_is_matched_by_the_alias_or_group_it_names(string $statement, string $excluded, bool $reported): void
+    {
+        $default = version_compare(app()->version(), '13.0.0', '>=') ? 'PreventRequestForgery' : 'ValidateCsrfToken';
+
+        $this->assertSame($reported, $this->webPhpExclusionReported(
+            str_replace('DefaultCsrf', "\\Illuminate\\Foundation\\Http\\Middleware\\{$default}", $statement),
+            $excluded,
+            files: self::aliasTargets(),
+            literal: true,
+        ));
+    }
+
+    /**
+     * Each case: the withMiddleware() statements, what a routes/web.php route excludes, and
+     * whether that route is reported.
+     *
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function aliasExclusionProvider(): array
+    {
+        $guard = '\\App\\Http\\Middleware\\FormTokenGuard::class';
+        $other = '\\App\\Http\\Middleware\\ShareViewState::class';
+        $alias = "\$middleware->alias(['csrf' => {$guard}]);";
+
+        return [
+            'alias of the class the default group holds' => ["\$middleware->alias(['csrf' => DefaultCsrf::class]);", "'csrf'", true],
+            'alias of a subclass the default group does not hold' => [$alias, "'csrf'", false],
+            'alias the group lists' => ["{$alias} \$middleware->group('web', ['csrf']);", "'csrf'", true],
+            'class of the alias the group lists' => ["{$alias} \$middleware->group('web', ['csrf']);", $guard, true],
+            'framework parent of the alias the group lists' => ["{$alias} \$middleware->group('web', ['csrf']);", '\\Illuminate\\Foundation\\Http\\Middleware\\VerifyCsrfToken::class', true],
+            'alias of the class the group lists' => ["{$alias} \$middleware->group('web', [{$guard}]);", "'csrf'", true],
+            'group holding the class' => ["\$middleware->group('form', [{$guard}]); \$middleware->group('web', [{$guard}]);", "'form'", true],
+            'alias the group lists with other parameters' => ["{$alias} \$middleware->group('web', ['csrf:strict']);", "'csrf'", false],
+            'alias the group lists with the same parameters' => ["{$alias} \$middleware->group('web', ['csrf:strict']);", "'csrf:strict'", true],
+            'alias of another class' => ["\$middleware->alias(['csrf' => {$other}]);", "'csrf'", false],
+            'no alias registered' => ['', "'csrf'", false],
+            'alias that is not settled' => ['$middleware->alias($aliases);', "'csrf'", false],
+            'application class while an insert cannot be read' => ["\$middleware->insertAfterInGroup('web', \\Illuminate\\Session\\Middleware\\StartSession::class, \$extra);", '\\App\\Http\\Middleware\\VerifyCsrfToken::class', false],
+            'application class while an insert beside an unreadable entry' => ["\$middleware->insertAfterInGroup('web', \$entry, \$extra);", '\\App\\Http\\Middleware\\VerifyCsrfToken::class', false],
+            'class inserted into the group' => ["\$middleware->group('web', [{$other}])->insertAfterInGroup('web', {$other}, {$guard});", $guard, true],
+            'class beside an entry that is not settled' => ["\$middleware->alias(\$aliases); \$middleware->group('web', ['mystery', {$guard}]);", $guard, true],
+        ];
+    }
+
+    public function test_bootstrap_aliases_beside_a_leftover_kernel_are_not_read(): void
+    {
+        $result = $this->analyzeRouteFiles([
+            ...self::aliasTargets(),
+            'app/Http/Kernel.php' => "<?php\n\nnamespace App\\Http;\n\nclass Kernel\n{\n    protected \$middlewareGroups = ['web' => [\\App\\Http\\Middleware\\VerifyCsrfToken::class]];\n}\n",
+            'bootstrap/app.php' => $this->bootstrapConfiguring("\$middleware->alias(['csrf' => \\App\\Http\\Middleware\\FormTokenGuard::class]);"),
+            'routes/partner.php' => "<?php\n\nRoute::post('/orders', OrderController::class)->middleware('csrf');\n",
+        ]);
+
+        $this->assertIssueCount(1, $result);
         $this->assertHasIssueContaining('no "web" middleware detected', $result);
     }
 

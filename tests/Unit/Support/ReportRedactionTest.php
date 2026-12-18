@@ -1160,16 +1160,19 @@ PHP));
         ini_set('pcre.jit', '0');
 
         try {
-            // Eight times the input: linear work costs about 8 times as much, quadratic work 64.
+            // The same amount of text both ways: the short input redacted eight times, and an
+            // input eight times as long redacted once. Linear work costs about the same both ways,
+            // quadratic work about 8 times as much for the long input. Timing equal work keeps
+            // both measurements long enough that CPU-time accounting does not skew the ratio.
             // Contention only ever adds to a measurement, so the lowest of each is compared, and
             // a slow machine is given more attempts rather than a verdict.
-            $small = $large = INF;
+            $short = $long = INF;
 
             for ($attempt = 0; $attempt < 10; $attempt++) {
-                $small = min($small, $this->redactionCost($unit, 5_000, $file));
-                $large = min($large, $this->redactionCost($unit, 40_000, $file));
+                $short = min($short, $this->redactionCost($unit, 2_500, $file, 8));
+                $long = min($long, $this->redactionCost($unit, 20_000, $file, 1));
 
-                if ($large < 20 * max($small, 0.002)) {
+                if ($long < 3 * max($short, 0.01)) {
                     break;
                 }
             }
@@ -1177,7 +1180,7 @@ PHP));
             ini_set('pcre.jit', $jit);
         }
 
-        $this->assertLessThan(20, $large / max($small, 0.002));
+        $this->assertLessThan(3, $long / max($short, 0.01));
     }
 
     /**
@@ -1234,14 +1237,19 @@ PHP));
         return $directory;
     }
 
-    private function redactionCost(string $unit, int $length, string $file): float
+    private function redactionCost(string $unit, int $length, string $file, int $times): float
     {
         $text = substr(str_repeat($unit, intdiv($length, strlen($unit)) + 1), 0, $length);
-        $report = $this->snippetReport([...str_split($text, 250), $text], $file, $text);
-        $start = $this->cpuTime();
-        $this->payload($report);
+        $cost = 0.0;
 
-        return $this->cpuTime() - $start;
+        for ($run = 0; $run < $times; $run++) {
+            $report = $this->snippetReport([...str_split($text, 250), $text], $file, $text);
+            $start = $this->cpuTime();
+            $this->payload($report);
+            $cost += $this->cpuTime() - $start;
+        }
+
+        return $cost;
     }
 
     private function cpuTime(): float

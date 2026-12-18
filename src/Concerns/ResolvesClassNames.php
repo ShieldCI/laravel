@@ -31,13 +31,15 @@ use PhpParser\NodeVisitor\NameResolver;
  * what the table saves them is the second walk over every file and the resolution this pass
  * leaves in the shared parse cache.
  *
- * Four callers remain, none of them among those three. unguarded-models matches class names
+ * Six callers remain, none of them among those three. unguarded-models matches class names
  * from a findNodes() query rather than a walk, so there is no traversal for an import table
  * to piggyback on. authentication-authorization reads route files with a visitor that reaches
  * down from an ancestor, and its middleware alias maps with findNodes() queries, so it needs
  * the whole file annotated before it looks. MiddlewareThrottleDetector reads the Kernel's
  * properties and the bootstrap/app.php configurator calls with findNodes() queries too, and
- * BootstrapRouteParser hands it the route groups it finds the same way.
+ * BootstrapRouteParser hands it the route groups it finds the same way. csrf-protection reads
+ * the Kernel and bootstrap/app.php with findNodes() queries, and cookie reads the Kernel's
+ * $middleware and $middlewareGroups entries with one as well.
  */
 trait ResolvesClassNames
 {

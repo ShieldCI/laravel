@@ -19,7 +19,8 @@ use ShieldCI\AnalyzersCore\Support\AstParser;
  * Every check reads the project-relative path, so the directories above the base path
  * (a checkout under /srv/tests/ or ~/Console/Commands/) do not classify the whole project.
  * Within the project, a tests or database directory classifies its files wherever it sits,
- * under app/ or a module included.
+ * under app/ or a module included. A singular test directory classifies its files only at
+ * the project root.
  *
  * isDevelopmentFile() parses through the analyzer's own $parser, so its AST is the cached
  * one the analysis pass reads next.
@@ -30,13 +31,23 @@ trait ClassifiesFiles
 {
     /**
      * Check if file is a test file: one in a tests directory, matched case-insensitively and
-     * wherever it sits, so a module's Tests/ under app/ counts too.
+     * wherever it sits, so a module's Tests/ under app/ counts too, or one in a singular test
+     * directory at the project root, matched case-insensitively.
      *
-     * A class named like a test (SplitTest.php) elsewhere is application code.
+     * A singular test directory deeper down (app/Http/Controllers/Test/) is application code,
+     * and so is a class named like a test (SplitTest.php) elsewhere. The root rule reads only
+     * a file inside the base path, so one outside it is never classified by the directories
+     * its full path starts with.
      */
     private function isTestFile(string $file): bool
     {
-        return str_contains(strtolower($this->projectPath($file)), '/tests/');
+        if (str_contains(strtolower($this->projectPath($file)), '/tests/')) {
+            return true;
+        }
+
+        $relative = $this->pathInsideProject($file);
+
+        return $relative !== null && str_starts_with(strtolower($relative), 'test/');
     }
 
     /**
@@ -144,10 +155,85 @@ trait ClassifiesFiles
     /**
      * The file's path relative to the base path, with forward slashes and a leading slash,
      * so a top-level directory such as tests/ still matches a '/tests/' needle. A file
-     * outside the base path keeps its full path.
+     * outside the base path climbs to it through .. segments (/../shared/Foo.php), so the
+     * directories above the base path never show. Only a file on another root than the
+     * base path (another drive, or relative against absolute) keeps its full path.
      */
     private function projectPath(string $file): string
     {
-        return '/'.ltrim(str_replace('\\', '/', $this->getRelativePath($file)), '/');
+        return '/'.($this->relativeToBase($file) ?? ltrim(str_replace('\\', '/', $this->getRelativePath($file)), '/'));
+    }
+
+    /**
+     * The file's path relative to the base path, as relativeToBase() reads it, or null for a
+     * file outside the base path.
+     */
+    private function pathInsideProject(string $file): ?string
+    {
+        $relative = $this->relativeToBase($file);
+
+        return $relative === null || $relative === '..' || str_starts_with($relative, '../') ? null : $relative;
+    }
+
+    /**
+     * The file's path relative to the base path, with forward slashes and the . and ..
+     * segments of both resolved first: a file outside the base path is reached through one
+     * .. per base segment it is not under. So a scan root that climbs out of the base path
+     * and back in is read where it lands, and a segment a .. cancelled, or a directory above
+     * the base path, never classifies a file. Null when the two sit on different roots, or
+     * the base path itself climbs through a .. the file does not share. Segments compare
+     * case-sensitively, as relativeTo() does.
+     */
+    private function relativeToBase(string $file): ?string
+    {
+        [$fileRoot, $fileSegments] = self::lexicalPath($file);
+        [$baseRoot, $baseSegments] = self::lexicalPath($this->getBasePath());
+
+        if ($fileRoot !== $baseRoot) {
+            return null;
+        }
+
+        $common = 0;
+
+        while (isset($fileSegments[$common], $baseSegments[$common]) && $fileSegments[$common] === $baseSegments[$common]) {
+            $common++;
+        }
+
+        $climb = array_slice($baseSegments, $common);
+
+        if (in_array('..', $climb, true)) {
+            return null;
+        }
+
+        return implode('/', [...array_fill(0, count($climb), '..'), ...array_slice($fileSegments, $common)]);
+    }
+
+    /**
+     * Split a path into its root (a leading '/', a drive such as 'C:/', or '' for a relative
+     * path) and its segments, with '.' and empty segments dropped and each '..' taking the
+     * segment before it. A '..' with nothing to take stays on a relative path and is dropped
+     * at a root, as the filesystem resolves it.
+     *
+     * @return array{string, list<string>}
+     */
+    private static function lexicalPath(string $path): array
+    {
+        $path = str_replace('\\', '/', $path);
+        $root = preg_match('#^(?:[A-Za-z]:)?/#', $path, $match) === 1 ? $match[0] : '';
+        $segments = [];
+
+        foreach (explode('/', substr($path, strlen($root))) as $segment) {
+            if ($segment === '' || $segment === '.') {
+                continue;
+            }
+
+            if ($segment === '..' && $segments !== [] && end($segments) !== '..') {
+                array_pop($segments);
+            } elseif ($segment !== '..' || $root === '') {
+                $segments[] = $segment;
+            }
+        }
+
+        return [$root, $segments];
     }
 }

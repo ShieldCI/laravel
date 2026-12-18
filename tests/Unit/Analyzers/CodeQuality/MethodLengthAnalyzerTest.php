@@ -1422,6 +1422,8 @@ PHP;
         return [
             'tests' => ['srv/tests/storefront'],
             'Tests' => ['srv/Tests/storefront'],
+            'test' => ['srv/test/storefront'],
+            'Test' => ['srv/Test/storefront'],
             'seeders' => ['srv/database/seeders/storefront'],
             'migrations' => ['srv/database/migrations/storefront'],
             'factories' => ['srv/database/factories/storefront'],
@@ -1453,6 +1455,8 @@ PHP;
             'module migration' => ['Modules/Blog/Database/Migrations/2024_01_01_000000_create_posts.php'],
             'module tests' => ['Modules/Blog/Tests/Unit/BlogTest.php'],
             'test case' => ['tests/Unit/BlogTest.php'],
+            'singular test at the root' => ['test/Unit/BlogTest.php'],
+            'upper-case singular Test at the root' => ['Test/Feature/BlogTest.php'],
             'package migration' => ['packages/acme/blog/database/migrations/2024_01_01_000000_create_posts.php'],
             'app-modules tests' => ['app-modules/blog/tests/Unit/Blog.php'],
             'package tests' => ['packages/acme/blog/tests/Blog.php'],
@@ -1466,6 +1470,213 @@ PHP;
             'database seeders under a module app' => ['Modules/Blog/app/Database/Seeders/Runner.php'],
             'migrations in an app module' => ['app/Modules/Shop/Database/Migrations/2024_01_01_000000_backfill_carts.php'],
             'lower-case migrations in an app module' => ['app/Modules/Shop/database/migrations/2024_01_01_000000_create_carts.php'],
+        ];
+    }
+
+    /**
+     * Only a singular test directory at the project root holds tests; one deeper down, or a
+     * root directory or file merely named like one, is application code and still measured (#928).
+     *
+     * @dataProvider reportedTestLikePathProvider
+     */
+    #[DataProvider('reportedTestLikePathProvider')]
+    public function test_a_test_like_path_outside_a_root_test_directory_is_application_code(string $path): void
+    {
+        $result = $this->analyzeLongMethodIn('srv/storefront', $path);
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining("'build'", $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function reportedTestLikePathProvider(): array
+    {
+        return [
+            'Test under controllers' => ['app/Http/Controllers/Test/ReportBuilder.php'],
+            'test in an app module' => ['app/Modules/Shop/Test/ReportBuilder.php'],
+            'testing at the root' => ['testing/ReportBuilder.php'],
+            'tests-legacy at the root' => ['tests-legacy/ReportBuilder.php'],
+            'test.php at the root' => ['test.php'],
+        ];
+    }
+
+    public function test_a_root_test_directory_named_in_paths_is_skipped(): void
+    {
+        $statements = str_repeat('        $var = "value";'."\n", 60);
+
+        $tempDir = $this->createTempDirectory([
+            'test/Unit/InvoiceTest.php' => "<?php\n\nclass InvoiceTest\n{\n    public function test_totals(): void\n    {\n{$statements}    }\n}\n",
+            'app/Services/Invoice.php' => "<?php\n\nclass Invoice\n{\n    public function total(): void\n    {\n{$statements}    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app', 'test']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining("'total'", $result);
+    }
+
+    /**
+     * A scan root that reaches the root test directory through a parent segment still names
+     * a file in it (#928).
+     */
+    public function test_a_root_test_directory_reached_through_a_parent_segment_is_skipped(): void
+    {
+        $statements = str_repeat('        $var = "value";'."\n", 60);
+
+        $tempDir = $this->createTempDirectory([
+            'storefront/test/Unit/InvoiceTest.php' => "<?php\n\nclass InvoiceTest\n{\n    public function test_totals(): void\n    {\n{$statements}    }\n}\n",
+            'storefront/app/.keep' => '',
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/storefront');
+        $analyzer->setPaths(['app/../test']);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    /**
+     * A scan root is read with its parent segments resolved, so one that climbs out of the base
+     * path and back in still reaches the root test directory, one that steps through a tests
+     * directory and out again does not, and the base path's own name never classifies the
+     * project (#928).
+     *
+     * @dataProvider parentSegmentScanRootProvider
+     */
+    #[DataProvider('parentSegmentScanRootProvider')]
+    public function test_a_scan_root_is_read_with_its_parent_segments_resolved(string $base, string $scanRoot, string $path, int $expected): void
+    {
+        $statements = str_repeat('        $var = "value";'."\n", 60);
+
+        $tempDir = $this->createTempDirectory([
+            "{$base}/{$path}" => "<?php\n\nclass Invoice\n{\n    public function total(): void\n    {\n{$statements}    }\n}\n",
+            "{$base}/tests/.keep" => '',
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+        $analyzer->setPaths([$scanRoot]);
+
+        $this->assertIssueCount($expected, $analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{string, string, string, int}>
+     */
+    public static function parentSegmentScanRootProvider(): array
+    {
+        return [
+            'out of the base path and back into its test directory' => ['storefront', '../storefront/test', 'test/Unit/InvoiceTest.php', 0],
+            'out of the base path and back into its tests directory' => ['storefront', '../storefront/tests', 'tests/Unit/InvoiceTest.php', 0],
+            'through a tests directory and out again' => ['storefront', 'tests/../app', 'app/Services/Invoice.php', 1],
+            'a base path named tests' => ['tests', '../tests/app', 'app/Services/Invoice.php', 1],
+        ];
+    }
+
+    /**
+     * A scan root outside the base path is read relative to it, so neither the directories
+     * above the base path nor a tests directory a .. stepped through classify its files (#928).
+     *
+     * @dataProvider scanRootOutsideTheBasePathProvider
+     */
+    #[DataProvider('scanRootOutsideTheBasePathProvider')]
+    public function test_a_scan_root_outside_the_base_path_is_not_classified_by_its_ancestors(string $base, string $scanRoot, string $path): void
+    {
+        $statements = str_repeat('        $var = "value";'."\n", 60);
+
+        $tempDir = $this->createTempDirectory([
+            $path => "<?php\n\nclass Invoice\n{\n    public function total(): void\n    {\n{$statements}    }\n}\n",
+            "{$base}/app/.keep" => '',
+            "{$base}/tests/.keep" => '',
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/'.$base);
+        $analyzer->setPaths([$scanRoot]);
+
+        $this->assertIssueCount(1, $analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function scanRootOutsideTheBasePathProvider(): array
+    {
+        return [
+            'a sibling under a tests ancestor' => ['tests/storefront', '../shared', 'tests/shared/Invoice.php'],
+            'a sibling under a seeders ancestor' => ['database/seeders/storefront', '../shared', 'database/seeders/shared/InvoiceSeeder.php'],
+            'a sibling under a commands ancestor' => ['Console/Commands/storefront', '../shared', 'Console/Commands/shared/Invoice.php'],
+            'through a tests directory and out of the base path' => ['storefront', 'tests/../../shared', 'shared/Invoice.php'],
+            'through an app directory and out of the base path' => ['storefront', 'app/../../shared', 'shared/Invoice.php'],
+        ];
+    }
+
+    /**
+     * A test directory above the base path does not classify the project, whichever part of
+     * it is scanned (#928).
+     */
+    public function test_a_test_directory_above_the_base_path_does_not_classify_a_scanned_app_directory(): void
+    {
+        $statements = str_repeat('        $var = "value";'."\n", 60);
+
+        $tempDir = $this->createTempDirectory([
+            'test/storefront/app/Services/Invoice.php' => "<?php\n\nclass Invoice\n{\n    public function total(): void\n    {\n{$statements}    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir.'/test/storefront');
+        $analyzer->setPaths(['app']);
+
+        $this->assertIssueCount(1, $analyzer->analyze());
+    }
+
+    /**
+     * The root test rule reads the path relative to the base path, so a file outside it is
+     * not classified by the directories its full path starts with, and a Windows-spelled
+     * path inside it still is (#928).
+     *
+     * @dataProvider rootTestClassificationProvider
+     */
+    #[DataProvider('rootTestClassificationProvider')]
+    public function test_the_root_test_rule_reads_the_path_relative_to_the_base_path(string $basePath, string $file, bool $expected): void
+    {
+        $analyzer = $this->createAnalyzer();
+        $this->assertInstanceOf(MethodLengthAnalyzer::class, $analyzer);
+        $analyzer->setBasePath($basePath);
+
+        $method = new \ReflectionMethod($analyzer, 'isTestFile');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke($analyzer, $file));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function rootTestClassificationProvider(): array
+    {
+        return [
+            'inside the base path' => ['/srv/storefront', '/srv/storefront/test/Unit/InvoiceTest.php', true],
+            'base path with a trailing slash' => ['/srv/storefront/', '/srv/storefront/test/Unit/InvoiceTest.php', true],
+            'Windows separators' => ['C:\\srv\\storefront', 'C:\\srv\\storefront\\test\\Unit\\InvoiceTest.php', true],
+            'outside the base path, under a root test directory' => ['/srv/storefront', '/test/Unit/InvoiceTest.php', false],
+            'outside the base path, Windows separators' => ['C:\\srv\\storefront', 'C:\\test\\Unit\\InvoiceTest.php', false],
+            'the test directory of a sibling project' => ['/srv/storefront', '/srv/storefront-admin/test/Unit/InvoiceTest.php', false],
+            'a dot base path' => ['.', './test/Unit/InvoiceTest.php', true],
+            'a dot base path and an absolute file' => ['.', '/test/Unit/InvoiceTest.php', false],
+            'a parent segment into the test directory' => ['/srv/storefront', '/srv/storefront/app/../test/Unit/InvoiceTest.php', true],
+            'a dot segment before the test directory' => ['/srv/storefront', '/srv/storefront/./test/Unit/InvoiceTest.php', true],
+            'a parent segment out of the test directory' => ['/srv/storefront', '/srv/storefront/test/../app/Invoice.php', false],
+            'parent segments that climb above the base path' => ['/srv/storefront', '/srv/storefront/app/../../test/Unit/InvoiceTest.php', false],
+            'a root file named test' => ['/srv/storefront', '/srv/storefront/test', false],
+            'a drive letter in another case' => ['C:\\srv\\storefront', 'c:\\srv\\storefront\\test\\Unit\\InvoiceTest.php', false],
+            'a drive letter in another case, under tests' => ['C:\\srv\\storefront', 'c:\\srv\\storefront\\tests\\Unit\\InvoiceTest.php', true],
         ];
     }
 

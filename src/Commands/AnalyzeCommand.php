@@ -16,6 +16,7 @@ use ShieldCI\AnalyzersCore\Enums\Status;
 use ShieldCI\AnalyzersCore\Results\AnalysisResult;
 use ShieldCI\AnalyzersCore\Support\FileParser;
 use ShieldCI\AnalyzersCore\Support\InlineSuppressionParser;
+use ShieldCI\AnalyzersCore\Support\PathHelper;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\Concerns\EnrichesResultMetadata;
 use ShieldCI\Concerns\SanitizesErrorMessages;
@@ -1749,16 +1750,19 @@ class AnalyzeCommand extends Command
         }
 
         $analyzerId = $result->getAnalyzerId();
+        $basePath = base_path();
         $suppressedRecords = [];
 
-        $newIssues = array_filter($currentIssues, function ($issue) use ($analyzerId, &$suppressedRecords) {
+        $newIssues = array_filter($currentIssues, function ($issue) use ($analyzerId, $basePath, &$suppressedRecords) {
             $location = $issue->location;
 
             if ($location === null || $location->line === null || $location->line < 1) {
                 return true; // Keep issues without a location — can't suppress inline
             }
 
-            if ($this->suppressionParser->isLineSuppressed($location->file, $location->line, $analyzerId)) {
+            $file = self::resolveIssueFile($location->file, $basePath);
+
+            if ($this->suppressionParser->isLineSuppressed($file, $location->line, $analyzerId)) {
                 $suppressedRecords[] = new SuppressionRecord(
                     $issue,
                     SuppressionType::Inline,
@@ -1794,6 +1798,22 @@ class AnalyzeCommand extends Command
             ),
             $suppressedRecords
         );
+    }
+
+    /**
+     * The file an issue location names, as a path that does not depend on the working directory.
+     *
+     * Analyzers report locations relative to the base path, and a relative path read as is
+     * resolves against the working directory: run from cron or a CI step that does not cd
+     * into the project, every @shieldci-ignore comment went unread (#1008). An absolute
+     * location, such as a php.ini outside the project, is answered unchanged. On Windows a
+     * drive letter, a UNC path and a leading separator are absolute, as in core.
+     */
+    private static function resolveIssueFile(string $file, string $basePath, bool $windows = DIRECTORY_SEPARATOR === '\\'): string
+    {
+        $absolute = str_starts_with($file, '/') || ($windows && preg_match('#^(?:\\\\|[A-Za-z]:)#', $file) === 1);
+
+        return $absolute ? $file : PathHelper::join($basePath, $file, $windows);
     }
 
     /**

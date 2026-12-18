@@ -3689,6 +3689,186 @@ class AnalyzeCommandTest extends TestCase
         $this->tempPaths = [];
     }
 
+    /**
+     * Run shield:analyze --format=json with $cwd as the working directory, restoring the
+     * previous one afterwards, and answer the decoded report. The cwd is asserted inside
+     * the run so a chdir() that silently did nothing cannot make a test pass vacuously.
+     *
+     * @param  array<string, mixed>  $parameters
+     * @return array<string, mixed>
+     */
+    private function analyzeJsonFrom(string $cwd, array $parameters = []): array
+    {
+        $previous = getcwd();
+        $this->assertIsString($previous);
+        $this->assertTrue(chdir($cwd));
+
+        try {
+            $this->assertSame(realpath($cwd), realpath((string) getcwd()));
+            Artisan::call('shield:analyze', $parameters + ['--format' => 'json']);
+        } finally {
+            chdir($previous);
+        }
+
+        $output = Artisan::output();
+        $decoded = json_decode(substr($output, (int) strpos($output, '{')), true);
+        $this->assertIsArray($decoded, $output);
+
+        /** @var array<string, mixed> $decoded */
+        return $decoded;
+    }
+
+    /** @test */
+    #[Test]
+    public function inline_suppression_holds_when_cwd_is_not_the_project_root(): void
+    {
+        $base = $this->makeTempDirectory();
+        $elsewhere = $this->makeTempDirectory();
+        $this->assertTrue(@mkdir($base.'/app', 0755, true));
+        file_put_contents($base.'/app/bad_name.php', "<?php\nnamespace App;\n// @shieldci-ignore naming-convention\nclass bad_name {}\n");
+        $this->app?->setBasePath($base);
+        config(['shieldci.paths.analyze' => ['app'], 'shieldci.fail_on' => 'never']);
+
+        $json = $this->analyzeJsonFrom($elsewhere, ['--analyzer' => 'naming-convention']);
+
+        $this->assertSame([], data_get($json, 'results.0.issues'));
+        $this->assertSame(
+            '@shieldci-ignore at app/bad_name.php:4',
+            data_get($json, 'results.0.suppressed_issues.0.suppression.description')
+        );
+    }
+
+    /** @test */
+    #[Test]
+    public function unsuppressed_issue_is_still_reported_when_cwd_is_not_the_project_root(): void
+    {
+        $base = $this->makeTempDirectory();
+        $elsewhere = $this->makeTempDirectory();
+        $this->assertTrue(@mkdir($base.'/app', 0755, true));
+        file_put_contents($base.'/app/bad_name.php', "<?php\nnamespace App;\n\nclass bad_name {}\n");
+        $this->app?->setBasePath($base);
+        config(['shieldci.paths.analyze' => ['app'], 'shieldci.fail_on' => 'never']);
+
+        $json = $this->analyzeJsonFrom($elsewhere, ['--analyzer' => 'naming-convention']);
+
+        $this->assertSame('app/bad_name.php', data_get($json, 'results.0.issues.0.location.file'));
+        $this->assertSame(4, data_get($json, 'results.0.issues.0.location.line'));
+    }
+
+    /**
+     * @return array<string, array{bool, bool, bool, bool, int}>
+     */
+    public static function inlineSuppressionWorkingDirectoryCases(): array
+    {
+        // [relative location, cwd is the base, base file carries the comment, cwd holds a suppressing decoy, issues left]
+        return [
+            'relative location, cwd outside the base, suppressed' => [true, false, true, false, 0],
+            'relative location, cwd is the base, suppressed' => [true, true, true, false, 0],
+            'absolute location, cwd outside the base, suppressed' => [false, false, true, false, 0],
+            'relative location, cwd outside the base, not suppressed' => [true, false, false, false, 1],
+            'relative location, only a decoy under the cwd carries the comment' => [true, false, false, true, 1],
+        ];
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider inlineSuppressionWorkingDirectoryCases
+     */
+    #[Test]
+    #[DataProvider('inlineSuppressionWorkingDirectoryCases')]
+    public function inline_suppression_reads_the_file_under_the_base_path_whatever_the_working_directory(
+        bool $relative,
+        bool $cwdIsBase,
+        bool $commented,
+        bool $decoy,
+        int $expectedIssues,
+    ): void {
+        $base = $this->makeTempDirectory();
+        $elsewhere = $this->makeTempDirectory();
+        $this->assertTrue(@mkdir($base.'/app', 0755, true));
+        $comment = $commented ? '// @shieldci-ignore sql-injection' : '// unrelated';
+        file_put_contents($base.'/app/Query.php', "<?php\n{$comment}\n\$rows = DB::select(\$sql);\n");
+
+        if ($decoy) {
+            $this->assertTrue(@mkdir($elsewhere.'/app', 0755, true));
+            file_put_contents($elsewhere.'/app/Query.php', "<?php\n// @shieldci-ignore sql-injection\n\$rows = DB::select(\$sql);\n");
+        }
+
+        $this->app?->setBasePath($base);
+        $file = $relative ? 'app/Query.php' : $base.'/app/Query.php';
+
+        $this->registerManagerWithResults([new AnalysisResult(
+            analyzerId: 'sql-injection',
+            status: Status::Failed,
+            message: 'Found 1 issues',
+            issues: [
+                new Issue(
+                    message: 'SQL Injection detected',
+                    location: new Location($file, 3),
+                    severity: Severity::Critical,
+                    recommendation: 'Use prepared statements',
+                ),
+            ],
+            executionTime: 0.1,
+            metadata: [
+                'id' => 'sql-injection',
+                'name' => 'SQL Injection',
+                'description' => 'Detects SQL injection',
+                'category' => Category::Security,
+                'severity' => Severity::Critical,
+            ],
+        )]);
+        config(['shieldci.fail_on' => 'never']);
+
+        $json = $this->analyzeJsonFrom($cwdIsBase ? $base : $elsewhere);
+
+        $issues = data_get($json, 'results.0.issues');
+        $this->assertIsArray($issues);
+        $this->assertCount($expectedIssues, $issues);
+
+        if ($expectedIssues === 0) {
+            // The record keeps the location as the analyzer reported it, not the resolved path.
+            $this->assertSame(
+                '@shieldci-ignore at '.$file.':3',
+                data_get($json, 'results.0.suppressed_issues.0.suppression.description')
+            );
+        }
+    }
+
+    /**
+     * @return array<string, array{string, string, bool, string}>
+     */
+    public static function issueFileResolutionCases(): array
+    {
+        return [
+            'posix relative' => ['/srv/app', 'app/Models/User.php', false, '/srv/app/app/Models/User.php'],
+            'posix relative, base with trailing slash' => ['/srv/app/', 'app/User.php', false, '/srv/app/app/User.php'],
+            'posix absolute is kept' => ['/srv/app', '/etc/php/8.3/php.ini', false, '/etc/php/8.3/php.ini'],
+            'windows relative with backslashes' => ['C:\\www\\app', 'app\\User.php', true, 'C:\\www\\app/app\\User.php'],
+            'windows relative, base with trailing backslash' => ['C:\\www\\app\\', 'app/User.php', true, 'C:\\www\\app/app/User.php'],
+            'windows drive absolute is kept' => ['C:\\www\\app', 'D:\\php\\php.ini', true, 'D:\\php\\php.ini'],
+            'windows drive absolute with slashes is kept' => ['C:\\www\\app', 'D:/php/php.ini', true, 'D:/php/php.ini'],
+            'windows UNC is kept' => ['C:\\www\\app', '\\\\server\\share\\php.ini', true, '\\\\server\\share\\php.ini'],
+            'windows rooted slash is kept' => ['C:\\www\\app', '/php/php.ini', true, '/php/php.ini'],
+        ];
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider issueFileResolutionCases
+     */
+    #[Test]
+    #[DataProvider('issueFileResolutionCases')]
+    public function issue_file_is_resolved_against_the_base_path(string $basePath, string $file, bool $windows, string $expected): void
+    {
+        $method = new \ReflectionMethod(AnalyzeCommand::class, 'resolveIssueFile');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke(null, $file, $basePath, $windows));
+    }
+
     /** @test */
     #[Test]
     public function inline_suppression_filters_issues_in_json_mode(): void

@@ -148,10 +148,14 @@ class CookieSecurityAnalyzer extends AbstractFileAnalyzer
         if (isset($config['same_site'])) {
             $entry = $config['same_site'];
 
-            // env() with no default — runtime-dependent, cannot determine statically
-            $hasIndeterminateDefault = $entry['isEnvCall'] && ! $entry['envHasDefault'];
+            // Judge only a value the file decides. The parser gives null both for a literal
+            // null and for an expression it could not read (a class constant, a ternary, a
+            // helper call), and an env() call with no default is decided at runtime.
+            $valueWasRead = $entry['isEnvCall']
+                ? $entry['envHasDefault'] && $entry['envDefaultIsLiteral']
+                : $entry['isLiteral'];
 
-            if (! $hasIndeterminateDefault) {
+            if ($valueWasRead) {
                 $effectiveValue = $this->resolveConfigValue($entry);
                 $isWeak = $effectiveValue === null
                     || (is_string($effectiveValue) && in_array(strtolower($effectiveValue), ['null', 'none'], true));

@@ -214,6 +214,8 @@ Highlights:
 
 → [Upgrade to Pro](https://shieldci.com)
 
+Questions about Pro or which plan fits? Ask [our AI assistant on ChatGPT](https://chatgpt.com/b/shieldci).
+
 ## Configuration Options
 
 See `config/shieldci.php` for all available configuration options.

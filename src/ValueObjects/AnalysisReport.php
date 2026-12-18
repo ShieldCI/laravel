@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use Illuminate\Support\Collection;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Status;
+use ShieldCI\AnalyzersCore\Support\PathHelper;
 use ShieldCI\AnalyzersCore\ValueObjects\ParseFailure;
 use ShieldCI\AnalyzersCore\ValueObjects\ParserCompatibility;
 use ShieldCI\Enums\SuppressionType;
@@ -33,6 +34,9 @@ final class AnalysisReport
      *                                             file that never parsed reads as a clean one.
      * @param  list<string>  $parseRecoveries  The subset of those paths some analyzer recovered
      *                                         partial syntax from.
+     * @param  string|null  $basePath  The project root. toArray() makes each code snippet's
+     *                                 file relative to it, as its location already is. Null
+     *                                 leaves the snippets as the analyzers built them.
      */
     public function __construct(
         public readonly string $projectId,
@@ -49,6 +53,7 @@ final class AnalysisReport
         public readonly ?ParserCompatibility $parserCompatibility = null,
         public readonly array $parseFailures = [],
         public readonly array $parseRecoveries = [],
+        public readonly ?string $basePath = null,
     ) {}
 
     /**
@@ -96,6 +101,7 @@ final class AnalysisReport
             parserCompatibility: $this->parserCompatibility,
             parseFailures: $this->parseFailures,
             parseRecoveries: $this->parseRecoveries,
+            basePath: $this->basePath,
         );
     }
 
@@ -257,8 +263,13 @@ final class AnalysisReport
             'summary' => $this->summary(),
             'results' => $this->results->map(function (ResultInterface $result) {
                 $arr = $result->toArray();
+
+                if (is_array($arr['issues'] ?? null)) {
+                    $arr['issues'] = array_map($this->withRelativeSnippetFile(...), $arr['issues']);
+                }
+
                 $arr['suppressed_issues'] = array_map(
-                    fn (SuppressionRecord $r) => $r->toArray(),
+                    fn (SuppressionRecord $r) => $this->withRelativeSnippetFile($r->toArray()),
                     $this->suppressedIssues[$result->getAnalyzerId()] ?? []
                 );
 
@@ -274,5 +285,27 @@ final class AnalysisReport
                 $this->parseFailures,
             ),
         ];
+    }
+
+    /**
+     * An issue's array with its code snippet's file relative to the base path.
+     *
+     * Core's CodeSnippet keeps the absolute path it read the lines from, while the issue's
+     * location is already relative; written out as it is, the snippet exposes the machine's
+     * directory layout. A file outside the base path is left as it is.
+     */
+    private function withRelativeSnippetFile(mixed $issue): mixed
+    {
+        if ($this->basePath === null || $this->basePath === '' || ! is_array($issue) || ! is_array($issue['code_snippet'] ?? null)) {
+            return $issue;
+        }
+
+        $file = $issue['code_snippet']['file'] ?? null;
+
+        if (is_string($file)) {
+            $issue['code_snippet']['file'] = PathHelper::relativeTo($file, $this->basePath);
+        }
+
+        return $issue;
     }
 }

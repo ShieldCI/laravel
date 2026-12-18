@@ -664,7 +664,7 @@ class PHPStanAnalyzer extends AbstractFileAnalyzer
             }
 
             // An error PHPStan could not attach to a file is still a failed analysis
-            $analysisErrors = $runner->getAnalysisErrors();
+            $analysisErrors = $this->relativeAnalysisErrors($runner->getAnalysisErrors());
 
             // Read before category filtering: a file PHPStan could not process means the
             // rest of the project went unanalysed, whichever category its error lands in.

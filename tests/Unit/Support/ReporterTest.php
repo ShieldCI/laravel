@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace ShieldCI\Tests\Unit\Support;
 
 use Composer\InstalledVersions;
+use Illuminate\Config\Repository as ConfigRepository;
 use Mockery;
 use PHPUnit\Framework\Attributes\Test;
 use ShieldCI\AnalyzerManager;
+use ShieldCI\Analyzers\CodeQuality\MethodLengthAnalyzer;
+use ShieldCI\Analyzers\Reliability\EnvFileAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
@@ -2290,6 +2293,52 @@ class ReporterTest extends TestCase
         $report = $this->reporter->generate($this->resultsOf(AnalysisResult::passed('analyzer-1', 'Passed')));
 
         $this->assertStringContainsString('app/Broken.php:1', $this->reporter->toConsole($report));
+    }
+
+    /** @test */
+    #[Test]
+    public function json_output_carries_project_relative_paths_in_issue_metadata_from_real_analyzers(): void
+    {
+        $base = $this->makeTempDirectory();
+        mkdir($base.'/app/Services', 0755, true);
+        file_put_contents($base.'/app/Services/DataProcessor.php', "<?php\n\nnamespace App\\Services;\n\nclass DataProcessor\n{\n    public function processData(\$input)\n    {\n"
+            .str_repeat("        \$var = 'value';\n", 60)
+            ."        return \$var;\n    }\n}\n");
+        $this->app?->setBasePath($base);
+
+        $methodLength = new MethodLengthAnalyzer(app(AstParser::class), new ConfigRepository(['shieldci' => ['analyzers' => ['code-quality' => []]]]));
+        $methodLength->setBasePath($base);
+        $methodLength->setPaths(['app']);
+
+        $envFile = new EnvFileAnalyzer;
+        $envFile->setBasePath($base);
+
+        $outside = AnalysisResult::failed('php-ini', 'Found 1 issue', [
+            new Issue('display_errors is on', new Location('/etc/php.ini', 4), Severity::High, 'Turn it off', ['php_ini_path' => '/etc/php.ini']),
+        ]);
+
+        $decoded = json_decode($this->reporter->toJson($this->reporter->generate(
+            $this->resultsOf($methodLength->analyze(), $envFile->analyze(), $outside),
+        )), true);
+
+        $this->assertIsArray($decoded);
+        $this->assertIsArray($decoded['results']);
+        [$methodResult, $envResult, $outsideResult] = $decoded['results'];
+
+        $methodIssue = $methodResult['issues'][0];
+        $this->assertSame('method-length', $methodResult['analyzer_id']);
+        $this->assertSame('app/Services/DataProcessor.php', $methodIssue['metadata']['file']);
+        $this->assertSame('app/Services/DataProcessor.php', $methodIssue['code_snippet']['file']);
+        $this->assertSame('app/Services/DataProcessor.php', $methodIssue['location']['file']);
+
+        $envIssue = $envResult['issues'][0];
+        $this->assertSame('env-file-exists', $envResult['analyzer_id']);
+        $this->assertSame('.env', $envIssue['metadata']['env_path']);
+
+        $this->assertSame('/etc/php.ini', $outsideResult['issues'][0]['metadata']['php_ini_path']);
+        $this->assertSame('/etc/php.ini', $outsideResult['issues'][0]['location']['file']);
+
+        $this->assertStringNotContainsString($base, (string) json_encode([$methodResult, $envResult]));
     }
 
     /**

@@ -162,7 +162,7 @@ class CollectionCallAnalyzer extends AbstractFileAnalyzer
                 }
             }
 
-            $analysisErrors = $runner->getAnalysisErrors();
+            $analysisErrors = $this->relativeAnalysisErrors($runner->getAnalysisErrors());
             $stoppedAt = $this->stoppedAtFiles($runner->getRunStoppingErrors());
             $collectionCalls = $this->withoutExcludedFiles($runner->getIssues())->filter(
                 static fn (array $issue): bool => self::isCollectionCall($issue)

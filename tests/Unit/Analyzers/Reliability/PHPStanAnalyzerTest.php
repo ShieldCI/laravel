@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\Reliability;
 
+use Composer\InstalledVersions;
 use Illuminate\Config\Repository;
 use Illuminate\Support\Facades\Artisan;
 use Mockery;
@@ -2776,5 +2777,140 @@ PHP;
         $analyzer->setPaths(['app']);
 
         return $analyzer->analyze();
+    }
+
+    public function test_analysis_errors_name_project_files_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Services/ExampleService.php' => "<?php\n\nnamespace App\\Services;\n\nclass ExampleService {}\n",
+        ]);
+        $this->writePHPStanStub($tempDir, $this->createMockPHPStanScript([], [
+            "Error in {$tempDir}/app/Services/ExampleService.php: Syntax error",
+            "Ignored error pattern for {$tempDir}2/x.php was not matched in /etc/php.ini.",
+        ]));
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+        $result = $analyzer->analyze();
+
+        $this->assertError($result);
+        $this->assertSame([
+            'Error in app/Services/ExampleService.php: Syntax error',
+            "Ignored error pattern for {$tempDir}2/x.php was not matched in /etc/php.ini.",
+        ], $result->getMetadata()['analysis_errors']);
+        $this->assertStringContainsString('Error in app/Services/ExampleService.php: Syntax error', $result->getMessage());
+        $this->assertStringNotContainsString($tempDir.'/', $result->getMessage());
+    }
+
+    public function test_an_aborted_run_names_a_long_project_path_relative_to_the_base_path(): void
+    {
+        // Symfony Console wraps the error it prints to the terminal width, 80 without a TTY,
+        // which split the base path mid-way and left it unrecognisable. The stub wraps as
+        // Console does, so only a wide COLUMNS keeps the path whole.
+        $root = $this->createTempDirectory(['workspace/acme-billing-platform_feature-invoice-export-PR-1234/app/A.php' => "<?php\n"]);
+        $base = $root.'/workspace/acme-billing-platform_feature-invoice-export-PR-1234';
+        $line = 'Error while loading '.$base."/phpstan.neon: Unexpected ':' on line 3, column 8.";
+        $this->writePHPStanStub($base, '$line = '.var_export($line, true).";\n"
+            .'$columns = getenv(\'COLUMNS\');'."\n"
+            .'$width = $columns === false ? 80 : (int) $columns;'."\n"
+            .'$body = $width === 0 ? $line : implode("\n  ", str_split($line, max(1, $width - 5)));'."\n"
+            .'fwrite(STDERR, "\n  In NeonCachedFileReader.php line 46:\n\n  ".$body."\n");'."\n"
+            ."exit(1);\n");
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($base);
+        $analyzer->setPaths(['app']);
+        $errors = $analyzer->analyze()->getMetadata()['analysis_errors'];
+
+        $this->assertIsArray($errors);
+        $this->assertStringNotContainsString('acme-billing-platform', (string) json_encode($errors));
+        $this->assertIsString($errors[0]);
+        $this->assertStringContainsString("Error while loading phpstan.neon: Unexpected ':' on line 3, column 8.", $errors[0]);
+    }
+
+    public function test_phpstan_runs_with_a_terminal_wide_enough_not_to_wrap_its_errors(): void
+    {
+        $tempDir = $this->createTempDirectory(['app/A.php' => "<?php\n"]);
+        $this->writePHPStanStub($tempDir, 'file_put_contents(__DIR__.\'/../../columns.txt\', var_export(getenv(\'COLUMNS\'), true));'."\n"
+            .'echo json_encode([\'totals\' => [\'errors\' => 0, \'file_errors\' => 0], \'files\' => [], \'errors\' => []]);'."\n");
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+        $analyzer->analyze();
+
+        $columns = (string) file_get_contents($tempDir.'/columns.txt');
+        // Wide enough for any realistic path, narrow enough that Symfony padding every line
+        // of a long message to the widest one cannot balloon stderr
+        $this->assertSame("'4096'", $columns);
+    }
+
+    public function test_a_real_phpstan_abort_names_a_long_project_config_relative_to_the_base_path(): void
+    {
+        // PHPStan 1.x (the Laravel 9 and 10 legs) prints an old-version banner on stderr ahead
+        // of the error, which fills the excerpt, so the path this test is about never reaches
+        // the analysis error. The stub-based tests above cover the stripping on every version.
+        $version = InstalledVersions::getVersion('phpstan/phpstan');
+
+        if ($version !== null && version_compare($version, '2.0.0', '<')) {
+            $this->markTestSkipped('PHPStan '.$version.' fills the excerpt with its old-version banner');
+        }
+
+        $long = 'workspace/acme-billing-platform_feature-invoice-export-PR-1234-with-a-much-longer-branch-name';
+
+        $result = $this->inRealPHPStanProject([
+            $long.'/app/A.php' => "<?php\n\nnamespace App;\n\nclass A {}\n",
+            $long.'/phpstan.neon' => "parameters:\n  level: 1\n  paths: : :\n",
+        ], function (string $tempDir) use ($long): ResultInterface {
+            $base = $tempDir.'/'.$long;
+            $this->assertTrue(symlink($tempDir.'/vendor', $base.'/vendor'));
+
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($base);
+            $analyzer->setPaths(['app']);
+
+            return $analyzer->analyze();
+        });
+
+        $errors = $result->getMetadata()['analysis_errors'] ?? null;
+        $this->assertIsArray($errors);
+        $this->assertStringContainsString('Error while loading', (string) json_encode($errors));
+        $this->assertStringNotContainsString('acme-billing-platform', (string) json_encode($errors));
+        $this->assertStringNotContainsString('acme-billing-platform', $result->getMessage());
+    }
+
+    public function test_an_aborted_run_cut_inside_the_base_path_leaks_no_part_of_it(): void
+    {
+        $tempDir = $this->createTempDirectory(['app/A.php' => "<?php\n"]);
+        $stderr = str_repeat('z', 440).' Fatal error in '.$tempDir.'/vendor/acme/lib/src/Foo.php on line 12 and more text after it to exceed the bound comfortably';
+        $this->writePHPStanStub($tempDir, 'fwrite(STDERR, '.var_export($stderr, true).");\nexit(255);\n");
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+        $result = $analyzer->analyze();
+        $errors = $result->getMetadata()['analysis_errors'];
+
+        $this->assertStringNotContainsString(substr($tempDir, 0, 15), (string) json_encode($errors, JSON_UNESCAPED_SLASHES));
+        $this->assertStringNotContainsString(substr($tempDir, 0, 15), $result->getMessage());
+        $this->assertStringContainsString('Fatal error in vendor/acme/lib/src/Foo.php on line 12', (string) json_encode($errors, JSON_UNESCAPED_SLASHES));
+    }
+
+    public function test_a_reported_error_cut_inside_the_base_path_leaks_no_part_of_it(): void
+    {
+        $tempDir = $this->createTempDirectory(['app/A.php' => "<?php\n"]);
+        $error = str_repeat('z', 440).' Error in '.$tempDir.'/vendor/acme/lib/src/Foo.php on line 12 and more text after it to exceed the bound comfortably';
+        $this->writePHPStanStub($tempDir, $this->createMockPHPStanScript([], [$error]));
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+        $result = $analyzer->analyze();
+        $errors = $result->getMetadata()['analysis_errors'];
+
+        $this->assertStringNotContainsString(substr($tempDir, 0, 15), (string) json_encode($errors, JSON_UNESCAPED_SLASHES));
+        $this->assertStringNotContainsString(substr($tempDir, 0, 15), $result->getMessage());
+        $this->assertStringContainsString('Error in vendor/acme/lib/src/Foo.php on line 12', (string) json_encode($errors, JSON_UNESCAPED_SLASHES));
     }
 }

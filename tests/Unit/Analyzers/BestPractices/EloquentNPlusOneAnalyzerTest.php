@@ -9347,4 +9347,32 @@ PHP;
 
         return $analyzer->analyze();
     }
+
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Http/Controllers/PostController.php' => "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass PostController\n{\n    public function index()\n    {\n        \$posts = Post::all();\n\n        foreach (\$posts as \$post) {\n            echo \$post->user->name;\n        }\n    }\n}\n",
+            'app/Services/Importer.php' => "<?php\n\nnamespace App\\Services;\n\nuse App\\Models\\Question;\n\nclass Importer\n{\n    public function run(array \$codes): void\n    {\n        foreach (\$codes as \$code) {\n            Question::where('code', \$code)->exists();\n        }\n    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issues = $analyzer->analyze()->getIssues();
+        $byFile = [];
+        foreach ($issues as $issue) {
+            $byFile[$issue->location?->file] = $issue;
+        }
+
+        $relation = $byFile['app/Http/Controllers/PostController.php'] ?? null;
+        $query = $byFile['app/Services/Importer.php'] ?? null;
+        $this->assertNotNull($relation);
+        $this->assertNotNull($query);
+        $this->assertArrayHasKey('relationship', $relation->metadata);
+        $this->assertArrayHasKey('query', $query->metadata);
+        $this->assertSame('app/Http/Controllers/PostController.php', $relation->metadata['file']);
+        $this->assertSame('app/Services/Importer.php', $query->metadata['file']);
+        $this->assertSame("Potential N+1 query: accessing 'user' inside loop", $relation->message);
+    }
 }

@@ -359,4 +359,25 @@ PHP;
 
         return new SharedCacheLockAnalyzer($this->parser, $config);
     }
+
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Services/LockService.php' => "<?php\n\nnamespace App\\Services;\n\nuse Illuminate\\Support\\Facades\\Cache;\n\nclass LockService\n{\n    public function acquireLock()\n    {\n        \$cache = Cache::store('redis');\n        return \$cache->lock('resource', 10);\n    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzerWithStores(
+            defaultStore: 'redis',
+            driver: 'redis',
+            stores: ['redis' => ['lock_connection' => null, 'connection' => 'cache']]
+        );
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('app/Services/LockService.php', $issue->metadata['file']);
+        $this->assertSame('app/Services/LockService.php', $issue->location?->file);
+        $this->assertSame('Cache lock usage detected on default cache store', $issue->message);
+    }
 }

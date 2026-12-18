@@ -733,4 +733,18 @@ ENV;
 
         $this->assertFalse($analyzer->shouldRun());
     }
+
+    public function test_metadata_path_is_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory(['public/.env' => 'APP_KEY=test123']);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('public/.env', $issue->metadata['path']);
+        $this->assertSame('public/.env', $issue->location?->file);
+        $this->assertSame('.env file found in publicly accessible directory', $issue->message);
+    }
 }

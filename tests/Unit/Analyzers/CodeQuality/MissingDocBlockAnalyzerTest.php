@@ -3283,4 +3283,23 @@ PHP;
 
         return $analyzer->analyze();
     }
+
+    /** @test */
+    #[Test]
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Services/UserService.php' => "<?php\n\nnamespace App\\Services;\n\nclass UserService\n{\n    public function processUser(\$userId, \$action)\n    {\n        return User::find(\$userId);\n    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('app/Services/UserService.php', $issue->metadata['file']);
+        $this->assertSame('app/Services/UserService.php', $issue->location?->file);
+        $this->assertStringNotContainsString($tempDir, $issue->message);
+    }
 }

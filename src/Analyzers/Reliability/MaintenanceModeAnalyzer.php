@@ -143,7 +143,7 @@ class MaintenanceModeAnalyzer extends AbstractFileAnalyzer
         $metadata = ['is_down' => true];
 
         if ($maintenanceFile !== null) {
-            $metadata['maintenance_file'] = $maintenanceFile;
+            $metadata['maintenance_file'] = $this->getRelativePath($maintenanceFile);
         }
 
         $metadata['environment'] = $environment;

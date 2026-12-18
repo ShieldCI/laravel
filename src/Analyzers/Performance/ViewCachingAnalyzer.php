@@ -165,7 +165,7 @@ class ViewCachingAnalyzer extends AbstractAnalyzer
                     recommendation: 'Run "php artisan view:cache" as part of your deployment process to generate compiled views.',
                     metadata: [
                         'environment' => $environment,
-                        'compiled_path' => $compiledPath,
+                        'compiled_path' => $this->getRelativePath($compiledPath),
                         'newest_blade_mtime' => date('Y-m-d H:i:s', $newestBladeMtime),
                     ]
                 ),
@@ -186,7 +186,7 @@ class ViewCachingAnalyzer extends AbstractAnalyzer
                     recommendation: 'Run "php artisan view:cache" as part of your deployment process to pre-compile all Blade templates. This eliminates on-demand compilation overhead in production.',
                     metadata: [
                         'environment' => $environment,
-                        'compiled_path' => $compiledPath,
+                        'compiled_path' => $this->getRelativePath($compiledPath),
                         'newest_blade_mtime' => date('Y-m-d H:i:s', $newestBladeMtime),
                     ]
                 ),

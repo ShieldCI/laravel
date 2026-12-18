@@ -74,7 +74,7 @@ class NamingConventionAnalyzer extends AbstractFileAnalyzer
                         'type' => $issue['type'],
                         'name' => $issue['name'],
                         'suggestion' => $issue['suggestion'],
-                        'file' => $file,
+                        'file' => $this->getRelativePath($file),
                     ]
                 );
             }

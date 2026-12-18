@@ -59,6 +59,13 @@ class PHPStanRunner
     private const MAX_OUTPUT_SNIPPET = 500;
 
     /**
+     * Wide enough that PHPStan does not wrap a line holding a path, as the path must reach us
+     * whole. No wider: Symfony pads every line of an exception message to the longest one, up
+     * to this width, so a long multi-line message would otherwise balloon stderr.
+     */
+    private const TERMINAL_WIDTH = '4096';
+
+    /**
      * The exclude entry that leaves every Blade template out of a run, by extension.
      *
      * A pattern rather than a path, so it need not exist, and PHPStan matches it against the
@@ -330,7 +337,13 @@ class PHPStanRunner
             // stderr, which read as a clean run. PAO_DISABLE is its documented opt-out.
             // Symfony Process lays an explicit env over the inherited one, so nothing else
             // the subprocess would have seen is lost.
-            $process = new Process($command, $this->basePath, ['PAO_DISABLE' => '1']);
+            //
+            // COLUMNS is what Symfony Console's Terminal reads first. Without a TTY it falls
+            // back to 80 columns and wraps the error it prints when PHPStan aborts, which cut
+            // a project path in two, so it could not be made relative to the base path and
+            // the absolute path reached the report. PHPStan's Application puts the width back
+            // into its own environment, so its worker processes inherit it.
+            $process = new Process($command, $this->basePath, ['PAO_DISABLE' => '1', 'COLUMNS' => self::TERMINAL_WIDTH]);
             $process->setTimeout($timeout);
             $process->run();
 
@@ -390,10 +403,10 @@ class PHPStanRunner
      */
     private function describeAbortedRun(Process $process): string
     {
-        $detail = $this->condenseOutput($process->getErrorOutput());
+        $detail = $this->condenseOutput($this->withoutBasePath($process->getErrorOutput()));
 
         if ($detail === '') {
-            $detail = $this->condenseOutput($process->getOutput());
+            $detail = $this->condenseOutput($this->withoutBasePath($process->getOutput()));
         }
 
         // A null exit code means the process never reported one, which is not the same
@@ -419,7 +432,18 @@ class PHPStanRunner
             $process->getExitCode() ?? -1
         );
 
-        return self::withExcerpt($summary, $this->condenseOutput($process->getOutput()));
+        return self::withExcerpt($summary, $this->condenseOutput($this->withoutBasePath($process->getOutput())));
+    }
+
+    /**
+     * Take the base path off the files quoted in output, before it is cut to the bound.
+     *
+     * Cut first, the excerpt could end inside the base path, and a fragment of it no longer
+     * matches the base, so it would reach the result whole.
+     */
+    private function withoutBasePath(string $output): string
+    {
+        return BasePathStripper::strip($output, $this->basePath);
     }
 
     /**
@@ -471,9 +495,12 @@ class PHPStanRunner
      *
      * An error that fits keeps its line breaks, so output stays stable for every run that
      * was not flooded. When PCRE gives up, the error is still bounded, just not flattened.
+     * The base path comes off first, so the cut cannot leave a fragment of it behind.
      */
     private function boundReportedError(string $error): string
     {
+        $error = $this->withoutBasePath($error);
+
         if (mb_strwidth(trim($error), 'UTF-8') <= self::MAX_OUTPUT_SNIPPET) {
             return $error;
         }

@@ -1511,4 +1511,44 @@ PHP;
         $result = $analyzer->analyze();
         $this->assertWarning($result);
     }
+
+    /** @test */
+    #[Test]
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class UserService
+{
+    public function register($data)
+    {
+        $user = User::create($data);
+
+        // Old implementation:
+        // $validator = new UserValidator();
+        // if (!$validator->validate($data)) {
+        //     throw new ValidationException();
+        // }
+        // $user = new User();
+        // $user->name = $data['name'];
+
+        return $user;
+    }
+}
+PHP;
+        $tempDir = $this->createTempDirectory(['app/Services/UserService.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('app/Services/UserService.php', $issue->metadata['file']);
+        $this->assertSame('app/Services/UserService.php', $issue->location?->file);
+        $this->assertStringNotContainsString($tempDir, $issue->message);
+    }
 }

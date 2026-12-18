@@ -284,4 +284,40 @@ APP_KEY=base64:test123',
 
         $this->assertFalse($analyzer->shouldRun());
     }
+
+    public function test_metadata_env_path_is_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('.env', $issue->metadata['env_path']);
+        $this->assertSame('.env', $issue->location?->file);
+        $this->assertStringNotContainsString($tempDir, $issue->message);
+    }
+
+    public function test_metadata_symlink_target_is_relative_only_when_it_lies_under_the_base_path(): void
+    {
+        foreach (['inside' => true, 'outside' => false] as $case => $inside) {
+            $tempDir = $this->createTempDirectory(['shared/keep' => '']);
+            $target = $inside ? $tempDir.'/shared/.env' : '/nonexistent-shieldci-'.$case.'/.env';
+
+            if (! @symlink($target, $tempDir.'/.env')) {
+                $this->markTestSkipped('Cannot create symlinks on this system');
+            }
+
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($tempDir);
+
+            $issue = $analyzer->analyze()->getIssues()[0];
+
+            $this->assertSame('The .env file is a broken symlink', $issue->message);
+            $this->assertSame('.env', $issue->metadata['env_path']);
+            $this->assertSame($inside ? 'shared/.env' : $target, $issue->metadata['symlink_target'], $case);
+            $this->assertSame('Fix the broken symlink. Target: '.($inside ? 'shared/.env' : $target), $issue->recommendation, $case);
+        }
+    }
 }

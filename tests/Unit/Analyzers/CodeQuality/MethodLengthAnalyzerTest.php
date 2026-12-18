@@ -1593,4 +1593,24 @@ PHP;
 
         return $analyzer->analyze();
     }
+
+    /** @test */
+    #[Test]
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $statements = str_repeat('        $var = "value";'."\n", 60);
+        $tempDir = $this->createTempDirectory([
+            'app/Services/DataProcessor.php' => "<?php\n\nnamespace App\\Services;\n\nclass DataProcessor\n{\n    public function processData(\$input)\n    {\n{$statements}        return \$var;\n    }\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('app/Services/DataProcessor.php', $issue->metadata['file']);
+        $this->assertSame('app/Services/DataProcessor.php', $issue->location?->file);
+        $this->assertStringNotContainsString($tempDir, $issue->message);
+    }
 }

@@ -111,7 +111,7 @@ class CustomErrorPageAnalyzer extends AbstractAnalyzer
                 recommendation: $this->getCustomErrorPagesRecommendation($missing),
                 metadata: [
                     'missing_templates' => $missing,
-                    'view_paths_checked' => $this->getViewPaths(),
+                    'view_paths_checked' => array_map($this->getRelativePath(...), $this->getViewPaths()),
                 ]
             )]
         );

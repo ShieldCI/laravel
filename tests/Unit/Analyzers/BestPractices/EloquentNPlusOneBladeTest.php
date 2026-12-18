@@ -1515,4 +1515,28 @@ class EloquentNPlusOneBladeTest extends AnalyzerTestCase
 
         return $analyzer->analyze();
     }
+
+    public function test_metadata_file_is_relative_to_the_base_path_for_blade_findings(): void
+    {
+        $dir = $this->createTempDirectory([
+            'app/Models/City.php' => self::CITY_MODEL,
+            'app/Http/Controllers/CityController.php' => self::CITY_CONTROLLER,
+            'resources/views/cities/index.blade.php' => "@foreach(\$cities as \$city)\n  {{ \$city->airports->count() }}\n  {{ \$city->airports()->count() }}\n@endforeach",
+        ]);
+        $analyzer = new EloquentNPlusOneAnalyzer(new AstParser);
+        $analyzer->setBasePath($dir);
+        $analyzer->setPaths(['app', 'resources/views']);
+        $result = $analyzer->analyze();
+
+        $relation = $this->airportIssues($result);
+        $query = $this->queryExecutionIssues($result);
+        $this->assertNotSame([], $relation);
+        $this->assertCount(1, $query);
+
+        foreach ([...$relation, ...$query] as $issue) {
+            $this->assertSame('resources/views/cities/index.blade.php', $issue->metadata['file']);
+            $this->assertSame('resources/views/cities/index.blade.php', $issue->location?->file);
+            $this->assertStringNotContainsString($dir, $issue->message);
+        }
+    }
 }

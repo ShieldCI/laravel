@@ -122,7 +122,7 @@ class SharedCacheLockAnalyzer extends AbstractFileAnalyzer
                 severity: $this->metadata()->severity,
                 recommendation: $this->getRecommendation(),
                 metadata: [
-                    'file' => $usage['file'],
+                    'file' => $this->getRelativePath($usage['file']),
                     'line' => $usage['line'],
                     'default_store' => $defaultStore,
                     'cache_connection' => $cacheConnection,

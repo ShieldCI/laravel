@@ -8,6 +8,7 @@ use Illuminate\Support\Collection;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\Enums\Status;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
+use ShieldCI\Support\BasePathStripper;
 use ShieldCI\Support\ResultCaveat;
 
 /**
@@ -82,7 +83,7 @@ trait ParsesPHPStanResults
                     'phpstan_message' => $message,
                     'phpstan_identifier' => $identifier,
                     'phpstan_tip' => $tip,
-                    'file' => $file,
+                    'file' => $this->getRelativePath($file),
                     'line' => $line,
                     'code' => 'phpstan',
                 ]
@@ -184,6 +185,29 @@ trait ParsesPHPStanResults
             'PHPStan also reported %d analysis error(s), so these findings may be incomplete: %s',
             count($analysisErrors),
             $this->summarizeAnalysisErrors($analysisErrors)
+        );
+    }
+
+    /**
+     * PHPStan's analysis errors with the base path taken off every file they quote.
+     *
+     * These are free text, such as "Error in /home/me/app/app/Foo.php: ...", and they
+     * reach both the result message and the analysis_errors metadata. Only the base path
+     * followed by a separator goes, and not where it continues a longer path, so a sibling
+     * directory or a path outside the project reads as PHPStan wrote it. Every occurrence
+     * goes, inside a phar:// path too. PHPStanRunner already strips the base before it bounds
+     * an error, and stripping twice changes nothing.
+     *
+     * @param  list<string>  $analysisErrors
+     * @return list<string>
+     */
+    protected function relativeAnalysisErrors(array $analysisErrors): array
+    {
+        $basePath = $this->getBasePath();
+
+        return array_map(
+            static fn (string $error): string => BasePathStripper::strip($error, $basePath),
+            $analysisErrors,
         );
     }
 
@@ -326,4 +350,9 @@ trait ParsesPHPStanResults
      * Provided by AbstractAnalyzer.
      */
     abstract protected function getRelativePath(string $file): string;
+
+    /**
+     * Provided by AbstractAnalyzer.
+     */
+    abstract protected function getBasePath(): string;
 }

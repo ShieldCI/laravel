@@ -140,7 +140,7 @@ class ConfigCachingAnalyzer extends AbstractAnalyzer
                     'environment' => $environment,
                     'cached' => false,
                     'detection_method' => 'configurationIsCached()',
-                    'expected_cache_path' => $configPath,
+                    'expected_cache_path' => $this->getRelativePath($configPath),
                     'detected_via' => 'bootstrap/cache/config.php',
                 ]
             );

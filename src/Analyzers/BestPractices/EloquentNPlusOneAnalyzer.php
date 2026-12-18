@@ -133,7 +133,7 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
                             'relationship' => $issue['relationship'],
                             'loop_type' => $issue['loop_type'],
                             'variable' => $issue['variable'],
-                            'file' => $file,
+                            'file' => $this->getRelativePath($file),
                         ]
                     );
                 }
@@ -149,7 +149,7 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
                         metadata: [
                             'query' => $issue['query'],
                             'loop_type' => $issue['loop_type'],
-                            'file' => $file,
+                            'file' => $this->getRelativePath($file),
                         ]
                     );
                 }
@@ -312,7 +312,7 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
                 metadata: [
                     'relationship' => $issue['relationship'],
                     'source' => $source,
-                    'file' => $file,
+                    'file' => $this->getRelativePath($file),
                 ],
             );
         }
@@ -334,7 +334,7 @@ class EloquentNPlusOneAnalyzer extends AbstractFileAnalyzer
                 metadata: [
                     'query' => $issue['query'],
                     'loop_type' => $issue['loop_type'],
-                    'file' => $file,
+                    'file' => $this->getRelativePath($file),
                 ]
             );
         }

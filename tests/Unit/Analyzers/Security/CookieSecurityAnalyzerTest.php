@@ -6,6 +6,7 @@ namespace ShieldCI\Tests\Unit\Analyzers\Security;
 
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Routing\Router;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 use ShieldCI\Analyzers\Security\CookieSecurityAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
@@ -426,6 +427,37 @@ PHP;
 
         // Indeterminate — should not flag (conservative)
         $this->assertPassed($result);
+    }
+
+    /** @dataProvider unreadSameSiteValueProvider */
+    #[DataProvider('unreadSameSiteValueProvider')]
+    public function test_passes_when_same_site_is_an_expression_the_parser_cannot_read(string $imports, string $sameSite): void
+    {
+        $sessionConfig = "<?php\n\n{$imports}return [\n    'http_only' => true,\n    'secure' => true,\n    'same_site' => {$sameSite},\n];\n";
+
+        $tempDir = $this->createTempDirectory(['config/session.php' => $sessionConfig]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{0: string, 1: string}>
+     */
+    public static function unreadSameSiteValueProvider(): array
+    {
+        return [
+            'fully qualified class constant' => ['', '\Symfony\Component\HttpFoundation\Cookie::SAMESITE_LAX'],
+            'imported class constant' => ["use Symfony\\Component\\HttpFoundation\\Cookie;\n\n", 'Cookie::SAMESITE_STRICT'],
+            'ternary on the environment' => ['', "env('APP_ENV') === 'local' ? 'lax' : 'strict'"],
+            'short ternary fallback' => ['', "env('SESSION_SAME_SITE') ?: 'lax'"],
+            'env() with a class constant default' => ['', "env('SESSION_SAME_SITE', \\Symfony\\Component\\HttpFoundation\\Cookie::SAMESITE_LAX)"],
+            'helper call' => ['', 'cookie_policy_same_site()'],
+        ];
     }
 
     public function test_passes_when_http_only_uses_env_with_true_default(): void

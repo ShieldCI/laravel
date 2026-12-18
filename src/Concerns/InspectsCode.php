@@ -128,7 +128,7 @@ trait InspectsCode
      * file that does not parse lands on the failure log the report reads instead of
      * reading as a file that sets no keys.
      *
-     * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool}>
+     * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}>
      */
     protected function parseConfigArray(string $filePath): array
     {
@@ -143,7 +143,7 @@ trait InspectsCode
      * When the value is an env() call, returns its default argument;
      * otherwise returns the literal value.
      *
-     * @param  array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool}  $entry
+     * @param  array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}  $entry
      */
     protected function resolveConfigValue(array $entry): mixed
     {

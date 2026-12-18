@@ -391,13 +391,13 @@ class InspectsCodeTest extends TestCase
         $inspector = new ConcreteInspectsCode;
 
         $this->assertSame('lax', $inspector->publicResolveConfigValue([
-            'value' => 'lax', 'line' => 1, 'isEnvCall' => false, 'envDefault' => null, 'envHasDefault' => false,
+            'value' => 'lax', 'line' => 1, 'isEnvCall' => false, 'envDefault' => null, 'envHasDefault' => false, 'isLiteral' => true, 'envDefaultIsLiteral' => false,
         ]));
         $this->assertFalse($inspector->publicResolveConfigValue([
-            'value' => false, 'line' => 1, 'isEnvCall' => false, 'envDefault' => null, 'envHasDefault' => false,
+            'value' => false, 'line' => 1, 'isEnvCall' => false, 'envDefault' => null, 'envHasDefault' => false, 'isLiteral' => true, 'envDefaultIsLiteral' => false,
         ]));
         $this->assertNull($inspector->publicResolveConfigValue([
-            'value' => null, 'line' => 1, 'isEnvCall' => false, 'envDefault' => null, 'envHasDefault' => false,
+            'value' => null, 'line' => 1, 'isEnvCall' => false, 'envDefault' => null, 'envHasDefault' => false, 'isLiteral' => true, 'envDefaultIsLiteral' => false,
         ]));
     }
 
@@ -408,13 +408,13 @@ class InspectsCodeTest extends TestCase
         $inspector = new ConcreteInspectsCode;
 
         $this->assertSame('lax', $inspector->publicResolveConfigValue([
-            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => 'lax', 'envHasDefault' => true,
+            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => 'lax', 'envHasDefault' => true, 'isLiteral' => false, 'envDefaultIsLiteral' => true,
         ]));
         $this->assertFalse($inspector->publicResolveConfigValue([
-            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => false, 'envHasDefault' => true,
+            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => false, 'envHasDefault' => true, 'isLiteral' => false, 'envDefaultIsLiteral' => true,
         ]));
         $this->assertTrue($inspector->publicResolveConfigValue([
-            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => true, 'envHasDefault' => true,
+            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => true, 'envHasDefault' => true, 'isLiteral' => false, 'envDefaultIsLiteral' => true,
         ]));
     }
 
@@ -425,7 +425,7 @@ class InspectsCodeTest extends TestCase
         $inspector = new ConcreteInspectsCode;
 
         $this->assertNull($inspector->publicResolveConfigValue([
-            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => null, 'envHasDefault' => false,
+            'value' => null, 'line' => 1, 'isEnvCall' => true, 'envDefault' => null, 'envHasDefault' => false, 'isLiteral' => false, 'envDefaultIsLiteral' => false,
         ]));
     }
 
@@ -577,7 +577,7 @@ class ConcreteInspectsCode
     }
 
     /**
-     * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool}>
+     * @return array<string, array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}>
      */
     public function publicParseConfigArray(string $filePath): array
     {
@@ -585,7 +585,7 @@ class ConcreteInspectsCode
     }
 
     /**
-     * @param  array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool}  $entry
+     * @param  array{value: mixed, line: int, isEnvCall: bool, envDefault: mixed, envHasDefault: bool, isLiteral: bool, envDefaultIsLiteral: bool}  $entry
      */
     public function publicResolveConfigValue(array $entry): mixed
     {

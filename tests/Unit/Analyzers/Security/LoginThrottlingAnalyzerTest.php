@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\Security;
 
+use DateTimeImmutable;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\Security\LoginThrottlingAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\Tests\AnalyzerTestCase;
+use ShieldCI\ValueObjects\AnalysisReport;
 
 class LoginThrottlingAnalyzerTest extends AnalyzerTestCase
 {
@@ -9578,5 +9580,26 @@ PHP]));
         $files["routes/l{$n}.php"] = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nRoute::post('/login', fn () => 1);\n";
 
         return $files;
+    }
+
+    public function test_route_uri_in_metadata_survives_a_project_rooted_at_app(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => "<?php\n\nRoute::post('/app/login', [LoginController::class, 'login']);\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app', 'routes']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertSame('/app/login', $result->getIssues()[0]->metadata['route']);
+
+        $report = new AnalysisReport('p', '11.0.0', '1.0.0', collect([$result]), 1.0, new DateTimeImmutable, basePath: '/app');
+        $results = $report->toArray()['results'];
+        $this->assertIsArray($results);
+
+        $this->assertSame('/app/login', $results[0]['issues'][0]['metadata']['route']);
     }
 }

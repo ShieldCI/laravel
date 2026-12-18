@@ -7,9 +7,11 @@ namespace ShieldCI\Tests\Unit\ValueObjects;
 use DateTimeImmutable;
 use Illuminate\Support\Collection;
 use PHPUnit\Framework\Attributes\Test;
+use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\ParseFailureCause;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\Results\AnalysisResult;
+use ShieldCI\AnalyzersCore\ValueObjects\CodeSnippet;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\AnalyzersCore\ValueObjects\Location;
 use ShieldCI\AnalyzersCore\ValueObjects\ParseFailure;
@@ -804,6 +806,7 @@ class AnalysisReportTest extends TestCase
             'parserCompatibility' => new ParserCompatibility(80400, 80500),
             'parseFailures' => [new ParseFailure('app/Broken.php', 2, 'Syntax error', ParseFailureCause::SyntaxError)],
             'parseRecoveries' => ['app/Broken.php'],
+            'basePath' => '/srv/app',
         ];
 
         $constructor = (new \ReflectionClass(AnalysisReport::class))->getConstructor();
@@ -843,5 +846,152 @@ class AnalysisReportTest extends TestCase
             totalExecutionTime: 1.0,
             analyzedAt: new DateTimeImmutable,
         );
+    }
+
+    /** @test */
+    #[Test]
+    public function it_makes_the_code_snippet_file_relative_and_leaves_the_rest_of_the_issue(): void
+    {
+        $issue = new Issue(
+            message: 'Found in /srv/app/app/Foo.php',
+            location: new Location('app/Foo.php', 2),
+            severity: Severity::High,
+            recommendation: 'Edit /srv/app/app/Foo.php',
+            metadata: ['file' => '/srv/app/app/Foo.php'],
+            codeSnippet: new CodeSnippet('/srv/app/app/Foo.php', 2, [1 => '<?php', 2 => '$x = 1;']),
+        );
+        $outside = new Issue('Outside', new Location('/etc/php.ini', 1), Severity::Low, 'Fix', [], new CodeSnippet('/etc/php.ini', 1, [1 => 'x = 1']));
+        $report = $this->reportWithBasePath($this->resultsOf(AnalysisResult::failed('demo', 'Found 2 issues', [$issue, $outside])), '/srv/app/');
+
+        $issues = $this->resultArray($report)['issues'];
+        $this->assertIsArray($issues);
+
+        $this->assertSame([
+            'message' => 'Found in /srv/app/app/Foo.php',
+            'location' => ['file' => 'app/Foo.php', 'line' => 2],
+            'severity' => 'high',
+            'recommendation' => 'Edit /srv/app/app/Foo.php',
+            'metadata' => ['file' => '/srv/app/app/Foo.php'],
+            'code_snippet' => ['file' => 'app/Foo.php', 'target_line' => 2, 'lines' => [1 => '<?php', 2 => '$x = 1;'], 'context_lines' => 8],
+        ], $issues[0]);
+        $this->assertIsArray($issues[1]);
+        $this->assertSame('/etc/php.ini', $issues[1]['code_snippet']['file']);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_makes_the_code_snippet_file_of_a_suppressed_issue_relative(): void
+    {
+        $issue = new Issue('Debug log', new Location('app/Foo.php', 2), Severity::High, 'Remove it', ['file' => '/srv/app/app/Foo.php'], new CodeSnippet('/srv/app/app/Foo.php', 2, [2 => 'dump($x);']));
+        $report = new AnalysisReport(
+            projectId: 'test-project-id',
+            laravelVersion: '11.0.0',
+            packageVersion: '1.0.0',
+            results: $this->resultsOf(AnalysisResult::passed('debug-mode', 'Passed')),
+            totalExecutionTime: 1.0,
+            analyzedAt: new DateTimeImmutable,
+            suppressedIssues: ['debug-mode' => [new SuppressionRecord($issue, SuppressionType::Inline, '@shieldci-ignore')]],
+            basePath: '/srv/app',
+        );
+
+        $suppressed = $this->resultArray($report)['suppressed_issues'];
+        $this->assertIsArray($suppressed);
+        $this->assertIsArray($suppressed[0]);
+
+        $this->assertSame('app/Foo.php', $suppressed[0]['code_snippet']['file']);
+        $this->assertSame(['file' => '/srv/app/app/Foo.php'], $suppressed[0]['metadata']);
+        $this->assertSame(['type' => 'inline', 'description' => '@shieldci-ignore'], $suppressed[0]['suppression']);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_leaves_the_code_snippet_file_without_a_base_path(): void
+    {
+        $issue = new Issue('Debug log', new Location('app/Foo.php', 2), Severity::High, 'Remove it', [], new CodeSnippet('/srv/app/app/Foo.php', 2, [2 => 'dump($x);']));
+
+        foreach ([null, ''] as $basePath) {
+            $issues = $this->resultArray($this->reportWithBasePath($this->resultsOf(AnalysisResult::failed('demo', 'Found 1 issue', [$issue])), $basePath))['issues'];
+            $this->assertIsArray($issues);
+            $this->assertIsArray($issues[0]);
+
+            $this->assertSame('/srv/app/app/Foo.php', $issues[0]['code_snippet']['file']);
+        }
+    }
+
+    /**
+     * Values that look like paths under a project rooted at /app, from real analyzers: a
+     * csrf-protection except pattern, a CSP header quoted by xss-vulnerabilities and an asset
+     * URL from cache-header. None is a file, and none may change.
+     *
+     * @test
+     */
+    #[Test]
+    public function it_leaves_issue_and_result_metadata_as_the_analyzers_wrote_them(): void
+    {
+        $metadata = [
+            'exception' => '/app/*',
+            'current_csp' => "default-src 'self'; report-uri /app/csp-report",
+            'uncached_assets' => [['url' => 'http://localhost/app/js/app.js', 'path' => '/app/js/app.js']],
+            'file' => '/app/app/Foo.php',
+        ];
+        $issue = new Issue('Broad CSRF exception pattern: /app/*', new Location('app/Http/Middleware/VerifyCsrfToken.php', 3), Severity::High, 'Narrow it', $metadata);
+        $report = $this->reportWithBasePath($this->resultsOf(AnalysisResult::failed('csrf-protection', 'Found 1 issue in /app/routes', [$issue], 0.0, $metadata)), '/app');
+
+        $result = $this->resultArray($report);
+        $this->assertIsArray($result['issues']);
+        $this->assertIsArray($result['issues'][0]);
+
+        $this->assertSame($metadata, $result['issues'][0]['metadata']);
+        $this->assertSame($metadata, $result['metadata']);
+        $this->assertSame('Found 1 issue in /app/routes', $result['message']);
+        $this->assertSame('Broad CSRF exception pattern: /app/*', $result['issues'][0]['message']);
+    }
+
+    /** @test */
+    #[Test]
+    public function it_serializes_self_referencing_metadata_without_walking_it(): void
+    {
+        $loop = ['name' => 'shop'];
+        $loop['self'] = &$loop;
+
+        foreach ([null, '/srv/app'] as $basePath) {
+            $issue = new Issue('Loop', new Location('app/Foo.php', 1), Severity::Low, 'Fix', ['loop' => $loop], new CodeSnippet('/srv/app/app/Foo.php', 1, [1 => '<?php']));
+            $result = $this->resultArray($this->reportWithBasePath(
+                $this->resultsOf(AnalysisResult::failed('demo', 'Found 1 issue', [$issue], 0.0, ['loop' => $loop])),
+                $basePath,
+            ));
+
+            $this->assertIsArray($result['metadata']);
+            $this->assertIsArray($result['metadata']['loop']);
+            $this->assertSame('shop', $result['metadata']['loop']['name']);
+        }
+    }
+
+    /**
+     * @param  Collection<int, ResultInterface>  $results
+     */
+    private function reportWithBasePath(Collection $results, ?string $basePath): AnalysisReport
+    {
+        return new AnalysisReport(
+            projectId: 'test-project-id',
+            laravelVersion: '11.0.0',
+            packageVersion: '1.0.0',
+            results: $results,
+            totalExecutionTime: 1.0,
+            analyzedAt: new DateTimeImmutable,
+            basePath: $basePath,
+        );
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function resultArray(AnalysisReport $report): array
+    {
+        $results = $report->toArray()['results'];
+        $this->assertIsArray($results);
+        $this->assertIsArray($results[0]);
+
+        return $results[0];
     }
 }

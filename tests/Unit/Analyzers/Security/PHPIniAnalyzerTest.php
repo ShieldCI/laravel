@@ -1031,4 +1031,42 @@ class PHPIniAnalyzerTest extends AnalyzerTestCase
 
         return array_merge($base, $overrides);
     }
+
+    public function test_vapor_project_ini_is_relative_in_metadata_and_the_system_ini_stays_absolute(): void
+    {
+        $tempDir = $this->createVaporFixture(iniLines: [], confDLines: ['display_errors = On']);
+        $systemDir = $this->createTempDirectory(['php.ini' => 'expose_php = Off']);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setPhpIniPath($systemDir.'/php.ini');
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setDeploymentPlatform('vapor');
+        $analyzer->setIniValues($this->secureIniValues(['display_errors' => '1']));
+
+        $issue = $this->findIssueContaining('display_errors', $analyzer->analyze()->getIssues());
+        $this->assertNotNull($issue);
+
+        $this->assertSame(['main' => $systemDir.'/php.ini', 'additional' => ['php/conf.d/php.ini']], $issue->metadata['configuration_sources']);
+        $this->assertIsArray($issue->metadata['actual_source']);
+        $this->assertSame('php/conf.d/php.ini', $issue->metadata['actual_source']['file']);
+        $this->assertSame('additional_ini', $issue->metadata['actual_source']['type']);
+        $this->assertSame($tempDir.'/php/conf.d/php.ini', $issue->location?->file);
+    }
+
+    public function test_checked_files_under_the_base_path_are_relative_in_metadata(): void
+    {
+        $tempDir = $this->createTempDirectory(['php.ini' => "expose_php = Off\n"]);
+        config(['app.env' => 'production']);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setPhpIniPath($tempDir.'/php.ini');
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setIniValues(array_merge($this->secureIniValues(), ['allow_url_fopen' => '1']));
+
+        $issue = $this->findIssueContaining('allow_url_fopen', $analyzer->analyze()->getIssues());
+        $this->assertNotNull($issue);
+
+        $this->assertSame(['php.ini'], array_values((array) $issue->metadata['checked_files']));
+        $this->assertSame(['main' => 'php.ini', 'additional' => []], $issue->metadata['configuration_sources']);
+    }
 }

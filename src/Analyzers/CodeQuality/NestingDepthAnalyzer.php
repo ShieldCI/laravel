@@ -86,7 +86,7 @@ class NestingDepthAnalyzer extends AbstractFileAnalyzer
                         'depth' => $issue['depth'],
                         'threshold' => $threshold,
                         'context' => $issue['context'],
-                        'file' => $file,
+                        'file' => $this->getRelativePath($file),
                     ]
                 );
             }

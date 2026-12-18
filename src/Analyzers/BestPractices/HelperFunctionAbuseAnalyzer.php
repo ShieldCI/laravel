@@ -216,7 +216,7 @@ class HelperFunctionAbuseAnalyzer extends AbstractFileAnalyzer
                         'helpers' => $issue['helpers'],
                         'count' => $issue['count'],
                         'threshold' => $threshold,
-                        'file' => $file,
+                        'file' => $this->getRelativePath($file),
                     ]
                 );
             }

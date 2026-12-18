@@ -477,4 +477,20 @@ class CustomErrorPageAnalyzerTest extends AnalyzerTestCase
         $this->assertStringContainsString('resources', $issues[0]->location->file);
         $this->assertStringContainsString('views', $issues[0]->location->file);
     }
+
+    public function test_metadata_view_paths_are_relative_when_they_lie_under_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory(['resources/views/welcome.blade.php' => '<html></html>']);
+        $this->app?->setBasePath($tempDir);
+        config(['view.paths' => [$tempDir.'/resources/views', '/srv/shared-views']]);
+
+        /** @var CustomErrorPageAnalyzer $analyzer */
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setStatelessOverride(false);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame(['resources/views', '/srv/shared-views'], $issue->metadata['view_paths_checked']);
+        $this->assertStringContainsString('Custom error pages not configured', $issue->message);
+    }
 }

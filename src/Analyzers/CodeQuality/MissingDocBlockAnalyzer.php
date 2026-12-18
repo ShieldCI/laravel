@@ -194,7 +194,7 @@ class MissingDocBlockAnalyzer extends AbstractFileAnalyzer
                         'method' => $issue['method'],
                         'class' => $issue['class'],
                         'issue_type' => $issue['type'],
-                        'file' => $file,
+                        'file' => $this->getRelativePath($file),
                     ]
                 );
             }

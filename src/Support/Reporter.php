@@ -101,6 +101,7 @@ class Reporter implements ReporterInterface
             parserCompatibility: $this->parserCompatibility(),
             parseFailures: $parseFailures,
             parseRecoveries: $parseRecoveries,
+            basePath: base_path(),
         );
     }
 

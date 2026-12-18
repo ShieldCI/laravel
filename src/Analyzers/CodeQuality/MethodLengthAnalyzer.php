@@ -147,7 +147,7 @@ class MethodLengthAnalyzer extends AbstractFileAnalyzer
                         'type' => $issue['type'],
                         'lines' => $issue['lines'],
                         'threshold' => $threshold,
-                        'file' => $file,
+                        'file' => $this->getRelativePath($file),
                     ]
                 );
             }

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ShieldCI\Tests\Unit\Concerns;
 
 use Illuminate\Support\Collection;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\ValueObjects\Issue;
@@ -524,6 +525,24 @@ class ParsesPHPStanResultsTest extends TestCase
                 return ltrim(str_replace('/project', '', $file), '/');
             }
 
+            private string $basePath = '/project';
+
+            protected function getBasePath(): string
+            {
+                return $this->basePath;
+            }
+
+            /**
+             * @param  list<string>  $analysisErrors
+             * @return list<string>
+             */
+            public function publicRelativeAnalysisErrors(array $analysisErrors, string $basePath = '/project'): array
+            {
+                $this->basePath = $basePath;
+
+                return $this->relativeAnalysisErrors($analysisErrors);
+            }
+
             /**
              * @param  array<string, mixed>  $metadata
              */
@@ -546,5 +565,71 @@ class ParsesPHPStanResultsTest extends TestCase
                 );
             }
         };
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function analysisErrorProvider(): iterable
+    {
+        yield 'file under the base' => ['/project', 'Error in /project/app/A.php: Syntax error', 'Error in app/A.php: Syntax error'];
+        yield 'base with a trailing slash' => ['/project/', 'Error in /project/app/A.php', 'Error in app/A.php'];
+        yield 'two files' => ['/project', '/project/a.php and /project/b.php', 'a.php and b.php'];
+        yield 'windows separators' => ['C:\\project', 'Error in C:\\project\\app\\A.php: bad \\n escape', 'Error in app/A.php: bad \\n escape'];
+        yield 'windows base, forward-slash path' => ['C:\\project', 'Error in C:/project/app/A.php', 'Error in app/A.php'];
+        yield 'forward-slash base, windows path' => ['C:/project', 'Error in C:\\project\\app\\A.php', 'Error in app/A.php'];
+        yield 'windows path ending a quoted token' => ['C:\\project', "Read 'C:\\project\\app\\A.php', then C:\\project\\b.php.", "Read 'app/A.php', then b.php."];
+        yield 'windows sibling directory' => ['C:\\project', 'Error in C:\\project2\\a.php', 'Error in C:\\project2\\a.php'];
+        yield 'sibling directory' => ['/project', 'Error in /project2/a.php', 'Error in /project2/a.php'];
+        yield 'base inside a longer path' => ['/project', 'Error in /backup/project/a.php', 'Error in /backup/project/a.php'];
+        yield 'outside the project' => ['/project', 'Cannot read /etc/php.ini', 'Cannot read /etc/php.ini'];
+        yield 'no usable base' => ['.', 'Error in ./app/A.php', 'Error in ./app/A.php'];
+        yield 'phar path under the base' => [
+            '/project',
+            'Fatal error: Allowed memory size exhausted in phar:///project/vendor/phpstan/phpstan/phpstan.phar/src/X.php on line 3',
+            'Fatal error: Allowed memory size exhausted in phar://vendor/phpstan/phpstan/phpstan.phar/src/X.php on line 3',
+        ];
+        yield 'phar path outside the base' => ['/project', 'Error in phar:///other/project/x.phar/a.php', 'Error in phar:///other/project/x.phar/a.php'];
+        yield 'phar path under a sibling' => ['/project', 'Error in phar:///project2/x.phar/a.php', 'Error in phar:///project2/x.phar/a.php'];
+        yield 'colon-separated list' => ['/app', 'include_path=/app/a:/app/b', 'include_path=a:b'];
+        yield 'line suffix' => ['/project', 'Error in /project/app/A.php:12 near here', 'Error in app/A.php:12 near here'];
+        yield 'windows line suffix' => ['C:\\project', 'Error in C:\\project\\app\\A.php:12', 'Error in app/A.php:12'];
+        yield 'windows lower-case drive letter' => ['C:\\project', 'Error in c:\\project\\app\\A.php', 'Error in app/A.php'];
+        yield 'windows lower-case drive letter in the base' => ['c:\\project', 'Error in C:\\project\\app\\A.php', 'Error in app/A.php'];
+        yield 'directory name cased differently' => ['C:\\project', 'Error in C:\\Project\\app\\A.php', 'Error in C:\\Project\\app\\A.php'];
+    }
+
+    /**
+     * @test
+     *
+     * @dataProvider analysisErrorProvider
+     */
+    #[Test]
+    #[DataProvider('analysisErrorProvider')]
+    public function it_takes_the_base_path_off_files_quoted_in_analysis_errors(string $basePath, string $error, string $expected): void
+    {
+        $class = $this->createParsesPHPStanResultsClass();
+
+        $this->assertSame([$expected], $class->publicRelativeAnalysisErrors([$error], $basePath));
+
+        // The runner strips the base before it bounds the text and the analyzer strips it again
+        $this->assertSame([$expected], $class->publicRelativeAnalysisErrors([$expected], $basePath));
+    }
+
+    /** @test */
+    #[Test]
+    public function it_keeps_an_analysis_error_as_written_when_the_regex_fails(): void
+    {
+        $class = $this->createParsesPHPStanResultsClass();
+        $limit = ini_get('pcre.backtrack_limit');
+        ini_set('pcre.backtrack_limit', '0');
+
+        try {
+            $relative = $class->publicRelativeAnalysisErrors(['Error in /project/app/A.php']);
+        } finally {
+            ini_set('pcre.backtrack_limit', $limit === false ? '1000000' : $limit);
+        }
+
+        $this->assertSame(['Error in /project/app/A.php'], $relative);
     }
 }

@@ -530,6 +530,20 @@ class PHPIniAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * The configuration sources with any file under the base path made relative to it.
+     *
+     * @param  array{main: string|null, additional: array<int, string>}  $sources
+     * @return array{main: string|null, additional: array<int, string>}
+     */
+    private function relativeSources(array $sources): array
+    {
+        return [
+            'main' => $sources['main'] === null ? null : $this->getRelativePath($sources['main']),
+            'additional' => array_map($this->getRelativePath(...), $sources['additional']),
+        ];
+    }
+
+    /**
      * Find the actual source file where a setting is defined.
      *
      * @return array{file: string, type: string, line: int}|null
@@ -730,8 +744,10 @@ class PHPIniAnalyzer extends AbstractFileAnalyzer
         }
 
         // Add metadata about configuration sources and platform for debugging
-        $metadata['configuration_sources'] = $this->getConfigurationSources();
-        $metadata['actual_source'] = $source;
+        // A Vapor project's php/conf.d/php.ini sits under the base path; the system ini files do
+        // not, and getRelativePath() answers those unchanged
+        $metadata['configuration_sources'] = $this->relativeSources($this->getConfigurationSources());
+        $metadata['actual_source'] = $source === null ? null : ['file' => $this->getRelativePath($source['file'])] + $source;
         if ($isVapor) {
             $metadata['deployment_platform'] = $this->deploymentPlatformOverride ?? 'vapor';
         }
@@ -843,7 +859,7 @@ class PHPIniAnalyzer extends AbstractFileAnalyzer
             'apache_config' => 'Apache VirtualHost or Directory php_value directives',
             'nginx_config' => 'Nginx fastcgi_param PHP_VALUE/PHP_ADMIN_VALUE',
         ];
-        $metadata['checked_files'] = $allFiles;
+        $metadata['checked_files'] = array_map($this->getRelativePath(...), $allFiles);
 
         return $baseRecommendation.' | WARNING: Setting not found in loaded .ini files. May be from PHP defaults, .user.ini, .htaccess, or web server config.';
     }

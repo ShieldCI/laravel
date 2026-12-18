@@ -159,7 +159,7 @@ class EnvFileSecurityAnalyzer extends AbstractFileAnalyzer
                     location: new Location($this->getRelativePath($path)),
                     severity: Severity::Critical,
                     recommendation: 'IMMEDIATELY remove .env from public directory. It should be in the application root, one level above public/',
-                    metadata: ['path' => $path]
+                    metadata: ['path' => $this->getRelativePath($path)]
                 );
             }
         }

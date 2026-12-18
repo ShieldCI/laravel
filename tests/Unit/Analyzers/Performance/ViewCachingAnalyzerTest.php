@@ -965,4 +965,35 @@ class ViewCachingAnalyzerTest extends AnalyzerTestCase
         // The newest compiled timestamp represents when view:cache was last run
         $this->assertPassed($result);
     }
+
+    public function test_metadata_compiled_path_is_relative_when_it_lies_under_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/views/welcome.blade.php' => '<html></html>',
+            'storage/framework/views/.gitignore' => '',
+        ]);
+        $this->app?->setBasePath($tempDir);
+
+        $analyzer = $this->createAnalyzer(
+            configValues: ['view' => ['compiled' => $tempDir.'/storage/framework/views']],
+            viewPaths: [$tempDir.'/resources/views'],
+            globReturn: [],
+        );
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('storage/framework/views', $issue->metadata['compiled_path']);
+        $this->assertSame('No compiled views found - view cache has not been generated', $issue->message);
+    }
+
+    public function test_metadata_compiled_path_outside_the_base_path_stays_absolute(): void
+    {
+        $tempDir = $this->createTempDirectory(['resources/views/welcome.blade.php' => '<html></html>']);
+
+        $analyzer = $this->createAnalyzer(viewPaths: [$tempDir.'/resources/views'], globReturn: []);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame($this->compiledPath, $issue->metadata['compiled_path']);
+    }
 }

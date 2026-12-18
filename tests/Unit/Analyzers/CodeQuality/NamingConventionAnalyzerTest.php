@@ -687,4 +687,23 @@ PHP;
 
         $this->assertPassed($result);
     }
+
+    /** @test */
+    #[Test]
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Controllers/user_controller.php' => "<?php\n\nnamespace App\\Controllers;\n\nclass user_controller\n{\n    public function getUser(): void {}\n}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('app/Controllers/user_controller.php', $issue->metadata['file']);
+        $this->assertSame('app/Controllers/user_controller.php', $issue->location?->file);
+        $this->assertStringContainsString("Class 'user_controller' does not follow PascalCase convention", $issue->message);
+    }
 }

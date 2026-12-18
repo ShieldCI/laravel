@@ -506,4 +506,20 @@ class MaintenanceModeAnalyzerTest extends AnalyzerTestCase
     {
         $this->assertFalse(MaintenanceModeAnalyzer::$runInCI);
     }
+
+    /** @test */
+    #[Test]
+    public function it_reports_the_maintenance_file_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createTempDirectory(['storage/framework/down' => '']);
+        config(['app.env' => 'production']);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('storage/framework/down', $issue->metadata['maintenance_file']);
+        $this->assertStringNotContainsString($tempDir, $issue->message);
+    }
 }

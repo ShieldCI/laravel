@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace ShieldCI\Tests\Unit\Analyzers\Security;
 
+use DateTimeImmutable;
 use Illuminate\Foundation\Application as LaravelApplication;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\Security\CsrfAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\Tests\AnalyzerTestCase;
+use ShieldCI\ValueObjects\AnalysisReport;
 
 class CsrfAnalyzerTest extends AnalyzerTestCase
 {
@@ -11771,5 +11773,17 @@ PHP;
 
         $this->assertFailed($result);
         $this->assertHasIssueContaining('POST route excludes the CSRF middleware', $result);
+    }
+
+    public function test_except_pattern_in_metadata_survives_a_report_rooted_at_app(): void
+    {
+        $result = $this->analyzeCsrfMiddlewareExcept("['/app/*']");
+        $this->assertSame('/app/*', $result->getIssues()[0]->metadata['exception']);
+
+        $report = new AnalysisReport('p', '11.0.0', '1.0.0', collect([$result]), 1.0, new DateTimeImmutable, basePath: '/app');
+        $results = $report->toArray()['results'];
+        $this->assertIsArray($results);
+
+        $this->assertSame('/app/*', $results[0]['issues'][0]['metadata']['exception']);
     }
 }

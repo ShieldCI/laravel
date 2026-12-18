@@ -159,7 +159,7 @@ class CommentedCodeAnalyzer extends AbstractFileAnalyzer
                         'endLine' => $block['endLine'],
                         'lineCount' => $block['lineCount'],
                         'preview' => $block['preview'],
-                        'file' => $file,
+                        'file' => $this->getRelativePath($file),
                         'code' => 'commented-code',
                     ]
                 );

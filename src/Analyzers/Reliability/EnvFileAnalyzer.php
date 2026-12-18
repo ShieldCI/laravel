@@ -60,6 +60,7 @@ class EnvFileAnalyzer extends AbstractFileAnalyzer
         // Check if .env is a broken symlink (must check before file_exists)
         if (is_link($envPath) && ! file_exists($envPath)) {
             $target = readlink($envPath);
+            $target = $target === false || $target === '' ? null : $this->getRelativePath($target);
 
             return $this->resultBySeverity(
                 'Application .env symlink is broken',
@@ -68,11 +69,11 @@ class EnvFileAnalyzer extends AbstractFileAnalyzer
                     filePath: $envPath,
                     lineNumber: null,
                     severity: $this->metadata()->severity,
-                    recommendation: sprintf('Fix the broken symlink. Target: %s', $target ?: 'unknown'),
+                    recommendation: sprintf('Fix the broken symlink. Target: %s', $target ?? 'unknown'),
                     metadata: [
-                        'env_path' => $envPath,
+                        'env_path' => $this->getRelativePath($envPath),
                         'is_symlink' => true,
-                        'symlink_target' => $target ?: null,
+                        'symlink_target' => $target,
                         'target_exists' => false,
                         'code' => 'broken-symlink',
                     ]
@@ -96,7 +97,7 @@ class EnvFileAnalyzer extends AbstractFileAnalyzer
                     severity: $this->metadata()->severity,
                     recommendation: 'Fix file permissions to make .env readable. Run: chmod 600 .env',
                     metadata: [
-                        'env_path' => $envPath,
+                        'env_path' => $this->getRelativePath($envPath),
                         'is_readable' => false,
                         'code' => 'not-readable',
                     ]
@@ -116,7 +117,7 @@ class EnvFileAnalyzer extends AbstractFileAnalyzer
                     severity: $this->metadata()->severity,
                     recommendation: 'Add environment variables to your .env file. At minimum, configure: APP_KEY, APP_ENV, APP_DEBUG, DB_CONNECTION',
                     metadata: [
-                        'env_path' => $envPath,
+                        'env_path' => $this->getRelativePath($envPath),
                         'is_empty' => true,
                         'code' => 'empty-file',
                     ]
@@ -144,7 +145,7 @@ class EnvFileAnalyzer extends AbstractFileAnalyzer
                 severity: Severity::Critical,
                 recommendation: $this->buildRecommendation($envExampleExists),
                 metadata: [
-                    'env_path' => $envPath,
+                    'env_path' => $this->getRelativePath($envPath),
                     'env_example_exists' => $envExampleExists,
                     'code' => 'missing-file',
                 ]

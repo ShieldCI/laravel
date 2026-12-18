@@ -1239,4 +1239,32 @@ class CollectionCallAnalyzerTest extends AnalyzerTestCase
             $exitCode
         );
     }
+
+    public function test_analysis_errors_name_project_files_relative_to_the_base_path(): void
+    {
+        $tempDir = $this->createStubbedProject();
+        $this->writePHPStanStub($tempDir, $this->reportScript([], [
+            "Error in {$tempDir}/app/Services/ExampleService.php: Syntax error",
+        ], 0));
+
+        $result = $this->runAnalyzer($tempDir, ['app']);
+
+        $this->assertError($result);
+        $this->assertSame(['Error in app/Services/ExampleService.php: Syntax error'], $result->getMetadata()['analysis_errors']);
+        $this->assertStringContainsString('Error in app/Services/ExampleService.php: Syntax error', $result->getMessage());
+    }
+
+    public function test_a_reported_error_cut_inside_the_base_path_leaks_no_part_of_it(): void
+    {
+        $tempDir = $this->createStubbedProject();
+        $error = str_repeat('z', 440).' Error in '.$tempDir.'/vendor/acme/lib/src/Foo.php on line 12 and more text after it to exceed the bound comfortably';
+        $this->writePHPStanStub($tempDir, $this->reportScript([], [$error], 0));
+
+        $result = $this->runAnalyzer($tempDir, ['app']);
+        $errors = $result->getMetadata()['analysis_errors'];
+
+        $this->assertStringNotContainsString(substr($tempDir, 0, 15), (string) json_encode($errors, JSON_UNESCAPED_SLASHES));
+        $this->assertStringNotContainsString(substr($tempDir, 0, 15), $result->getMessage());
+        $this->assertStringContainsString('Error in vendor/acme/lib/src/Foo.php on line 12', (string) json_encode($errors, JSON_UNESCAPED_SLASHES));
+    }
 }

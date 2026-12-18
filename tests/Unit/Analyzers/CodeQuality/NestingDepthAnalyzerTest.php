@@ -956,4 +956,46 @@ PHP;
         $issues = $result->getIssues();
         $this->assertEquals('global scope (file-level code)', $issues[0]->metadata['context']);
     }
+
+    /** @test */
+    #[Test]
+    public function test_metadata_file_is_relative_to_the_base_path(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class ValidationService
+{
+    public function validate($data)
+    {
+        if ($data) {
+            if ($data['user']) {
+                if ($data['user']['email']) {
+                    if (filter_var($data['user']['email'], FILTER_VALIDATE_EMAIL)) {
+                        if ($data['user']['age'] > 18) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+}
+PHP;
+        $tempDir = $this->createTempDirectory(['app/Services/ValidationService.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $issue = $analyzer->analyze()->getIssues()[0];
+
+        $this->assertSame('app/Services/ValidationService.php', $issue->metadata['file']);
+        $this->assertSame('app/Services/ValidationService.php', $issue->location?->file);
+        $this->assertStringNotContainsString($tempDir, $issue->message);
+    }
 }

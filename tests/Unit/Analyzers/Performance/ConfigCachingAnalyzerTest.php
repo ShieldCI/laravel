@@ -546,4 +546,12 @@ class ConfigCachingAnalyzerTest extends AnalyzerTestCase
         Mockery::close();
         parent::tearDown();
     }
+
+    public function test_metadata_expected_cache_path_is_relative_to_the_base_path(): void
+    {
+        $issue = $this->createAnalyzer(environment: 'production', configIsCached: false)->analyze()->getIssues()[0];
+
+        $this->assertSame('bootstrap/cache/config.php', $issue->metadata['expected_cache_path']);
+        $this->assertSame('Configuration is not cached in production environment', $issue->message);
+    }
 }

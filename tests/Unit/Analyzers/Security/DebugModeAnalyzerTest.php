@@ -1593,6 +1593,8 @@ PHP;
         return [
             'tests' => ['srv/tests/storefront'],
             'Tests' => ['srv/Tests/storefront'],
+            'test' => ['srv/test/storefront'],
+            'Test' => ['srv/Test/storefront'],
             'seeders' => ['srv/database/seeders/storefront'],
             'migrations' => ['srv/database/migrations/storefront'],
             'factories' => ['srv/database/factories/storefront'],
@@ -1625,6 +1627,8 @@ PHP;
             'module migration' => ['Modules/Blog/Database/Migrations/2024_01_01_000000_create_posts.php'],
             'module tests' => ['Modules/Blog/Tests/Unit/BlogTest.php'],
             'test case' => ['tests/Unit/BlogTest.php'],
+            'singular test at the root' => ['test/Unit/BlogTest.php'],
+            'upper-case singular Test at the root' => ['Test/Feature/BlogTest.php'],
             'package migration' => ['packages/acme/blog/database/migrations/2024_01_01_000000_create_posts.php'],
             'app-modules tests' => ['app-modules/blog/tests/Unit/Blog.php'],
             'package tests' => ['packages/acme/blog/tests/Blog.php'],
@@ -1638,6 +1642,35 @@ PHP;
             'database seeders under a module app' => ['Modules/Blog/app/Database/Seeders/Runner.php'],
             'migrations in an app module' => ['app/Modules/Shop/Database/Migrations/2024_01_01_000000_backfill_carts.php'],
             'lower-case migrations in an app module' => ['app/Modules/Shop/database/migrations/2024_01_01_000000_create_carts.php'],
+        ];
+    }
+
+    /**
+     * Only a singular test directory at the project root holds tests; one deeper down, or a
+     * root directory or file merely named like one, is application code and still checked (#928).
+     *
+     * @dataProvider reportedTestLikePathProvider
+     */
+    #[DataProvider('reportedTestLikePathProvider')]
+    public function test_a_test_like_path_outside_a_root_test_directory_is_application_code(string $path): void
+    {
+        $result = $this->analyzeReportsIn('srv/storefront', $path);
+
+        $this->assertIssueCount(2, $result);
+        $this->assertHasIssueContaining('Debug function dd()', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function reportedTestLikePathProvider(): array
+    {
+        return [
+            'Test under controllers' => ['app/Http/Controllers/Test/Reports.php'],
+            'test in an app module' => ['app/Modules/Shop/Test/Reports.php'],
+            'testing at the root' => ['testing/Reports.php'],
+            'tests-legacy at the root' => ['tests-legacy/Reports.php'],
+            'test.php at the root' => ['test.php'],
         ];
     }
 

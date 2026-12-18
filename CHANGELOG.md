@@ -1,5 +1,54 @@
 # Changelog
 
+## v1.33.0
+
+### Changed
+- `autoloader-optimization` judges the dump by the classes `dump-autoload -o` would add, so its High finding becomes Low when every root class is excluded, absent or unparseable (#991)
+- `autoloader-optimization` matches `exclude-from-classmap` per file as Composer does, so its High finding becomes Low when the exclusions cover every class (#991)
+- `autoloader-optimization` reads `autoload-dev` rules on a dev install, so its High finding becomes Low when they add no class (#991)
+- `autoloader-optimization` ignores a stale `vendor/` beside the configured vendor directory, so its High finding becomes Low (#991)
+- `autoloader-optimization` grades a plain dump holding dependency, dev or root `classmap` classes under a root rule High instead of Low, which fails a default `fail_on: high` build (#991)
+- `autoloader-optimization` grades `autoload-dev` classes a dev install or dev dump would add High instead of Low, which fails a default `fail_on: high` build (#991)
+- `autoloader-optimization` no longer counts a classmap entry whose path holds a NUL byte, so its Low finding becomes High and fails a default `fail_on: high` build (#991)
+- `csrf-protection` grades removing the CSRF alias from the web group Critical instead of High, so its finding rehashes and fails a default `fail_on: high` build (#985)
+- `csrf-protection` reports replacing the CSRF alias in the web group as replaced, not redefined, so its High finding rehashes and fails a default `fail_on: high` build (#985)
+- `csrf-protection` grades replacing the CSRF middleware with a list it can read High instead of Medium, which fails a default `fail_on: high` build (#985)
+- `csrf-protection` grades replacing the CSRF middleware with an alias it cannot resolve Medium instead of High (#985)
+- `csrf-protection` reports a route excluding the CSRF middleware as excluded, not missing `web`, so its High finding rehashes and fails a default `fail_on: high` build (#977, #985)
+
+### Fixed
+- `authentication-authorization` no longer reports a route on a registrar that adds `auth`, held off a group callback's router (#977)
+- `authentication-authorization` reports a route on such a registrar when the registrar excludes `auth`, which fails a default `fail_on: high` build (#977)
+- `autoloader-optimization` follows `config.vendor-dir` and `COMPOSER_VENDOR_DIR` instead of skipping, so an unoptimized dump there fails a default `fail_on: high` build (#991)
+- `autoloader-optimization` skips a vendor directory path holding a NUL byte instead of reporting it (#991)
+- `autoloader-optimization` skips a project whose configured vendor directory holds no dump instead of reading a stale `vendor/` beside it (#991)
+- `autoloader-optimization` reports a classmap file that throws or is unusable as not optimized instead of erroring, which fails a default `fail_on: high` build (#991)
+- `autoloader-optimization` names the file a finding was read from in `detected_via`, and recognises `-o` on `install`, `update`, `require` or `remove` and the `dump-autoload` aliases in scripts (#995)
+- `cookie` no longer reports `same_site` as weak when `config/session.php` sets it with an expression it cannot read (#1000)
+- `cookie` no longer reports a commented-out `EncryptCookies` line when the Kernel registers `EncryptCookies` (#1003)
+- `csrf-protection` credits `web` added to a route variable before a `break` or `continue` (#977)
+- `csrf-protection` credits a route variable made on a group callback's router whatever the parameter is named (#977)
+- `csrf-protection` reports a route variable made on a group callback's router whose group excludes `web`, which fails a default `fail_on: high` build (#977)
+- `csrf-protection` credits a web group or custom route that runs the CSRF check through an alias or group registered in `bootstrap/app.php` or a service provider (#985)
+- `csrf-protection` no longer reports the CSRF class removed from or replaced in the web group when the finished group still holds it (#985)
+- `csrf-protection` no longer reports a web group or route that an entry it cannot read, or a conditional one, may protect (#985)
+- `csrf-protection` no longer reports a route under a web group that already lacks the CSRF class, leaving the group's Critical finding (#985)
+- `csrf-protection` reports a route that excludes the CSRF middleware through an alias or group, which fails a default `fail_on: high` build (#985)
+- `csrf-protection` reports a web group or custom route using an alias named like the CSRF middleware that maps to another class, which fails a default `fail_on: high` build (#985)
+- `csrf-protection` reports a web group left without the CSRF class by a later `withMiddleware()` call or its last chained replacement, which fails a default `fail_on: high` build (#985)
+- `csrf-protection` reports a middleware name that is a whole number instead of erroring, which fails a default `fail_on: high` build (#985)
+- `dev-dependencies-production` reads the vendor directory from `COMPOSER_VENDOR_DIR` before `config.vendor-dir`, which fails a default `fail_on: high` build (#991)
+- `env-file-exists` names a broken `.env` symlink's target relative to the project root (#1005)
+- `login-throttling` credits a throttle alias set by the last `$middleware->alias()` call or by Kernel `$middlewareAliases` over `$routeMiddleware` (#990)
+- `login-throttling` no longer credits a throttle alias a later `$middleware->alias()` call or Kernel `$middlewareAliases` replaces, which fails a default `fail_on: high` build (#990)
+- `login-throttling` keeps the framework throttle alias when only a conditional `$middleware->alias()` call replaces it (#990)
+- `login-throttling` credits the framework throttle again when a later `$middleware->alias()` call drops a custom `throttle` alias (#990)
+- `login-throttling` credits a throttle on a route variable set before a `break` or `continue` (#977)
+- `phpstan` and `collection-call-optimization` name project files relative to the project root in their analysis errors, including a run PHPStan aborts (#1005)
+- `shield:analyze` writes issue metadata and code snippet files relative to the project root, as `location.file` is (#1005)
+- `shield:analyze` honours inline `@shieldci-ignore` comments when run from outside the project root (#1011)
+- `shield:analyze --report` hides secret values in uploaded code snippets, messages and metadata, and in failure notifications (#996)
+
 ## v1.32.0
 
 ### Changed

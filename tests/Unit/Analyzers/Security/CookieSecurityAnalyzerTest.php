@@ -6,6 +6,7 @@ namespace ShieldCI\Tests\Unit\Analyzers\Security;
 
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Routing\Router;
+use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
 use ShieldCI\Analyzers\Security\CookieSecurityAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
@@ -767,6 +768,209 @@ PHP;
         // Should fail - commented reference doesn't count as registered
         $this->assertFailed($result);
         $this->assertHasIssueContaining('EncryptCookies middleware is commented out', $result);
+    }
+
+    /**
+     * @dataProvider commentedMentionAboveLiveRegistrationProvider
+     */
+    #[DataProvider('commentedMentionAboveLiveRegistrationProvider')]
+    public function test_passes_when_a_comment_mentions_encrypt_cookies_beside_a_live_registration(string $comment): void
+    {
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nclass Kernel\n{\n    protected \$middlewareGroups = [\n        'web' => [\n"
+            ."            {$comment}\n"
+            ."            \\Illuminate\\Cookie\\Middleware\\EncryptCookies::class,\n        ],\n    ];\n}\n";
+
+        $tempDir = $this->createTempDirectory([
+            'config/session.php' => "<?php return ['http_only' => true, 'secure' => true, 'same_site' => 'lax'];",
+            'app/Http/Kernel.php' => $kernel,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function commentedMentionAboveLiveRegistrationProvider(): array
+    {
+        return [
+            'commented-out registration' => ['// \\App\\Http\\Middleware\\EncryptCookies::class,'],
+            'explanatory line comment' => ['// EncryptCookies runs first so later middleware read decrypted values'],
+            // Regression guards: the commented-line scan never matched these, on master either
+            'block comment (regression guard)' => ['/* \\App\\Http\\Middleware\\EncryptCookies::class, */'],
+            'hash comment (regression guard)' => ['# \\App\\Http\\Middleware\\EncryptCookies::class,'],
+        ];
+    }
+
+    /**
+     * @dataProvider liveRegistrationSpellingProvider
+     */
+    #[DataProvider('liveRegistrationSpellingProvider')]
+    public function test_passes_when_the_live_registration_is_spelled_another_way(string $imports, string $entry): void
+    {
+        $kernel = "<?php\n\nnamespace App\\Http;\n\n{$imports}\nclass Kernel\n{\n    protected \$middlewareGroups = [\n        'web' => [\n"
+            ."            // \\App\\Http\\Middleware\\EncryptCookies::class,\n        ],\n"
+            ."        'api' => [\n            {$entry}\n        ],\n    ];\n}\n";
+
+        $tempDir = $this->createTempDirectory([
+            'config/session.php' => "<?php return ['http_only' => true, 'secure' => true, 'same_site' => 'lax'];",
+            'app/Http/Kernel.php' => $kernel,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $this->assertPassed($analyzer->analyze());
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function liveRegistrationSpellingProvider(): array
+    {
+        return [
+            'aliased import' => ['use Illuminate\\Cookie\\Middleware\\EncryptCookies as CookieEncrypter;', 'CookieEncrypter::class,'],
+            'string reference' => ['', "'Illuminate\\Cookie\\Middleware\\EncryptCookies',"],
+            'lowercase class reference' => ['', '\\Illuminate\\Cookie\\Middleware\\encryptcookies::class,'],
+            'lowercase string reference' => ['', "'Illuminate\\Cookie\\Middleware\\encryptcookies',"],
+        ];
+    }
+
+    public function test_reports_commented_registration_when_only_a_use_import_survives(): void
+    {
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nuse App\\Http\\Middleware\\EncryptCookies;\n\nclass Kernel\n{\n    protected \$middleware = [\n        // EncryptCookies::class,\n    ];\n}\n";
+
+        $tempDir = $this->createTempDirectory([
+            'config/session.php' => "<?php return ['http_only' => true, 'secure' => true, 'same_site' => 'lax'];",
+            'app/Http/Kernel.php' => $kernel,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('EncryptCookies middleware is commented out', $result);
+    }
+
+    /**
+     * @dataProvider mentionOutsideTheMiddlewareStacksProvider
+     */
+    #[DataProvider('mentionOutsideTheMiddlewareStacksProvider')]
+    public function test_reports_commented_registration_when_the_only_live_mention_registers_nothing(string $stack, string $extra): void
+    {
+        $commented = '// \\App\\Http\\Middleware\\EncryptCookies::class,';
+        $property = $stack === 'web'
+            ? "    protected \$middlewareGroups = [\n        'web' => [\n            {$commented}\n        ],\n    ];\n"
+            : "    protected \$middleware = [\n        {$commented}\n    ];\n";
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nclass Kernel\n{\n{$property}\n    {$extra}\n}\n";
+
+        $tempDir = $this->createTempDirectory([
+            'config/session.php' => "<?php return ['http_only' => true, 'secure' => true, 'same_site' => 'lax'];",
+            'app/Http/Kernel.php' => $kernel,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('EncryptCookies middleware is commented out', $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function mentionOutsideTheMiddlewareStacksProvider(): array
+    {
+        $extras = [
+            'string literal' => "protected \$why = 'EncryptCookies disabled for SSO';",
+            'alias map' => "protected \$middlewareAliases = ['encrypt' => \\App\\Http\\Middleware\\EncryptCookies::class];",
+            'priority list' => 'protected $middlewarePriority = [\\App\\Http\\Middleware\\EncryptCookies::class];',
+            'unrelated property' => 'protected $skip = [\\App\\Http\\Middleware\\EncryptCookies::class];',
+        ];
+
+        $cases = [];
+        foreach (['global' => 'middleware', 'web' => 'web'] as $label => $stack) {
+            foreach ($extras as $name => $extra) {
+                $cases["{$name} beside a commented {$label} entry"] = [$stack, $extra];
+            }
+        }
+
+        // A live class whose name only starts with EncryptCookies, in the other stack
+        $cases['similarly named class beside a commented global entry'] = [
+            'middleware',
+            "protected \$middlewareGroups = ['api' => [\\App\\Http\\Middleware\\EncryptCookiesLegacy::class]];",
+        ];
+        $cases['similarly named class beside a commented web entry'] = [
+            'web',
+            'protected $middleware = [\\App\\Http\\Middleware\\EncryptCookiesLegacy::class];',
+        ];
+
+        return $cases;
+    }
+
+    public function test_reports_commented_registration_when_the_kernel_does_not_parse(): void
+    {
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nclass Kernel\n{\n    protected \$middleware = [\n"
+            ."        // \\App\\Http\\Middleware\\EncryptCookies::class,\n"
+            ."        \\Illuminate\\Cookie\\Middleware\\EncryptCookies::class,\n    ];\n\n    public function broken(\n}\n";
+
+        $tempDir = $this->createTempDirectory([
+            'config/session.php' => "<?php return ['http_only' => true, 'secure' => true, 'same_site' => 'lax'];",
+            'app/Http/Kernel.php' => $kernel,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        // Unreadable structure credits no registration, so master's line scan still decides
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('EncryptCookies middleware is commented out', $result);
+    }
+
+    /**
+     * @dataProvider registrationOutsideTheKernelClassProvider
+     */
+    #[DataProvider('registrationOutsideTheKernelClassProvider')]
+    public function test_reports_commented_registration_when_the_live_entry_is_outside_the_kernel_class(string $kernelBody, string $trailer): void
+    {
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nclass Kernel\n{\n    protected \$middlewareGroups = [\n        'web' => [\n"
+            ."            // \\App\\Http\\Middleware\\EncryptCookies::class,\n        ],\n    ];\n{$kernelBody}}\n{$trailer}";
+
+        $tempDir = $this->createTempDirectory([
+            'config/session.php' => "<?php return ['http_only' => true, 'secure' => true, 'same_site' => 'lax'];",
+            'app/Http/Kernel.php' => $kernel,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('EncryptCookies middleware is commented out', $result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function registrationOutsideTheKernelClassProvider(): array
+    {
+        $stack = 'protected $middleware = [\\Illuminate\\Cookie\\Middleware\\EncryptCookies::class];';
+
+        return [
+            'second class in the file' => ['', "\nclass Unused\n{\n    {$stack}\n}\n"],
+            'trait in the file' => ['', "\ntrait Dead\n{\n    {$stack}\n}\n"],
+            'anonymous class in a kernel method' => ["\n    public function make(): object\n    {\n        return new class\n        {\n            {$stack}\n        };\n    }\n", ''],
+        ];
     }
 
     public function test_handles_multiple_issues_in_session_config(): void

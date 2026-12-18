@@ -7,6 +7,7 @@ namespace ShieldCI\Analyzers\Security;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\Http\Kernel;
 use Illuminate\Routing\Router;
+use PhpParser\Node;
 use ShieldCI\AnalyzersCore\Abstracts\AbstractFileAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
@@ -18,6 +19,7 @@ use ShieldCI\AnalyzersCore\ValueObjects\Issue;
 use ShieldCI\Concerns\AnalyzesMiddleware;
 use ShieldCI\Concerns\InspectsCode;
 use ShieldCI\Concerns\LocatesMiddlewareFile;
+use ShieldCI\Concerns\ResolvesClassNames;
 
 /**
  * Validates cookie security configuration.
@@ -33,6 +35,7 @@ class CookieSecurityAnalyzer extends AbstractFileAnalyzer
     use AnalyzesMiddleware;
     use InspectsCode;
     use LocatesMiddlewareFile;
+    use ResolvesClassNames;
 
     protected function metadata(): AnalyzerMetadata
     {
@@ -220,6 +223,12 @@ class CookieSecurityAnalyzer extends AbstractFileAnalyzer
             );
         }
 
+        // A comment beside a live registration is not the registration, so a commented
+        // mention is reported only when no $middleware or $middlewareGroups entry registers it
+        if ($this->kernelRegistersEncryptCookies($kernelFile)) {
+            return;
+        }
+
         // Check if it's commented out
         $lines = FileParser::getLines($kernelFile);
         foreach ($lines as $lineNumber => $line) {
@@ -245,6 +254,90 @@ class CookieSecurityAnalyzer extends AbstractFileAnalyzer
                 );
             }
         }
+    }
+
+    /**
+     * Whether the Kernel's $middleware or one of its $middlewareGroups lists an entry naming
+     * a class called EncryptCookies, as X::class or as a string. Only a class named Kernel is
+     * read, so another class, a trait or an anonymous class in the file credits nothing, and
+     * neither does a file that does not parse.
+     */
+    private function kernelRegistersEncryptCookies(string $kernelFile): bool
+    {
+        $this->initializeParser();
+        $ast = $this->resolveNamesForMatching($this->parser->parseFile($kernelFile));
+
+        foreach ($this->parser->findNodes($ast, Node\Stmt\Class_::class) as $class) {
+            if ($class instanceof Node\Stmt\Class_
+                && $class->name !== null
+                && $class->name->toLowerString() === 'kernel'
+                && $this->classRegistersEncryptCookies($class)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a $middleware or $middlewareGroups property the class itself declares lists
+     * EncryptCookies. getProperties() reads only the class's own statements, so a property of
+     * an anonymous class built in one of its methods is not read.
+     */
+    private function classRegistersEncryptCookies(Node\Stmt\Class_ $class): bool
+    {
+        foreach ($class->getProperties() as $property) {
+            foreach ($property->props as $prop) {
+                if (! $prop->default instanceof Node\Expr\Array_) {
+                    continue;
+                }
+
+                $stacks = match ($prop->name->toString()) {
+                    'middleware' => [$prop->default],
+                    'middlewareGroups' => array_map(
+                        static fn (?Node\ArrayItem $item): ?Node\Expr => $item?->value,
+                        $prop->default->items,
+                    ),
+                    default => [],
+                };
+
+                foreach ($stacks as $stack) {
+                    if (! $stack instanceof Node\Expr\Array_) {
+                        continue;
+                    }
+
+                    foreach ($stack->items as $item) {
+                        if ($item !== null && $this->namesEncryptCookies($item->value)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether a middleware entry names a class whose last name segment is EncryptCookies.
+     */
+    private function namesEncryptCookies(Node\Expr $entry): bool
+    {
+        if ($entry instanceof Node\Expr\ClassConstFetch
+            && $entry->class instanceof Node\Name
+            && $entry->name instanceof Node\Identifier
+            && $entry->name->toLowerString() === 'class') {
+            $resolved = $entry->class->getAttribute('resolvedName');
+            $name = ($resolved instanceof Node\Name ? $resolved : $entry->class)->getLast();
+        } elseif ($entry instanceof Node\Scalar\String_) {
+            $segments = explode('\\', $entry->value);
+            $name = end($segments);
+        } else {
+            return false;
+        }
+
+        // Class names are case-insensitive in PHP
+        return strcasecmp($name, 'EncryptCookies') === 0;
     }
 
     /**

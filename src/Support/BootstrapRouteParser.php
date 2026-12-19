@@ -15,6 +15,7 @@ use PhpParser\Node\Expr\StaticCall;
 use PhpParser\Node\Identifier;
 use PhpParser\Node\Scalar\MagicConst\Dir;
 use PhpParser\Node\Scalar\String_;
+use PhpParser\NodeFinder;
 use PhpParser\ParserFactory;
 use PhpParser\PrettyPrinter\Standard;
 use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
@@ -59,6 +60,16 @@ class BootstrapRouteParser
      * @internal An implementation detail of login-throttling, csrf-protection and of this class itself, outside this package's backward-compatibility promise.
      */
     public const HELD_VALUE = 'shieldci.heldValue';
+
+    /**
+     * The node attribute {@see self::pathBindings()} sets on a read of a variable a loop body
+     * assigns a closure or an arrow function, its only write in the scope, when a later
+     * statement of the same body reads it: the closure or arrow function, which that read sees
+     * in every iteration that reaches it, as straight-line code would. Only
+     * {@see self::groupHeldClosures()} reads it, so what the walk reads as the variable's
+     * value elsewhere does not change.
+     */
+    private const LOOP_HELD_CLOSURE = 'shieldci.loopHeldClosure';
 
     /**
      * The node attribute a walk sets on a route verb call made on the router, such as
@@ -145,6 +156,12 @@ class BootstrapRouteParser
 
     /** @var array<string, RouteFileWalk> */
     private array $walks = [];
+
+    /**
+     * Whether a file the project registers routes from excludes middleware this cannot read
+     * (see {@see self::projectExcludesUnreadMiddleware()}), once read.
+     */
+    private ?bool $excludesUnread = null;
 
     /**
      * The call each ->attribute(...) call stands for (see {@see self::attributeStandIn()}).
@@ -1380,11 +1397,14 @@ class BootstrapRouteParser
      * arrow function, and every other read of it there is a group's routes argument (see
      * {@see self::routesArgument()}), or an item of a list given as one, made in that scope,
      * outside any arrow function but a group's callback, given the value the walk holds for it
-     * (see {@see self::HELD_VALUE}). Any other read, such as a direct call, call_user_func(),
-     * another call's argument, a copy, a use() capture or a read inside any other arrow
-     * function, may run it elsewhere, and a scope that names a variable by an expression, such
-     * as \${'name'} or \$\$name, or calls compact() or get_defined_vars(), may read any of its
-     * variables, so none of those is returned. Nor is one more than MAX_HELD_RUNS groups run.
+     * (see {@see self::HELD_VALUE}), or, with $loops, for one a loop body assigns, in a later
+     * statement of that body (see {@see self::LOOP_HELD_CLOSURE}), unless the tree or the
+     * project excludes middleware this cannot read (see projectExcludesUnreadMiddleware()).
+     * Any other read, such as a direct call, call_user_func(), another call's argument, a
+     * copy, a use() capture or a read inside any other arrow function, may run it elsewhere,
+     * and a scope that names a variable by an expression, such as \${'name'} or \$\$name, or
+     * calls compact() or get_defined_vars(), may read any of its variables, so none of those
+     * is returned. Nor is one more than MAX_HELD_RUNS groups run.
      *
      * Only a scope this follows is read: the file's, a closure a router group is given in a
      * scope this follows, and a closure returned here. Any other function, such as a declared
@@ -1407,12 +1427,14 @@ class BootstrapRouteParser
      * @param  array<Node>  $ast
      * @param  array<int, true>  $routerGroups  See {@see self::routerGroupCalls()}
      * @param  bool|(Closure(): bool)  $fileScope  Whether the file's own scope is followed
+     * @param  bool  $loops  Whether a closure a loop body assigns and runs is read
      * @return array{runs: list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: non-empty-list<MethodCall|StaticCall>, lines: list<array{start: int, end: int}>}>, unfollowed: list<Node\FunctionLike>, excluding: list<int>}
      *
      * @internal An implementation detail of login-throttling and of this class itself, outside this package's backward-compatibility promise.
      */
-    public function groupHeldClosures(array $ast, array $routerGroups, bool|Closure $fileScope = true): array
+    public function groupHeldClosures(array $ast, array $routerGroups, bool|Closure $fileScope = true, bool $loops = false): array
     {
+        $loops = $loops && $this->readsLoopHeldClosures($ast);
         $runs = [];
         $unfollowed = [];
         // The closures this reads as run: the groups' closure callbacks and the held closures
@@ -1504,7 +1526,7 @@ class BootstrapRouteParser
                     continue;
                 }
                 foreach ($reads as [, $variable]) {
-                    if ($variable->getAttribute(self::HELD_VALUE) !== $value) {
+                    if ($variable->getAttribute(self::HELD_VALUE) !== $value && (! $loops || $variable->getAttribute(self::LOOP_HELD_CLOSURE) !== $value)) {
                         continue 2;
                     }
                 }
@@ -2378,6 +2400,8 @@ class BootstrapRouteParser
         // the last iteration's route, so a statement outside the loop that touches it, other
         // than one assigning it afresh, leaves it unread
         $loopBound = [];
+        // Each closure or arrow function a loop body assigns a variable (see markLoopHeldClosures())
+        $loopClosures = [];
         foreach ($this->loopBodyStatements($statements) as [$statement, $body, $loops]) {
             foreach (array_intersect_key($loopBound, $loopBound !== [] ? $this->namedVariables($statement) : []) as $name => $loop) {
                 if (in_array($loop, $loops, true)) {
@@ -2440,6 +2464,9 @@ class BootstrapRouteParser
                 } else {
                     // Only a route is read in a loop body
                     $conflicted[$name] = true;
+                    if ($statement->expr->expr instanceof Node\Expr\Closure || $statement->expr->expr instanceof Node\Expr\ArrowFunction) {
+                        $loopClosures[] = [$statement, $name, $statement->expr->expr];
+                    }
                 }
             }
 
@@ -2472,8 +2499,13 @@ class BootstrapRouteParser
             if ($untracked === null) {
                 return ['bindings' => [], 'untracked' => [], 'disabled' => true];
             }
+            $written = $untracked;
             $untracked += $conflicted;
         } while (array_intersect_key($routers, $untracked) !== []);
+        // A scope that may touch any of its variables some other way is not read for these
+        if ($loopClosures !== [] && ! $this->scopeMayTouchAnyVariable($statements)) {
+            $this->markLoopHeldClosures($statements, $loopClosures, $candidates, $written);
+        }
         if (! $unread) {
             $this->markCallbackRouter($statements, $candidates, $assigned, $entry, fn (array $given): ?array => $this->untrackedVariables($statements, $direct, $references, $routers, $globals, $itself + $given));
         }
@@ -2484,6 +2516,70 @@ class BootstrapRouteParser
         }
 
         return ['bindings' => array_diff($candidates, array_keys($untracked)), 'untracked' => $untracked, 'disabled' => false];
+    }
+
+    /**
+     * Marks each read of a variable a loop body assigns a closure or an arrow function with
+     * {@see self::LOOP_HELD_CLOSURE}, when that assignment is the scope's only write of the
+     * variable and the read is in a later statement of the same body, outside any closure
+     * declared there: every iteration that reaches the read has just assigned it, as
+     * straight-line code would. A read before the assignment, which may see an earlier
+     * iteration's value, in the loop's own header, in an inner loop's body around the
+     * assignment, or after the loop is not marked.
+     *
+     * @param  array<Node>  $statements  The scope's own statements
+     * @param  list<array{Node\Stmt\Expression, string, Node\Expr\Closure|Node\Expr\ArrowFunction}>  $loopClosures  Each assignment in a loop body, with the variable and the value
+     * @param  array<int, string>  $candidates  The variable each direct assignment of the scope sets (see pathBindings())
+     * @param  array<string, true>  $written  The variables the scope writes other than through its direct assignments
+     */
+    private function markLoopHeldClosures(array $statements, array $loopClosures, array $candidates, array $written): void
+    {
+        // The assignments to read, by the statement they are (see pathBindings())
+        $assignments = array_count_values($candidates);
+        $held = [];
+        foreach ($loopClosures as [$statement, $name, $value]) {
+            if (($assignments[$name] ?? 0) === 1 && ! isset($written[$name])) {
+                $held[spl_object_id($statement)] = [$name, $value];
+            }
+        }
+        if ($held === []) {
+            return;
+        }
+
+        // The scope is read once, inner loop bodies with the rest, each node with the closures
+        // the statements before it in the loop bodies around it assigned
+        $pending = array_map(fn (Node $node): array => [$node, []], $statements);
+        while ($pending !== []) {
+            [$node, $active] = array_pop($pending);
+            if ($node instanceof Node\FunctionLike && ! $node instanceof Node\Expr\ArrowFunction) {
+                continue;
+            }
+            if ($active !== [] && $node instanceof Node\Expr\Variable && is_string($node->name) && isset($active[$node->name])) {
+                $node->setAttribute(self::LOOP_HELD_CLOSURE, $active[$node->name]);
+            }
+            if (! $node instanceof Node\Stmt\Foreach_ && ! $node instanceof Node\Stmt\For_ && ! $node instanceof Node\Stmt\While_ && ! $node instanceof Node\Stmt\Do_) {
+                foreach ($this->childNodes($node) as $child) {
+                    $pending[] = [$child, $active];
+                }
+
+                continue;
+            }
+            $body = array_flip(array_map(spl_object_id(...), $node->stmts));
+            foreach ($this->childNodes($node) as $child) {
+                if (! isset($body[spl_object_id($child)])) {
+                    // The loop's own header, which an earlier iteration's value may reach
+                    $pending[] = [$child, $active];
+                }
+            }
+            $inner = $active;
+            foreach ($node->stmts as $statement) {
+                $pending[] = [$statement, $inner];
+                if (isset($held[spl_object_id($statement)])) {
+                    [$name, $value] = $held[spl_object_id($statement)];
+                    $inner[$name] = $value;
+                }
+            }
+        }
     }
 
     /**
@@ -2782,6 +2878,145 @@ class BootstrapRouteParser
     }
 
     /**
+     * Whether the node may read or write variables it does not name: a require or include,
+     * eval(), a variable variable, extract(), compact(), get_defined_vars() or parse_str().
+     */
+    private function mayTouchAnyVariable(Node $node): bool
+    {
+        return $node instanceof Include_ || $node instanceof Node\Expr\Eval_
+            || ($node instanceof Node\Expr\Variable && ! is_string($node->name))
+            || ($node instanceof FuncCall && $this->isFunction($node, ['extract', 'compact', 'get_defined_vars', 'parse_str']));
+    }
+
+    /**
+     * Whether any of these statements, outside the functions declared in them, may read or
+     * write variables it does not name (see mayTouchAnyVariable()).
+     *
+     * @param  array<Node>  $statements
+     */
+    private function scopeMayTouchAnyVariable(array $statements): bool
+    {
+        $pending = $statements;
+        while ($pending !== []) {
+            $node = array_pop($pending);
+            if ($node instanceof Node\FunctionLike && ! $node instanceof Node\Expr\ArrowFunction) {
+                continue;
+            }
+            if ($this->mayTouchAnyVariable($node)) {
+                return true;
+            }
+            array_push($pending, ...$this->childNodes($node));
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether groupHeldClosures() reads the closures loop bodies in the tree assign and run
+     * (see {@see self::LOOP_HELD_CLOSURE}): only when a read in it carries one, once the walk
+     * has read the tree (see {@see self::routerGroupCalls()}), and neither the tree nor the
+     * project excludes middleware this cannot read (see projectExcludesUnreadMiddleware()).
+     * False otherwise, as groupHeldClosures() then reads them as it does without $loops.
+     *
+     * @param  array<Node>  $ast
+     *
+     * @internal An implementation detail of login-throttling and of this class itself, outside this package's backward-compatibility promise.
+     */
+    public function readsLoopHeldClosures(array $ast): bool
+    {
+        return (new NodeFinder)->findFirst($ast, fn (Node $node): bool => $node->hasAttribute(self::LOOP_HELD_CLOSURE)) !== null
+            && ! $this->projectExcludesUnreadMiddleware() && ! $this->excludesUnreadMiddleware($ast);
+    }
+
+    /**
+     * Whether a file the project registers routes from, a route file, bootstrap/app.php, a
+     * provider or app/Http/Kernel.php, excludes middleware this cannot read (see
+     * {@see self::excludesUnreadMiddleware()}), read once.
+     */
+    private function projectExcludesUnreadMiddleware(): bool
+    {
+        if ($this->excludesUnread === null) {
+            $this->excludesUnread = false;
+            foreach ([...$this->phpFilesUnder('routes'), $this->basePath.'/bootstrap/app.php', ...$this->phpFilesUnder('app/Providers'), $this->basePath.'/app/Http/Kernel.php'] as $path) {
+                if (file_exists($path) && $this->excludesUnreadMiddleware($this->parser->parseFile($path))) {
+                    $this->excludesUnread = true;
+
+                    break;
+                }
+            }
+        }
+
+        return $this->excludesUnread;
+    }
+
+    /**
+     * Whether the tree, in any function, excludes middleware this cannot read: anything but
+     * string literals, ::class names or lists of them given to a withoutMiddleware() call, on
+     * the facade, the router, a registrar or a route, to an ->attribute() call setting
+     * withoutMiddleware or excluded_middleware, or as an excluded_middleware array key; an
+     * ->attribute() call whose name is not a string literal; or the attributes a group(...)
+     * call is given ahead of its routes when they are not an array literal with string keys
+     * and no spread, such as a variable, which may exclude anything.
+     *
+     * @param  array<Node>  $ast
+     */
+    private function excludesUnreadMiddleware(array $ast): bool
+    {
+        $literal = fn (?Node $value): bool => $value instanceof String_
+            || ($value instanceof Node\Expr\ClassConstFetch && $value->name instanceof Identifier && $value->name->toLowerString() === 'class');
+        $readable = function (?Node $value) use ($literal): bool {
+            if (! $value instanceof Node\Expr\Array_) {
+                return $literal($value);
+            }
+            foreach ($value->items as $item) {
+                if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || ! $literal($item->value)) {
+                    return false;
+                }
+            }
+
+            return true;
+        };
+        $argument = fn (?Node $arg): ?Node\Expr => $arg instanceof Node\Arg && ! $arg->unpack ? $arg->value : null;
+
+        $pending = $ast;
+        while ($pending !== []) {
+            $node = array_pop($pending);
+            array_push($pending, ...$this->childNodes($node));
+            if ($node instanceof Node\Expr\ArrayItem && $node->key instanceof String_ && strtolower($node->key->value) === 'excluded_middleware' && ! $readable($node->value)) {
+                return true;
+            }
+            if (! ($node instanceof MethodCall || $node instanceof StaticCall || $node instanceof Node\Expr\NullsafeMethodCall) || ! $node->name instanceof Identifier) {
+                continue;
+            }
+            $name = $node->name->toLowerString();
+            if ($name === 'withoutmiddleware') {
+                foreach ($node->args as $arg) {
+                    if (! $readable($argument($arg))) {
+                        return true;
+                    }
+                }
+            } elseif ($name === 'attribute') {
+                $key = $argument($node->args[0] ?? null);
+                if (! $key instanceof String_ || (in_array(strtolower($key->value), ['withoutmiddleware', 'excluded_middleware'], true) && ! $readable($argument($node->args[1] ?? null)))) {
+                    return true;
+                }
+            } elseif ($name === 'group' && count($node->args) > 1) {
+                $attributes = $argument($node->args[0]);
+                if (! $attributes instanceof Node\Expr\Array_) {
+                    return true;
+                }
+                foreach ($attributes->items as $item) {
+                    if (! $item instanceof Node\Expr\ArrayItem || $item->unpack || ! $item->key instanceof String_) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Whether a closure reads the variable $name only to register routes on the registrar
      * it holds, so it neither changes the registrar nor hands it on: each read, in its own
      * scope or an arrow function's in it, is the receiver of a route verb, or of a group()
@@ -2812,9 +3047,7 @@ class BootstrapRouteParser
             $node = array_pop($pending);
             // A group on the registrar itself, which the closure never writes when it only registers on it
             $callbacks += $this->groupCallbacks($node, $routers + [$name => self::HOLDS_REGISTRAR]);
-            if ($node instanceof Include_ || $node instanceof Node\Expr\Eval_
-                || ($node instanceof Node\Expr\Variable && ! is_string($node->name))
-                || ($node instanceof FuncCall && $this->isFunction($node, ['extract', 'compact', 'get_defined_vars', 'parse_str']))) {
+            if ($this->mayTouchAnyVariable($node)) {
                 return false;
             }
 

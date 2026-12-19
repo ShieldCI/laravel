@@ -2463,6 +2463,45 @@ PHP;
         }
     }
 
+    /**
+     * @dataProvider loopHeldClosureProvider
+     */
+    #[DataProvider('loopHeldClosureProvider')]
+    public function test_group_held_closures_read_a_closure_held_and_run_in_one_loop_body_only_when_asked(string $body, int $runs): void
+    {
+        $tempDir = $this->createTempDir(['routes/web.php' => "<?php\n\nforeach (['crew', 'staff'] as \$zone) {\n{$body}\n}\n"]);
+
+        try {
+            $parser = new BootstrapRouteParser($tempDir, $this->parser);
+            $ast = $this->parser->parseFile($tempDir.'/routes/web.php');
+            $groups = $parser->routerGroupCalls($ast);
+
+            $this->assertSame([], $parser->groupHeldClosures($ast, $groups)['runs']);
+            $this->assertCount($runs, $parser->groupHeldClosures($ast, $groups, loops: true)['runs']);
+            // A tree with no loop-held closure is not read for them at all
+            $this->assertSame($runs > 0, $parser->readsLoopHeldClosures($ast));
+            // Throttled group ranges read closures as they did
+            $this->assertSame([], $parser->getThrottledGroupLineRanges($tempDir.'/routes/web.php'));
+        } finally {
+            $this->removeDir($tempDir);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, int}>
+     */
+    public static function loopHeldClosureProvider(): array
+    {
+        $closure = "    \$enter = function () {\n        Route::post('/crew/login', [CrewSessionController::class, 'store']);\n    };";
+        $group = "    Route::middleware('throttle:5,1')->group(\$enter);";
+
+        return [
+            'assigned, then run' => ["{$closure}\n{$group}", 1],
+            'run, then assigned' => ["{$group}\n{$closure}", 0],
+            'assigned, run, then assigned again' => ["{$closure}\n{$group}\n    \$enter = null;", 0],
+        ];
+    }
+
     public function test_external_route_file_loads_list_bootstrap_and_provider_loads_group_or_not(): void
     {
         $bootstrap = <<<'PHP'

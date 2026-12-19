@@ -9602,4 +9602,135 @@ PHP]));
 
         $this->assertSame('/app/login', $results[0]['issues'][0]['metadata']['route']);
     }
+    // ==================== Closures and registrars a loop body assigns and runs ====================
+
+    /**
+     * @dataProvider loopHeldClosureProvider
+     */
+    #[DataProvider('loopHeldClosureProvider')]
+    public function test_closure_held_and_run_in_one_loop_body_is_judged_under_its_group(string $routes, bool $reported): void
+    {
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => "<?php\n\n{$routes}\n"]);
+
+        if ($reported) {
+            $this->assertSame(['Login route "/crew/login" lacks rate limiting protection'], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function loopHeldClosureProvider(): array
+    {
+        $closure = "\$enter = function () {\n        Route::post('/crew/login', [CrewSessionController::class, 'store']);\n    };";
+        $throttled = "Route::middleware('throttle:5,1')->group(\$enter);";
+
+        return [
+            'foreach' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    {$throttled}\n}", false],
+            'for' => ["for (\$i = 0; \$i < 1; \$i++) {\n    {$closure}\n    {$throttled}\n}", false],
+            'while' => ["while (\$more = false) {\n    {$closure}\n    {$throttled}\n}", false],
+            'arrow function' => ["foreach (['crew'] as \$zone) {\n    \$enter = fn () => Route::post('/crew/login', [CrewSessionController::class, 'store']);\n    {$throttled}\n}", false],
+            'statement between' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    \$label = strtoupper(\$zone);\n    {$throttled}\n}", false],
+            // The run is an alternative to the context the route is written in: excluding the throttle in it is not read
+            'written context throttles, run excludes it' => ["Route::middleware('throttle:5,1')->group(function () {\n    foreach (['crew'] as \$zone) {\n        {$closure}\n        Route::withoutMiddleware('throttle:5,1')->group(\$enter);\n    }\n});", false],
+            'guest group' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    Route::middleware('guest')->group(\$enter);\n}", true],
+            'run before it is assigned in the body' => ["foreach (['crew', 'staff'] as \$zone) {\n    if (\$zone === 'staff') {\n        {$throttled}\n    }\n    {$closure}\n}", true],
+            'group statement before the assignment' => ["foreach (['crew', 'staff'] as \$zone) {\n    {$throttled}\n    {$closure}\n}", true],
+            'reassigned later in the body' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    {$throttled}\n    \$enter = fn () => null;\n}", true],
+            'reassigned in a branch of the body' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    if (\$zone === 'x') {\n        \$enter = fn () => null;\n    }\n    {$throttled}\n}", true],
+            'also assigned before the loop' => ["\$enter = fn () => null;\nforeach (['crew'] as \$zone) {\n    {$closure}\n    {$throttled}\n}", true],
+            'run after the loop' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n}\n{$throttled}", true],
+            'also called in the body' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    {$throttled}\n    \$enter();\n}", true],
+            'also run by a guest group in the body' => ["foreach (['crew'] as \$zone) {\n    {$closure}\n    {$throttled}\n    Route::middleware('guest')->prefix('alt')->group(\$enter);\n}", true],
+            'written by the loop' => ["foreach ([fn () => null] as \$enter) {\n    {$closure}\n    {$throttled}\n}", true],
+            'assigned in an inner loop, run in the outer body' => ["foreach (['crew'] as \$zone) {\n    foreach ([1] as \$n) {\n        {$closure}\n    }\n    {$throttled}\n}", true],
+        ];
+    }
+
+    /**
+     * @dataProvider unthrottledLoopProvider
+     */
+    #[DataProvider('unthrottledLoopProvider')]
+    public function test_unthrottled_loop_login_is_reported(string $body): void
+    {
+        $result = $this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$body}\n",
+            'config/members.php' => "<?php\n\nreturn ['skip' => 'throttle:5,1'];\n",
+        ]);
+
+        $this->assertHasIssueContaining('Login route "/members/login" lacks rate limiting protection', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unthrottledLoopProvider(): array
+    {
+        $closure = "\$enter = function () {\n        Route::post('/members/login', [MemberSessionController::class, 'store']);\n    };";
+
+        return [
+            'compact() in the scope' => ["foreach (['a'] as \$z) {\n    {$closure}\n    \$x = compact('enter');\n    Route::middleware('throttle:5,1')->group(\$enter);\n}"],
+            'get_defined_vars() in the scope' => ["foreach (['a'] as \$z) {\n    {$closure}\n    \$x = get_defined_vars();\n    Route::middleware('throttle:5,1')->group(\$enter);\n}"],
+            'exclusion from the loop variable' => ["foreach (['throttle:5,1'] as \$skip) {\n    {$closure}\n    Route::middleware('throttle:5,1')->withoutMiddleware(\$skip)->group(\$enter);\n}"],
+            'exclusion from config() on an enclosing group' => ["Route::withoutMiddleware(config('members.skip'))->group(function () {\n    foreach (['a'] as \$z) {\n        \$s = function () {\n            Route::post('/members/login', [MemberSessionController::class, 'store']);\n        };\n        Route::middleware('throttle:5,1')->group(\$s);\n    }\n});"],
+            'exclusion from config() on a registrar elsewhere in the file' => ["\$r = Route::prefix('m');\n\$r->withoutMiddleware(config('members.skip'));\nforeach (['a'] as \$z) {\n    {$closure}\n    Route::middleware('throttle:5,1')->group(\$enter);\n}"],
+            'group sharing its line with the login route' => ["foreach ([1] as \$z) {\n    \$s = function () {\n        Route::get('/x', fn () => 1);\n    };\n    Route::middleware('throttle:5,1')->group(\$s); Route::post('/members/login', [MemberSessionController::class, 'store']);\n}"],
+            'group excluding the throttle it applies on one line' => ["foreach ([1] as \$z) {\n    {$closure}\n    Route::middleware('throttle:5,1')->withoutMiddleware('throttle:5,1')->group(\$enter);\n}"],
+        ];
+    }
+
+    /**
+     * @dataProvider unreadableExclusionReachingLoopProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('unreadableExclusionReachingLoopProvider')]
+    public function test_loop_run_whose_group_excludes_the_throttle_unreadably_is_reported(array $files): void
+    {
+        $this->assertHasIssueContaining('Login route "/members/login" lacks rate limiting protection', $this->analyzeRoutesOnly($files));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function unreadableExclusionReachingLoopProvider(): array
+    {
+        $web = fn (string $b): array => ['routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$b}\n", 'config/members.php' => "<?php\n\nreturn ['skip' => 'throttle:5,1'];\n"];
+        $closure = "\$signIn = function () {\n        Route::post('/members/login', [C::class, 'store']);\n    };";
+        $members = "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nforeach (['a'] as \$z) {\n    {$closure}\n    Route::middleware('throttle:5,1')->group(\$signIn);\n}\n";
+
+        return [
+            'excluded_middleware attribute from the loop variable' => [$web("foreach (['throttle:5,1'] as \$skip) {\n    {$closure}\n    Route::group(['middleware' => 'throttle:5,1', 'excluded_middleware' => \$skip], \$signIn);\n}")],
+            'excluded_middleware attribute ternary on the loop variable' => [$web("foreach (['a', 'b'] as \$z) {\n    {$closure}\n    Route::group(['middleware' => 'throttle:5,1', 'excluded_middleware' => \$z === 'b' ? 'throttle:5,1' : 'x'], \$signIn);\n}")],
+            'attribute(withoutMiddleware) from the loop variable' => [$web("foreach (['throttle:5,1'] as \$skip) {\n    {$closure}\n    Route::middleware('throttle:5,1')->attribute('withoutMiddleware', \$skip)->group(\$signIn);\n}")],
+            'enclosing group excluded_middleware from config()' => [$web("Route::group(['excluded_middleware' => config('members.skip')], function () {\n    foreach (['a'] as \$z) {\n        {$closure}\n        Route::middleware('throttle:5,1')->group(\$signIn);\n    }\n});")],
+            'bootstrap then: registration excluding config()' => [[
+                'bootstrap/app.php' => "<?php\n\nuse Illuminate\\Foundation\\Application;\nuse Illuminate\\Support\\Facades\\Route;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        web: __DIR__.'/../routes/web.php',\n        then: function () {\n            Route::withoutMiddleware(config('members.skip'))->group(base_path('routes/members.php'));\n        },\n    )\n    ->create();\n",
+                'routes/web.php' => "<?php\n",
+                'routes/members.php' => $members,
+                'config/members.php' => "<?php\n\nreturn ['skip' => 'throttle:5,1'];\n",
+            ]],
+            'excluded_middleware attribute listing the loop variable' => [$web("foreach (['throttle:5,1'] as \$skip) {\n    {$closure}\n    Route::group(['middleware' => 'throttle:5,1', 'excluded_middleware' => [\$skip]], \$signIn);\n}")],
+            'group attributes held in a variable' => [$web("foreach (['throttle:5,1'] as \$skip) {\n    {$closure}\n    \$attributes = ['middleware' => 'throttle:5,1', 'excluded_middleware' => \$skip];\n    Route::group(\$attributes, \$signIn);\n}")],
+            'attribute(excluded_middleware) from the loop variable' => [$web("foreach (['throttle:5,1'] as \$skip) {\n    {$closure}\n    Route::middleware('throttle:5,1')->attribute('excluded_middleware', \$skip)->group(\$signIn);\n}")],
+            'provider registration excluding config()' => [[
+                'app/Providers/AppServiceProvider.php' => "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass AppServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        Route::withoutMiddleware(config('members.skip'))->group(base_path('routes/members.php'));\n    }\n}\n",
+                'routes/web.php' => "<?php\n",
+                'routes/members.php' => $members,
+                'config/members.php' => "<?php\n\nreturn ['skip' => 'throttle:5,1'];\n",
+            ]],
+        ];
+    }
+
+    public function test_loop_run_passes_when_the_project_excludes_middleware_only_readably(): void
+    {
+        $result = $this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nforeach (['a'] as \$z) {\n    \$signIn = function () {\n        Route::post('/members/login', [C::class, 'store']);\n    };\n    Route::middleware('throttle:5,1')->group(\$signIn);\n}\n",
+            'routes/open.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::withoutMiddleware('throttle:5,1')->group(function () {\n    Route::get('/open', fn () => 'ok');\n});\nRoute::group(['excluded_middleware' => ['throttle:5,1']], function () {\n    Route::get('/also-open', fn () => 'ok');\n});\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
 }

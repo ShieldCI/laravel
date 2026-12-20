@@ -432,8 +432,12 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                 // Middleware each route statement and each route group applies and
                 // excludes, so a throttling middleware covers the routes it reaches, and
                 // the routes the file registers.
-                [$statementMiddleware, $groupMiddleware, $routeActions, $routeCalls, $heldRuns] = $this->routeMiddleware($ast, $bootstrapParser->routerGroupCalls($ast), $bootstrapParser, $source, fn (): bool => ! $bootstrapParser->includedIntoAnotherScope($filePath));
+                [$statementMiddleware, $groupMiddleware, $routeActions, $routeCalls, $heldRuns, $loopHeldRuns] = $this->routeMiddleware($ast, $bootstrapParser->routerGroupCalls($ast), $bootstrapParser, $source, fn (): bool => ! $bootstrapParser->includedIntoAnotherScope($filePath));
                 array_push($groupMiddleware, ...$fileGroups[$normalizedPath] ?? []);
+                // A route is covered under the held closures' runs as read before, or with the
+                // closures loop bodies assign read too (see routeMiddleware()), which only
+                // removes findings
+                $heldReadings = $loopHeldRuns === null ? [$heldRuns] : [$heldRuns, $loopHeldRuns];
 
                 // $lines is 0-based; findings report $lineNumber + 1, which is the
                 // 1-based scale the AST ranges use.
@@ -445,14 +449,13 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                         // posting the credentials to its login() method
                         $loginController = 'App\\Http\\Controllers\\Auth\\LoginController';
                         $loginAction = ['class' => $loginController, 'method' => 'login'];
-                        $routeThrottled = $globalThrottled
-                            || $this->middlewareThrottles($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $loginAction, held: $heldRuns[$lineNumber + 1] ?? []);
+                        $routeThrottled = $globalThrottled || $this->throttlesUnderHeldRuns($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $heldReadings, $loginAction);
 
                         if ($routeThrottled) {
                             $coveredControllers[$loginController] = true;
                         }
 
-                        if (! $routeThrottled && ! $this->middlewareThrottles($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $loginAction, [$loginController], $heldRuns[$lineNumber + 1] ?? [])) {
+                        if (! $routeThrottled && ! $this->throttlesUnderHeldRuns($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $heldReadings, $loginAction, [$loginController])) {
                             $issues[] = $this->createIssueWithSnippet(
                                 message: 'Auth::routes() includes login endpoint without explicit rate limiting',
                                 filePath: $filePath,
@@ -490,8 +493,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                         // controllers the route names; one its controller registers on
                         // itself clears only the route.
                         $action = $routeActions[$lineNumber + 1] ?? null;
-                        $routeThrottled = $globalThrottled
-                            || $this->middlewareThrottles($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $action, held: $heldRuns[$lineNumber + 1] ?? []);
+                        $routeThrottled = $globalThrottled || $this->throttlesUnderHeldRuns($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $heldReadings, $action);
 
                         // The action's controller too, which a route written over more lines than
                         // controllersReferencedByRoute() reads names out of its reach
@@ -501,7 +503,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                             }
                         }
 
-                        if (! $routeThrottled && ! $this->middlewareThrottles($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $action, $this->actionClasses($action), $heldRuns[$lineNumber + 1] ?? [])) {
+                        if (! $routeThrottled && ! $this->throttlesUnderHeldRuns($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $heldReadings, $action, $this->actionClasses($action))) {
                             $routeType = $isApiRoute ? 'API authentication' : 'Login';
                             $issues[] = $this->createIssueWithSnippet(
                                 message: sprintf('%s route "%s" lacks rate limiting protection', $routeType, $routeUri),
@@ -600,7 +602,10 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
      * middleware this cannot read, one the router hands a registrar it may have changed,
      * is left out, as no throttle it may carry can be ruled out, and so is one on a variable
      * or the router that shares its line with another route, or whose chain starts at
-     * another class (see chainStartsAtOtherClass()).
+     * another class (see chainStartsAtOtherClass()). The fifth is what the runs of closures
+     * held in variables give the lines whose routes are their own (see heldRunGroups()); the
+     * sixth the same with the closures a loop body assigns and runs read too, or null when
+     * that reads no other.
      *
      * Reads the import table, so trackFileImports() must have seen the route file. Only
      * the group calls in $routerGroups are route groups (see
@@ -611,7 +616,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
      * @param  array<int, true>  $routerGroups
      * @param  string  $source  The file as written, which the AST positions index
      * @param  bool|(\Closure(): bool)  $fileScope  Whether the file's own scope is read for closures held in variables (see BootstrapRouteParser::groupHeldClosures())
-     * @return array{0: array<int, array{middleware: list<string>, excluded: list<string>}>, 1: list<RouteGroup>, 2: array<int, array{class: ?string, method: ?string}>, 3: array<int, list<RouteCall>>, 4: array<int, list<RouteGroup>>}
+     * @return array{0: array<int, array{middleware: list<string>, excluded: list<string>}>, 1: list<RouteGroup>, 2: array<int, array{class: ?string, method: ?string}>, 3: array<int, list<RouteCall>>, 4: array<int, list<RouteGroup>>, 5: array<int, list<RouteGroup>>|null}
      */
     private function routeMiddleware(array $ast, array $routerGroups, BootstrapRouteParser $bootstrapParser, string $source, bool|\Closure $fileScope = true): array
     {
@@ -709,22 +714,13 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         // whatever it applies, keyed by the closure, on each line whose routes are its own (see
         // BootstrapRouteParser::groupHeldClosures() and middlewareThrottles()), so a route reads
         // only the runs that reach its line
-        $held = [];
-        foreach ($bootstrapParser->groupHeldClosures($ast, $routerGroups, $fileScope)['runs'] as $run) {
-            [$middleware, $excluded, $controller] = [[], [], null];
-            foreach ($run['calls'] as $call) {
-                [$callMiddleware, $callExcluded, $callController] = $this->groupCallMiddleware($call, $bootstrapParser);
-                array_push($middleware, ...$callMiddleware);
-                array_push($excluded, ...$callExcluded);
-                $controller = $callController ?? $controller;
-            }
-            foreach ($run['lines'] as $segment) {
-                $entry = [...$segment, 'middleware' => $middleware, 'excluded' => $excluded, 'controller' => $controller, 'registration' => false, 'scope' => '', 'run' => spl_object_id($run['closure'])];
-                for ($line = $segment['start']; $line <= $segment['end']; $line++) {
-                    $held[$line][] = $entry;
-                }
-            }
-        }
+        $held = $this->heldRunGroups($bootstrapParser->groupHeldClosures($ast, $routerGroups, $fileScope)['runs'], $bootstrapParser);
+        // The same with the closures a loop body assigns and runs read too, which the caller
+        // credits a route under as an alternative, so reading them only removes findings; not
+        // read when nothing in the file is (see BootstrapRouteParser::readsLoopHeldClosures())
+        $loopHeld = $bootstrapParser->readsLoopHeldClosures($ast)
+            ? $this->heldRunGroups($bootstrapParser->groupHeldClosures($ast, $routerGroups, $fileScope, loops: true)['runs'], $bootstrapParser)
+            : $held;
 
         // A route on the router or a registrar held in a variable is read only alone on its
         // line, Auth::routes() and Route::controller('...') counted with the verbs: statements
@@ -755,7 +751,36 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
             }
         }
 
-        return [$statements, $groups, $actions, $routes, $held];
+        return [$statements, $groups, $actions, $routes, $held, $loopHeld === $held ? null : $loopHeld];
+    }
+
+    /**
+     * The groups each run of a closure held in a variable gives the lines whose routes are its
+     * own (see BootstrapRouteParser::groupHeldClosures()), by line, each keyed to its closure.
+     *
+     * @param  list<array{closure: Node\Expr\Closure|Node\Expr\ArrowFunction, calls: non-empty-list<Node\Expr\MethodCall|Node\Expr\StaticCall>, lines: list<array{start: int, end: int}>}>  $runs
+     * @return array<int, list<RouteGroup>>
+     */
+    private function heldRunGroups(array $runs, BootstrapRouteParser $bootstrapParser): array
+    {
+        $held = [];
+        foreach ($runs as $run) {
+            [$middleware, $excluded, $controller] = [[], [], null];
+            foreach ($run['calls'] as $call) {
+                [$callMiddleware, $callExcluded, $callController] = $this->groupCallMiddleware($call, $bootstrapParser);
+                array_push($middleware, ...$callMiddleware);
+                array_push($excluded, ...$callExcluded);
+                $controller = $callController ?? $controller;
+            }
+            foreach ($run['lines'] as $segment) {
+                $entry = [...$segment, 'middleware' => $middleware, 'excluded' => $excluded, 'controller' => $controller, 'registration' => false, 'scope' => '', 'run' => spl_object_id($run['closure'])];
+                for ($line = $segment['start']; $line <= $segment['end']; $line++) {
+                    $held[$line][] = $entry;
+                }
+            }
+        }
+
+        return $held;
     }
 
     /**
@@ -1742,6 +1767,28 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         }
 
         return true;
+    }
+
+    /**
+     * Whether the route on this line is covered (see middlewareThrottles()) under any of these
+     * readings of the runs of closures held in variables.
+     *
+     * @param  array<int, array{middleware: list<string>, excluded: list<string>}>  $statementMiddleware
+     * @param  list<RouteGroup>  $groupMiddleware
+     * @param  list<string>  $fileMiddleware
+     * @param  non-empty-list<array<int, list<RouteGroup>>>  $heldReadings
+     * @param  array{class: ?string, method: ?string}|null  $action
+     * @param  array<int, string>|null  $classes
+     */
+    private function throttlesUnderHeldRuns(int $line, array $statementMiddleware, array $groupMiddleware, array $fileMiddleware, array $heldReadings, ?array $action, ?array $classes = null): bool
+    {
+        foreach ($heldReadings as $held) {
+            if ($this->middlewareThrottles($line, $statementMiddleware, $groupMiddleware, $fileMiddleware, $action, $classes, $held[$line] ?? [])) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**

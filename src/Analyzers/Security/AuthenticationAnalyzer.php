@@ -298,6 +298,12 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
      */
     private array $routeVisitors = [];
 
+    /**
+     * The parser every route file is visited with, one per analysis, so what it reads off the
+     * whole project, such as which files a require may run inside another scope, is read once.
+     */
+    private ?BootstrapRouteParser $routeFileParser = null;
+
     public function __construct(
         private AstParser $parser,
         private Config $config
@@ -369,6 +375,7 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         $this->hasMiddlewareMemo = [];
         $this->controllerAuthEntriesMemo = [];
         $this->routeVisitors = [];
+        $this->routeFileParser = null;
         $this->controllerParameterTypes = null;
         $this->nestedRouteFiles = [];
 
@@ -4365,11 +4372,11 @@ class AuthenticationAnalyzer extends AbstractFileAnalyzer
         // closure importing a registrar by value registers its routes with it (see
         // BootstrapRouteParser::__construct()); the walk gives the variables it reads their
         // values, which other analyzers reading the shared tree must not find, so it walks a copy
-        $routeParser = new BootstrapRouteParser($this->getBasePath(), $this->parser, byValueCaptures: true);
+        $routeParser = $this->routeFileParser ??= new BootstrapRouteParser($this->getBasePath(), $this->parser, byValueCaptures: true);
         $routerGroups = [];
         if ($this->registersOffTheFacade($ast)) {
             $ast = (new NodeTraverser(new CloningVisitor))->traverse($ast);
-            $routerGroups = $routeParser->routerGroupCalls($ast);
+            $routerGroups = $routeParser->routerGroupCalls($ast, $file);
         }
         $prefixes = $this->routeFileBasePrefixes[$this->routeFileRelativeKey($file)] ?? ['prefixes' => [''], 'required' => false];
         // The middleware a registration applies is withheld from a file that may exclude auth,

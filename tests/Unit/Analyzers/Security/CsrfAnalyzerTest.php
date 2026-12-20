@@ -11786,4 +11786,156 @@ PHP;
 
         $this->assertSame('/app/*', $results[0]['issues'][0]['metadata']['exception']);
     }
+
+    // ==================== Variables beside a require ====================
+
+    /**
+     * A file a route file requires may write its variables only from where it runs, so a
+     * registrar or a route file path held in a variable is read up to the first require.
+     *
+     * @dataProvider variableBesideARequireProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('variableBesideARequireProvider')]
+    public function test_a_variable_the_required_file_cannot_have_written_yet_is_read(array $files): void
+    {
+        $this->assertPassed($this->analyzeRouteFiles($files));
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function variableBesideARequireProvider(): array
+    {
+        $extra = "<?php\n\nRoute::get('/extra', [ExtraController::class, 'index']);\n";
+        $group = "\$section = Route::middleware('web');\n\$section->group(function () {\n    Route::post('/settings', [SettingsController::class, 'update']);\n});\n";
+        $load = "\$file = base_path('routes/members.php');\nRoute::middleware('web')->group(\$file);\n";
+        $members = "<?php\n\nRoute::post('/profile', [ProfileController::class, 'update']);\n";
+        $web = fn (string $body): array => [
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n{$body}",
+            'routes/auth.php' => "<?php\n\nRoute::get('/sign-in', [SessionController::class, 'create']);\n",
+            'routes/members.php' => $members,
+        ];
+
+        return [
+            'registrar variable, require after its group' => [['routes/admin.php' => "<?php\n\n{$group}\nrequire __DIR__.'/extra.php';\n", 'routes/extra.php' => $extra]],
+            'api registrar variable, require after its group' => [['routes/admin.php' => "<?php\n\n".str_replace("'web'", "'api'", $group)."\nrequire __DIR__.'/extra.php';\n", 'routes/extra.php' => $extra]],
+            'registrar variable, require in a branch after its group' => [['routes/admin.php' => "<?php\n\n{$group}\nif (app()->isLocal()) {\n    require __DIR__.'/extra.php';\n}\n", 'routes/extra.php' => $extra]],
+            'path variable, require after its group' => [$web("{$load}\nrequire __DIR__.'/auth.php';\n")],
+        ];
+    }
+
+    /**
+     * From a require on, no variable of the scope is read, as the required file may have
+     * written it, nor anything a loop running the require reaches, and a route, a closure or a
+     * captured registrar the file may change or run again is not read at all.
+     *
+     * @dataProvider variableARequireMayHaveWrittenProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('variableARequireMayHaveWrittenProvider')]
+    public function test_a_variable_the_required_file_may_have_written_is_not_read(array $files): void
+    {
+        $result = $this->analyzeRouteFiles($files);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('no "web" middleware detected', $result);
+    }
+
+    /**
+     * @return array<string, array{array<string, string>}>
+     */
+    public static function variableARequireMayHaveWrittenProvider(): array
+    {
+        $extra = "<?php\n\nRoute::get('/extra', [ExtraController::class, 'index']);\n";
+        $closure = "function () {\n    Route::post('/settings', [SettingsController::class, 'update']);\n}";
+        $head = "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n";
+        $members = "<?php\n\nRoute::post('/profile', [ProfileController::class, 'update']);\n";
+
+        return [
+            'registrar variable without web' => [['routes/admin.php' => "<?php\n\n\$section = Route::middleware('auth');\n\$section->group({$closure});\n\nrequire __DIR__.'/extra.php';\n", 'routes/extra.php' => $extra]],
+            'registrar variable grouped past a require' => [['routes/admin.php' => "<?php\n\n\$section = Route::middleware('web');\nrequire __DIR__.'/extra.php';\n\$section->group({$closure});\n", 'routes/extra.php' => "<?php\n\n\$section = Route::prefix('extra');\n"]],
+            'registrar variable in a loop running a require' => [['routes/admin.php' => "<?php\n\nforeach (['a', 'b'] as \$name) {\n    \$section = Route::middleware('web');\n    \$section->group({$closure});\n    require __DIR__.'/extra.php';\n}\n", 'routes/extra.php' => $extra]],
+            'registrar variable grouped in a loop running a require' => [['routes/admin.php' => "<?php\n\n\$section = Route::middleware('web');\nforeach (['a', 'b'] as \$name) {\n    \$section->group({$closure});\n    require __DIR__.'/extra.php';\n}\n", 'routes/extra.php' => "<?php\n\n\$section = Route::prefix('extra');\n"]],
+            'registrar grouped in a do-while running a require in its condition' => [['routes/admin.php' => "{$head}\$section = Route::middleware('web');\n\$i = 0;\ndo {\n    \$section->group({$closure});\n} while ((require __DIR__.'/extra.php') && ++\$i < 2);\n", 'routes/extra.php' => "<?php\n\n\$section = Route::prefix('extra');\n\nreturn true;\n"]],
+            'registrar grouped past a require in an argument of its chain' => [['routes/admin.php' => "{$head}\$section = Route::middleware('web');\n\$section->prefix(require __DIR__.'/extra.php')->group({$closure});\n", 'routes/extra.php' => "<?php\n\n\$section->withoutMiddleware('web');\n\nreturn 'admin';\n"]],
+            'registrar an arrow function captures, run past a require' => [['routes/admin.php' => "{$head}\$section = Route::middleware('web');\n\$run = fn () => \$section->group({$closure});\nrequire __DIR__.'/extra.php';\n\$run();\n", 'routes/extra.php' => "<?php\n\n\$section->withoutMiddleware('web');\n"]],
+            'registrar a by-reference closure from a required file rebinds' => [['routes/admin.php' => "{$head}require __DIR__.'/extra.php';\n\$section = Route::middleware('web');\n\$reset();\n\$section->group({$closure});\n", 'routes/extra.php' => "<?php\n\n\$reset = function () use (&\$section) { \$section = Route::prefix('extra'); };\n"]],
+            'registrar a reference from a required file rebinds' => [['routes/admin.php' => "{$head}require __DIR__.'/extra.php';\n\$section = Route::middleware('web');\n\$other = Route::prefix('extra');\n\$section->group({$closure});\n", 'routes/extra.php' => "<?php\n\n\$section = &\$other;\n"]],
+            'registrar a reference from a file a required file requires rebinds' => [['routes/admin.php' => "{$head}require __DIR__.'/extra.php';\n\$section = Route::middleware('web');\n\$other = Route::prefix('extra');\n\$section->group({$closure});\n", 'routes/extra.php' => "<?php\n\nrequire __DIR__.'/aliases.php';\n", 'routes/aliases.php' => "<?php\n\n\$section = &\$other;\n"]],
+            'registrar assigned after a require of a file that cannot be read' => [['routes/admin.php' => "{$head}require \$base.'/extra.php';\n\$section = Route::middleware('web');\n\$section->group({$closure});\n", 'routes/extra.php' => $extra]],
+            'registrar off a callback router a required file may rebind' => [['routes/admin.php' => "{$head}Route::prefix('admin')->group(function (\$r) {\n    require __DIR__.'/extra.php';\n    \$section = \$r->middleware('web');\n    \$section->group({$closure});\n});\n", 'routes/extra.php' => "<?php\n\n\$r = app('ledger.registry');\n"]],
+            'registrar a by-reference parameter from a required file rebinds' => [['routes/admin.php' => "{$head}require __DIR__.'/extra.php';\n\$section = Route::middleware('web');\n\$holder->next();\n\$section->group({$closure});\n", 'routes/extra.php' => "<?php\n\nfunction holdSlot(&\$slot) { yield 1; \$slot = \\Illuminate\\Support\\Facades\\Route::prefix('extra'); yield 2; }\n\$holder = holdSlot(\$section);\n\$holder->current();\n"]],
+            'registrar a reference from the file including it rebinds' => [['routes/console.php' => "{$head}\$panel = &\$spare;\nrequire __DIR__.'/admin.php';\n", 'routes/admin.php' => "{$head}\$panel = Route::middleware('web');\n\$spare = Route::prefix('open');\n\$panel->group({$closure});\n\nrequire __DIR__.'/extra.php';\n", 'routes/extra.php' => $extra]],
+            'path variable without web' => [['routes/portal.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$file = base_path('routes/members.php');\nRoute::middleware('auth')->group(\$file);\n\nrequire __DIR__.'/extra.php';\n", 'routes/extra.php' => $extra, 'routes/members.php' => $members]],
+            'path variable grouped past a require' => [['routes/portal.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$file = base_path('routes/members.php');\nrequire __DIR__.'/extra.php';\nRoute::middleware('web')->group(\$file);\n", 'routes/extra.php' => "<?php\n\n\$file = base_path('routes/extra.php');\n", 'routes/members.php' => $members]],
+        ];
+    }
+
+    public function test_a_registrar_assigned_after_a_require_in_a_symlinked_route_file_is_not_read(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'shared/admin.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nrequire __DIR__.'/extra.php';\n\$section = Route::middleware('web');\n\$open = Route::prefix('open');\n\$section->group(function () {\n    Route::post('/settings', [SettingsController::class, 'update']);\n});\n",
+            'shared/extra.php' => "<?php\n\n\$section = &\$open;\n",
+            'routes/extra.php' => "<?php\n\n\$unused = 1;\n",
+        ]);
+        if (! @symlink($tempDir.'/shared/admin.php', $tempDir.'/routes/admin.php')) {
+            $this->markTestSkipped('symlinks are not available');
+        }
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['routes']);
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('no "web" middleware detected', $result);
+    }
+
+    /**
+     * Whether another file may include a route file is read off every file under routes/, so
+     * an entry there that cannot be read counts as one that may, and fails no analysis.
+     *
+     * @dataProvider unreadableRoutesEntryProvider
+     */
+    #[DataProvider('unreadableRoutesEntryProvider')]
+    public function test_an_unreadable_entry_under_routes_beside_a_require_still_reports(string $entry): void
+    {
+        if (function_exists('posix_getuid') && posix_getuid() === 0) {
+            $this->markTestSkipped('root reads a file whatever its mode');
+        }
+
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('/', fn () => view('welcome'));\n\nRoute::middleware('auth')->group(function () {\n    Route::get('/profile', [ProfileController::class, 'edit']);\n});\n\nrequire __DIR__.'/auth.php';\n",
+            'routes/auth.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('/sign-in', [SessionController::class, 'create']);\n",
+            'routes/admin.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/settings', [SettingsController::class, 'update']);\n",
+            'routes/archive/notes.php' => "<?php\n",
+        ]);
+        chmod($tempDir.'/'.$entry, 0000);
+
+        try {
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($tempDir);
+            $analyzer->setPaths(['routes/web.php', 'routes/auth.php', 'routes/admin.php']);
+            $result = $analyzer->analyze();
+        } finally {
+            chmod($tempDir.'/'.$entry, 0755);
+        }
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('no "web" middleware detected', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unreadableRoutesEntryProvider(): array
+    {
+        return [
+            'a file' => ['routes/archive/notes.php'],
+            'a folder' => ['routes/archive'],
+        ];
+    }
 }

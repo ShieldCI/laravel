@@ -432,7 +432,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                 // Middleware each route statement and each route group applies and
                 // excludes, so a throttling middleware covers the routes it reaches, and
                 // the routes the file registers.
-                [$statementMiddleware, $groupMiddleware, $routeActions, $routeCalls, $heldRuns, $loopHeldRuns] = $this->routeMiddleware($ast, $bootstrapParser->routerGroupCalls($ast), $bootstrapParser, $source, fn (): bool => ! $bootstrapParser->includedIntoAnotherScope($filePath));
+                [$statementMiddleware, $groupMiddleware, $routeActions, $routeCalls, $heldRuns, $loopHeldRuns] = $this->routeMiddleware($ast, $bootstrapParser->routerGroupCalls($ast, $filePath), $bootstrapParser, $source, fn (): bool => ! $bootstrapParser->includedIntoAnotherScope($filePath));
                 array_push($groupMiddleware, ...$fileGroups[$normalizedPath] ?? []);
                 // A route is covered under the held closures' runs as read before, or with the
                 // closures loop bodies assign read too (see routeMiddleware()), which only

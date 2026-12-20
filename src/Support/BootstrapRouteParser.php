@@ -20,6 +20,7 @@ use PhpParser\ParserFactory;
 use PhpParser\PrettyPrinter\Standard;
 use ShieldCI\AnalyzersCore\Contracts\ParserInterface;
 use ShieldCI\Concerns\ResolvesClassNames;
+use UnexpectedValueException;
 
 /**
  * Detects route files covered by web or API middleware through external registration.
@@ -90,6 +91,12 @@ class BootstrapRouteParser
      * its name, where a variable is assigned a chain on it, so groupChain() reads the chain.
      */
     private const HELD_ROUTER = 'shieldci.heldRouter';
+
+    /**
+     * The node attribute {@see self::runsInclude()} caches whether a node requires or includes
+     * a file outside the functions in it but arrow functions.
+     */
+    private const RUNS_INCLUDE = 'shieldci.runsInclude';
 
     /**
      * What a walk knows a variable holds (see {@see self::routerHold()}): the router itself,
@@ -1351,13 +1358,14 @@ class BootstrapRouteParser
      * tree can tell a route group from a group() on another object.
      *
      * @param  array<Node>  $ast
+     * @param  ?string  $file  The file the tree is read from (see {@see self::routerGroupRoutes()})
      * @return array<int, true>
      *
      * @internal An implementation detail of login-throttling, outside this package's backward-compatibility promise.
      */
-    public function routerGroupCalls(array $ast): array
+    public function routerGroupCalls(array $ast, ?string $file = null): array
     {
-        return array_fill_keys(array_keys($this->routerGroupRoutes($ast)), true);
+        return array_fill_keys(array_keys($this->routerGroupRoutes($ast, $file)), true);
     }
 
     /**
@@ -1366,11 +1374,12 @@ class BootstrapRouteParser
      * paths read as those paths (see {@see self::assignedPaths()}).
      *
      * @param  array<Node>  $ast
+     * @param  ?string  $file  The file the tree is read from, whose variables are read up to a require only when no other scope may include it (see {@see self::pathBindings()}); unknown, they are not read past one
      * @return array<int, list<Node\Expr>>
      *
      * @internal An implementation detail of csrf-protection and of this class itself, outside this package's backward-compatibility promise.
      */
-    public function routerGroupRoutes(array $ast): array
+    public function routerGroupRoutes(array $ast, ?string $file = null): array
     {
         $walk = ['loads' => [], 'routesFrom' => [], 'closures' => [], 'groups' => [], 'stacks' => [], 'held' => [], 'unfollowed' => [], 'excluding' => [], 'bindings' => [], 'unread' => false];
         $routers = [];
@@ -1378,7 +1387,8 @@ class BootstrapRouteParser
         $values = [];
         $ast = $this->resolveNamesForMatching($ast);
         // A tree handed in is a route file's (see isRouteFile())
-        $walk['bindings'] = $this->pathBindings($this->scopeStatements($ast), [], false)['bindings'];
+        $alone = $file !== null ? fn (): bool => ! $this->includedIntoAnotherScope($file) : false;
+        $walk['bindings'] = $this->pathBindings($this->scopeStatements($ast), [], false, alone: $alone)['bindings'];
         foreach ($ast as $node) {
             $this->walkRouteNode($node, [], $routers, $paths, $values, null, $walk);
         }
@@ -1826,10 +1836,11 @@ class BootstrapRouteParser
      * Whether a file may run inside another file's scope, sharing its variables: a require or
      * include in a route file, bootstrap/app.php or any file under app/ resolves to it, or one
      * there names a file this cannot read, or a file there that names require or include does
-     * not parse. A route file Laravel loads itself, through a group given its path, withRouting()
-     * or loadRoutesFrom(), runs in a method of its own. The files are read once, only those whose
-     * text names require or include, and with a parser of their own, so a file the analysis does
-     * not read leaves no parse failure in the shared log.
+     * not parse, or a file or a folder there cannot be read. A route file Laravel loads itself,
+     * through a group given its path, withRouting() or loadRoutesFrom(), runs in a method of its
+     * own. The files are read once per instance, only those whose text names require or
+     * include, and with a parser of their own, so a file the analysis does not read leaves no
+     * parse failure in the shared log.
      *
      * @internal An implementation detail of login-throttling and of this class itself, outside this package's backward-compatibility promise.
      */
@@ -1839,8 +1850,21 @@ class BootstrapRouteParser
             $targets = [];
             $unread = false;
             $parser = (new ParserFactory)->createForNewestSupportedVersion();
-            $files = [...$this->phpFilesUnder('routes'), $this->basePath.'/bootstrap/app.php', ...$this->phpFilesUnder('app')];
+            $files = [$this->basePath.'/bootstrap/app.php'];
+            foreach (['routes', 'app'] as $folder) {
+                try {
+                    array_push($files, ...$this->phpFilesUnder($folder));
+                } catch (UnexpectedValueException) {
+                    // A folder it cannot open may hold a file that includes any of them
+                    $unread = true;
+                }
+            }
             foreach ($files as $file) {
+                if (is_file($file) && ! is_readable($file)) {
+                    $unread = true;
+
+                    continue;
+                }
                 $code = is_file($file) ? file_get_contents($file) : false;
                 if ($code === false || preg_match('/\b(?:require|include)(?:_once)?\b/i', $code) !== 1) {
                     continue;
@@ -1903,7 +1927,7 @@ class BootstrapRouteParser
                 $ast = $this->resolveNamesForMatching($this->parser->parseFile($path));
                 $this->annotateComputedPaths($ast);
                 $globals = ! $this->isRouteFile($path);
-                $walk['bindings'] = $globals && $this->touchesGlobals($ast) ? [] : $this->pathBindings($this->scopeStatements($ast), [], $globals, true)['bindings'];
+                $walk['bindings'] = $globals && $this->touchesGlobals($ast) ? [] : $this->pathBindings($this->scopeStatements($ast), [], $globals, true, alone: fn (): bool => ! $this->includedIntoAnotherScope($path))['bindings'];
                 foreach ($ast as $node) {
                     $this->walkRouteNode($node, [], $routers, $paths, $values, dirname($path), $walk);
                 }
@@ -1928,7 +1952,8 @@ class BootstrapRouteParser
      * only through the assignments {@see self::pathBindings()} finds: a group given one
      * loads the paths last assigned to it before the call. Each variable those assignments
      * set is read the same way, and a read of it is given the value as its
-     * {@see self::HELD_VALUE} attribute.
+     * {@see self::HELD_VALUE} attribute. None of them is known from a statement that requires
+     * or includes a file on (see {@see self::pathBindings()}).
      *
      * @param  list<MethodCall|StaticCall>  $groups  The group calls enclosing $node, outermost first
      * @param  array<string, RouterHold>  $routers  Variables that hold the router in this function scope (see {@see self::routerHold()}), null for one the scope assigned something else, which isset() skips as it skips an absent one
@@ -1991,13 +2016,18 @@ class BootstrapRouteParser
         }
 
         // A file it requires or includes may write any variable of the scope, so none is
-        // known to hold the router past it, as pathBindings() reads none
-        if ($node instanceof Include_) {
+        // known to hold the router past it, nor a value or route paths, as pathBindings() reads
+        // none from there; from the start of the statement running it, as what the statement
+        // reads before it, such as the receiver of a call it is an argument of, or a loop body
+        // the next iteration runs after it, may run after it
+        if ($node instanceof Include_ || ($node instanceof Node\Stmt && ! $node instanceof Node\Stmt\Namespace_ && $this->runsInclude([$node]))) {
             foreach ($routers as $name => $hold) {
                 if ($hold !== null) {
                     $routers[$name] = self::HOLDS_NAME;
                 }
             }
+            $paths = [];
+            $values = [];
         }
 
         if ($node instanceof Include_ && $dir !== null) {
@@ -2348,10 +2378,20 @@ class BootstrapRouteParser
      * an arrow function or a branch, or the reference a nested closure imports, leaves the
      * variable unread. So does the whole scope when it can write variables it does not name:
      * through extract(), parse_str() with one argument, eval(), a variable variable,
-     * \$GLOBALS, goto, a file it requires or includes, any reference (a by-reference foreach
-     * value, array item or destructuring, `=&`, or a closure importing by reference), or a
-     * function declared in it that reads a global. Each node is read once by its own scope,
-     * and a declared function's body once more for its global statements.
+     * \$GLOBALS, goto, any reference (a by-reference foreach value, array item or
+     * destructuring, `=&`, or a closure importing by reference), or a function declared in it
+     * that reads a global. Each node is read once by its own scope, and a declared function's
+     * body once more for its global statements.
+     *
+     * A file the scope requires or includes may write any of its variables too, from where it
+     * runs, so no assignment from the first statement running one on is read, nor one in a loop
+     * running one, and the walk reads no variable from there (see {@see self::walkRouteNode()}).
+     * The file may also read any of them, so one holding a route or a closure there, or one a
+     * closure or an arrow function made before it reads, is not read at all, as the file may
+     * change the route or the registrar, or run the closure's routes elsewhere. A file's own
+     * scope whose variables are globals, such as bootstrap/app.php's, is not read at all when
+     * it requires or includes a file, nor is that of a file another scope may include, as a
+     * reference that scope made may then reach a variable from the file's own require on.
      *
      * A `$var->middleware(...);` statement, a chain of calls that only set registrar
      * attributes (see {@see self::REGISTRAR_ATTRIBUTES}), is read as `$var = $var->...;`, as
@@ -2373,10 +2413,15 @@ class BootstrapRouteParser
      * @param  bool  $fileScope  Whether the scope is a file's own, whose variables \$GLOBALS anywhere in it may reach
      * @param  array<string, mixed>  $routers  Variables that hold the router or a registrar on entry, such as a group callback's router (see {@see self::functionRouters()})
      * @param  bool  $unread  Whether the scope is in a group on a registrar variable that is not read
+     * @param  bool|(Closure(): bool)  $alone  Whether no other scope may run the scope's file, sharing its variables (see {@see self::includedIntoAnotherScope()}), as a function's own scope never does; asked only when the scope requires a file
      * @return array{bindings: array<int, string>, untracked: array<string, true>, disabled: bool}
      */
-    private function pathBindings(array $statements, array $references = [], bool $globals = true, bool $fileScope = false, array $routers = [], bool $unread = false): array
+    private function pathBindings(array $statements, array $references = [], bool $globals = true, bool $fileScope = false, array $routers = [], bool $unread = false, bool|Closure $alone = true): array
     {
+        $requires = $this->runsInclude($statements);
+        if ($requires && (($globals && $fileScope) || ! (is_bool($alone) ? $alone : $alone()))) {
+            return ['bindings' => [], 'untracked' => [], 'disabled' => true];
+        }
         $entry = $routers;
         // The variables holding the router or a registrar so far, in statement order, so a
         // route or registrar made off one is read as one (see registrarChain())
@@ -2402,7 +2447,24 @@ class BootstrapRouteParser
         $loopBound = [];
         // Each closure or arrow function a loop body assigns a variable (see markLoopHeldClosures())
         $loopClosures = [];
+        // Variables holding a closure, those a closure or an arrow function so far reads, and
+        // the assignments from the first statement running a required file on, by
+        // spl_object_id() of their statement
+        $holdsClosure = [];
+        $captured = [];
+        $required = false;
+        $late = [];
         foreach ($this->loopBodyStatements($statements) as [$statement, $body, $loops]) {
+            if ($requires && ! $required) {
+                $captured += $this->capturedVariables($statement);
+                if ($this->runsInclude([$statement])) {
+                    $required = true;
+                    $conflicted += array_filter($holdsRoute) + array_filter($holdsClosure) + $captured;
+                }
+            }
+            if ($required) {
+                $late[spl_object_id($statement)] = true;
+            }
             foreach (array_intersect_key($loopBound, $loopBound !== [] ? $this->namedVariables($statement) : []) as $name => $loop) {
                 if (in_array($loop, $loops, true)) {
                     continue;
@@ -2428,6 +2490,7 @@ class BootstrapRouteParser
                 $assignedIn[$name][$body] = true;
                 $holdsRegistrar[$name] = $this->registrarChain($value, $known);
                 $holdsRoute[$name] = $this->routeChain($value);
+                $holdsClosure[$name] = false;
                 unset($exited[$name]);
                 if ($body !== 0) {
                     // A route made in a loop body holds no router a later statement makes routes off
@@ -2458,6 +2521,7 @@ class BootstrapRouteParser
                 $direct[spl_object_id($statement->expr)] = true;
                 $holdsRegistrar[$name] = false;
                 $holdsRoute[$name] = false;
+                $holdsClosure[$name] = $statement->expr->expr instanceof Node\Expr\Closure || $statement->expr->expr instanceof Node\Expr\ArrowFunction;
                 unset($exited[$name]);
                 if ($body === 0) {
                     unset($known[$name]);
@@ -2515,7 +2579,7 @@ class BootstrapRouteParser
             $untracked += $this->aliasedVariables($statements, $routers, $globals && $fileScope, $candidates, $callbackRouters);
         }
 
-        return ['bindings' => array_diff($candidates, array_keys($untracked)), 'untracked' => $untracked, 'disabled' => false];
+        return ['bindings' => array_diff_key(array_diff($candidates, array_keys($untracked)), $late), 'untracked' => $untracked, 'disabled' => false];
     }
 
     /**
@@ -2618,6 +2682,79 @@ class BootstrapRouteParser
     {
         return $statement instanceof Node\Stmt\Foreach_ || $statement instanceof Node\Stmt\For_
             || $statement instanceof Node\Stmt\While_ || $statement instanceof Node\Stmt\Do_;
+    }
+
+    /**
+     * Whether some nodes require or include a file outside the functions in them but arrow
+     * functions, whose variables the file may read and write. Each node's answer is kept as its
+     * {@see self::RUNS_INCLUDE} attribute, so a tree is read once however deep it nests.
+     *
+     * @param  array<Node>  $nodes
+     */
+    private function runsInclude(array $nodes): bool
+    {
+        foreach ($nodes as $root) {
+            $pending = [[$root, false]];
+            while ($pending !== []) {
+                [$node, $read] = array_pop($pending);
+                if (is_bool($node->getAttribute(self::RUNS_INCLUDE))) {
+                    continue;
+                }
+                $children = $node instanceof Node\FunctionLike && ! $node instanceof Node\Expr\ArrowFunction ? [] : $this->childNodes($node);
+                if (! $read) {
+                    $pending[] = [$node, true];
+                    foreach ($children as $child) {
+                        $pending[] = [$child, false];
+                    }
+
+                    continue;
+                }
+                $runs = $node instanceof Include_;
+                foreach ($children as $child) {
+                    $runs = $runs || $child->getAttribute(self::RUNS_INCLUDE) === true;
+                }
+                $node->setAttribute(self::RUNS_INCLUDE, $runs);
+            }
+            if ($root->getAttribute(self::RUNS_INCLUDE) === true) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * The variables of the scope the closures and arrow functions in a statement read: those
+     * a closure imports, and every variable an arrow function names.
+     *
+     * @return array<string, true>
+     */
+    private function capturedVariables(Node $statement): array
+    {
+        $captured = [];
+        $pending = [[$statement, false]];
+        while ($pending !== []) {
+            [$node, $arrow] = array_pop($pending);
+            if ($node instanceof Node\Expr\Closure) {
+                foreach ($node->uses as $use) {
+                    if (is_string($use->var->name)) {
+                        $captured[$use->var->name] = true;
+                    }
+                }
+
+                continue;
+            }
+            if ($arrow && $node instanceof Node\Expr\Variable && is_string($node->name)) {
+                $captured[$node->name] = true;
+            }
+            if (! $node instanceof Node\FunctionLike || $node instanceof Node\Expr\ArrowFunction) {
+                foreach ($this->childNodes($node) as $child) {
+                    $pending[] = [$child, $arrow || $node instanceof Node\Expr\ArrowFunction];
+                }
+            }
+        }
+
+        return $captured;
     }
 
     /**
@@ -3298,7 +3435,7 @@ class BootstrapRouteParser
         $pending = $statements;
         while ($pending !== []) {
             $node = array_pop($pending);
-            if ($node instanceof Node\Stmt\Goto_ || $node instanceof Node\Stmt\Label || $node instanceof Include_
+            if ($node instanceof Node\Stmt\Goto_ || $node instanceof Node\Stmt\Label
                 || $node instanceof Node\Expr\Eval_ || $node instanceof Node\Expr\AssignRef
                 || ($node instanceof Node\Stmt\Foreach_ && $node->byRef)
                 || ($node instanceof Node\Expr\ArrayItem && $node->byRef)

@@ -15757,6 +15757,7 @@ PHP,
             'assigned after a require whose by-reference parameter outlives it' => ["{$head}{$require}\$members = Route::middleware('auth');\n\$holder->next();\n{$group}", "<?php\n\nfunction holdSlot(&\$slot) { yield 1; \$slot = \\Illuminate\\Support\\Facades\\Route::prefix('extra'); yield 2; }\n\$holder = holdSlot(\$members);\n\$holder->current();\n", true],
             'assigned after a require that leaves a reference' => ["{$head}{$require}\$members = Route::middleware('auth');\n\$open = Route::middleware('verified');\n{$group}", "<?php\n\n\$members = &\$open;\n", true],
             'grouped past the require' => ["{$head}\$members = Route::middleware('auth');\n{$require}{$group}", "<?php\n\n\$members = Route::middleware('verified');\n", true],
+            'imported by a closure that runs after the require strips it' => ["{$head}\$members = Route::middleware('auth');\napp()->booted(function () use (\$members) {\n    {$group}});\n{$require}", "<?php\n\n\$members->withoutMiddleware('auth');\n", true],
         ];
     }
 }

@@ -2213,6 +2213,124 @@ PHP;
         $this->assertSame('**', $result->getIssues()[0]->metadata['exception']);
     }
 
+    public function test_reports_duplicate_every_route_except_entries_once(): void
+    {
+        $result = $this->analyzeCsrfMiddlewareExcept("['*', '/*']");
+
+        $this->assertFailed($result);
+        $this->assertCount(1, $result->getIssues());
+        $issue = $result->getIssues()[0];
+        $this->assertSame('All routes excluded from CSRF protection with wildcard', $issue->message);
+        $this->assertEquals(Severity::Critical, $issue->severity);
+        $this->assertSame('*', $issue->metadata['exception']);
+    }
+
+    public function test_reports_several_every_route_except_entries_once_naming_the_first(): void
+    {
+        $result = $this->analyzeCsrfMiddlewareExcept("['/*', '**', '*/*']");
+
+        $this->assertFailed($result);
+        $this->assertCount(1, $result->getIssues());
+        $issue = $result->getIssues()[0];
+        $this->assertSame('All routes excluded from CSRF protection with wildcard', $issue->message);
+        $this->assertEquals(Severity::Critical, $issue->severity);
+        $this->assertSame('/*', $issue->metadata['exception']);
+    }
+
+    public function test_every_route_except_entry_still_grades_broad_patterns_beside_it(): void
+    {
+        $result = $this->analyzeCsrfMiddlewareExcept("['*', 'reports/*']");
+
+        $this->assertFailed($result);
+        $issues = $result->getIssues();
+        $this->assertSame([
+            'All routes excluded from CSRF protection with wildcard',
+            'Broad CSRF exception pattern: reports/*',
+        ], array_map(fn ($issue) => $issue->message, $issues));
+        $this->assertEquals(Severity::Critical, $issues[0]->severity);
+        $this->assertSame('*', $issues[0]->metadata['exception']);
+        $this->assertEquals(Severity::High, $issues[1]->severity);
+        $this->assertSame('reports/*', $issues[1]->metadata['exception']);
+    }
+
+    public function test_reports_duplicate_broad_except_entries_once(): void
+    {
+        $result = $this->analyzeCsrfMiddlewareExcept("['admin/*', 'admin/*']");
+
+        $this->assertCount(1, $result->getIssues());
+        $this->assertSame('Broad CSRF exception pattern: admin/*', $result->getIssues()[0]->message);
+    }
+
+    public function test_bootstrap_reports_duplicate_broad_except_entries_once(): void
+    {
+        $result = $this->analyzeBootstrapMiddleware(
+            "\$middleware->validateCsrfTokens(except: ['admin/*', 'admin/*']);"
+        );
+
+        $this->assertCount(1, $result->getIssues());
+        $this->assertSame('Broad CSRF exception pattern in bootstrap/app.php: admin/*', $result->getIssues()[0]->message);
+    }
+
+    public function test_reads_except_inherited_from_a_parent_class_in_the_middleware_file(): void
+    {
+        $this->assertEveryRouteExceptFiresFor(<<<'PHP'
+<?php
+
+namespace App\Http\Middleware;
+
+use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken as Middleware;
+
+abstract class BaseCsrf extends Middleware
+{
+    protected $except = ['*'];
+}
+
+class VerifyCsrfToken extends BaseCsrf
+{
+}
+PHP);
+    }
+
+    public function test_reads_except_from_a_trait_in_the_middleware_file(): void
+    {
+        $this->assertEveryRouteExceptFiresFor(<<<'PHP'
+<?php
+
+namespace App\Http\Middleware;
+
+use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken as Middleware;
+
+trait ExcludesEverything
+{
+    protected $except = ['*'];
+}
+
+class VerifyCsrfToken extends Middleware
+{
+    use ExcludesEverything;
+}
+PHP);
+    }
+
+    private function assertEveryRouteExceptFiresFor(string $middleware): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'app/Http/Middleware/VerifyCsrfToken.php' => $middleware,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertCount(1, $result->getIssues());
+        $this->assertSame('All routes excluded from CSRF protection with wildcard', $result->getIssues()[0]->message);
+        $this->assertEquals(Severity::Critical, $result->getIssues()[0]->severity);
+        $this->assertSame(9, $result->getIssues()[0]->location?->line);
+    }
+
     /**
      * @dataProvider exceptPatternsNotMatchingEveryRouteProvider
      */

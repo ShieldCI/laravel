@@ -1861,28 +1861,33 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
                 }
 
                 $line = $item->getStartLine();
+                $exceptions = [];
 
                 foreach ($item->default->items as $entry) {
-                    if (! $entry instanceof ArrayItem || ! $entry->value instanceof String_) {
-                        continue;
+                    if ($entry instanceof ArrayItem && $entry->value instanceof String_) {
+                        $exceptions[] = $entry->value->value;
                     }
+                }
 
-                    $exception = $entry->value->value;
+                $wildcards = array_values(array_filter($exceptions, fn (string $exception): bool => $this->excludesEveryRoute($exception)));
 
-                    if ($this->excludesEveryRoute($exception)) {
-                        $issues[] = $this->createIssueWithSnippet(
-                            message: 'All routes excluded from CSRF protection with wildcard',
-                            filePath: $middlewarePath,
-                            lineNumber: $line,
-                            severity: Severity::Critical,
-                            recommendation: 'Remove wildcard CSRF exceptions and specify exact routes that need exclusion',
-                            metadata: [
-                                'exception' => $exception,
-                                'file' => basename($middlewarePath),
-                                'line' => $line,
-                            ]
-                        );
-                    } elseif (str_contains($exception, '*') && $this->isBroadCsrfException($exception)) {
+                if ($wildcards !== []) {
+                    $issues[] = $this->createIssueWithSnippet(
+                        message: 'All routes excluded from CSRF protection with wildcard',
+                        filePath: $middlewarePath,
+                        lineNumber: $line,
+                        severity: Severity::Critical,
+                        recommendation: 'Remove wildcard CSRF exceptions and specify exact routes that need exclusion',
+                        metadata: [
+                            'exception' => $wildcards[0],
+                            'file' => basename($middlewarePath),
+                            'line' => $line,
+                        ]
+                    );
+                }
+
+                foreach (array_unique(array_diff($exceptions, $wildcards)) as $exception) {
+                    if (str_contains($exception, '*') && $this->isBroadCsrfException($exception)) {
                         $issues[] = $this->createIssueWithSnippet(
                             message: sprintf('Broad CSRF exception pattern: %s', $exception),
                             filePath: $middlewarePath,
@@ -3220,7 +3225,7 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
                 );
             }
 
-            foreach (array_diff($exceptions, $wildcards) as $exception) {
+            foreach (array_unique(array_diff($exceptions, $wildcards)) as $exception) {
                 if (str_contains($exception, '*') && $this->isBroadCsrfException($exception)) {
                     $issues[] = $this->createIssueWithSnippet(
                         message: sprintf('Broad CSRF exception pattern in bootstrap/app.php: %s', $exception),

@@ -4244,7 +4244,7 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
 
         // The routes each router group() call loads, with a variable holding route paths read
         // as those paths
-        $resolved = $routeParser->routerGroupRoutes($ast);
+        $resolved = $routeParser->routerGroupRoutes($ast, $file);
 
         // A closure handed to a group through a variable is walked before the group call that
         // makes its first parameter the router, so the walk runs again knowing every such

@@ -9733,4 +9733,102 @@ PHP]));
 
         $this->assertPassed($result);
     }
+
+    /**
+     * A file a route file requires may write its variables only from where it runs, so a
+     * throttled registrar held in a variable is read up to the first require, while from there
+     * on no variable is read, and a route or a closure the file may change or run again is not
+     * read at all.
+     *
+     * @dataProvider throttledVariableBesideARequireProvider
+     */
+    #[DataProvider('throttledVariableBesideARequireProvider')]
+    public function test_a_throttled_variable_beside_a_require_is_read_up_to_the_require(string $routes, string $required, bool $reported): void
+    {
+        $result = $this->analyzeRoutesOnly(['routes/web.php' => $routes, 'routes/extra.php' => $required]);
+
+        if ($reported) {
+            $this->assertSame(['Login route "/session/login" lacks rate limiting protection'], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    public function test_a_throttled_variable_a_reference_from_the_including_file_rebinds_is_not_read(): void
+    {
+        $result = $this->analyzeRoutesOnly([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$gate = &\$spare;\nrequire __DIR__.'/sessions.php';\n",
+            'routes/sessions.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$gate = Route::middleware('throttle:5,1');\n\$spare = Route::middleware('verified');\n\$gate->group(function () {\n    Route::post('/session/login', [SessionController::class, 'store']);\n});\n\nrequire __DIR__.'/extra.php';\n",
+            'routes/extra.php' => "<?php\n\nRoute::get('/welcome', [PageController::class, 'show']);\n",
+        ]);
+
+        $this->assertSame(['Login route "/session/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function throttledVariableBesideARequireProvider(): array
+    {
+        $head = "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n";
+        $page = "<?php\n\nRoute::get('/welcome', [PageController::class, 'show']);\n";
+        $login = "Route::post('/session/login', [SessionController::class, 'store']);";
+        $group = "\$limited->group(function () {\n    {$login}\n});\n";
+        $require = "require __DIR__.'/extra.php';\n";
+
+        return [
+            'require after the group' => ["{$head}\$limited = Route::middleware('throttle:5,1');\n{$group}\n{$require}", $page, false],
+            'registrar without a throttle' => ["{$head}\$limited = Route::middleware('verified');\n{$group}\n{$require}", $page, true],
+            'grouped past the require' => ["{$head}\$limited = Route::middleware('throttle:5,1');\n{$require}{$group}", "<?php\n\n\$limited = Route::middleware('verified');\n", true],
+            'route throttled before a require that may unthrottle it' => ["{$head}\$route = {$login}\n\$route->middleware('throttle:5,1');\n{$require}", "<?php\n\n\$route->withoutMiddleware('throttle:5,1');\n", true],
+            'route throttled in a loop running a require that may unthrottle it' => ["{$head}foreach (['a', 'b'] as \$name) {\n    {$require}    \$route = {$login}\n    \$route->middleware('throttle:5,1');\n}\n", "<?php\n\nif (isset(\$route)) {\n    \$route->withoutMiddleware('throttle:5,1');\n}\n", true],
+            'assigned after a require whose by-reference parameter outlives it' => ["{$head}{$require}\$limited = Route::middleware('throttle:5,1');\n\$holder->next();\n{$group}", "<?php\n\nfunction holdSlot(&\$slot) { yield 1; \$slot = \\Illuminate\\Support\\Facades\\Route::prefix('extra'); yield 2; }\n\$holder = holdSlot(\$limited);\n\$holder->current();\n", true],
+            'assigned after a require that leaves a reference' => ["{$head}{$require}\$limited = Route::middleware('throttle:5,1');\n\$open = Route::middleware('verified');\n{$group}", "<?php\n\n\$limited = &\$open;\n", true],
+            'arrow function capturing the registrar, run past a require' => ["{$head}\$limited = Route::middleware('throttle:5,1');\n\$run = fn () => {$group}{$require}\$run();\n", "<?php\n\n\$limited->withoutMiddleware('throttle:5,1');\n", true],
+            'closure grouped before a require that may run it again' => ["{$head}\$routes = function () {\n    {$login}\n};\nRoute::middleware('throttle:5,1')->group(\$routes);\n{$require}", "<?php\n\nRoute::group([], \$routes);\n", true],
+        ];
+    }
+
+    /**
+     * Whether another file may include a route file is read off every file under routes/ and app/, so
+     * an entry under routes/ or app/ that cannot be read counts as one that may, and fails no analysis.
+     *
+     * @dataProvider unreadableRoutesEntryProvider
+     */
+    #[DataProvider('unreadableRoutesEntryProvider')]
+    public function test_an_unreadable_entry_beside_a_require_still_reports(string $entry): void
+    {
+        if (function_exists('posix_getuid') && posix_getuid() === 0) {
+            $this->markTestSkipped('root reads a file whatever its mode');
+        }
+
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::get('/', fn () => view('welcome'));\n\nRoute::middleware('auth')->group(function () {\n    Route::get('/profile', [ProfileController::class, 'edit']);\n});\n\nrequire __DIR__.'/auth.php';\n",
+            'routes/auth.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/session/login', [SessionController::class, 'store']);\n",
+            'app/Legacy/notes.php' => "<?php\n",
+        ]);
+        chmod($tempDir.'/'.$entry, 0000);
+
+        try {
+            $analyzer = $this->createAnalyzer();
+            $analyzer->setBasePath($tempDir);
+            $analyzer->setPaths(['routes/web.php', 'routes/auth.php']);
+            $result = $analyzer->analyze();
+        } finally {
+            chmod($tempDir.'/'.$entry, 0755);
+        }
+
+        $this->assertSame(['Login route "/session/login" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unreadableRoutesEntryProvider(): array
+    {
+        return [
+            'a file' => ['app/Legacy/notes.php'],
+            'a folder' => ['app/Legacy'],
+        ];
+    }
 }

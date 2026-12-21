@@ -15710,4 +15710,54 @@ PHP,
 
         return $analyzer->analyze();
     }
+
+    /**
+     * A file a route file requires may write its variables only from where it runs, so an
+     * authenticating registrar held in a variable is read up to the first require, and none
+     * from there on.
+     *
+     * @dataProvider authenticatingVariableBesideARequireProvider
+     */
+    #[DataProvider('authenticatingVariableBesideARequireProvider')]
+    public function test_an_authenticating_variable_beside_a_require_is_read_up_to_the_require(string $routes, string $required, bool $reported): void
+    {
+        $result = $this->analyzeFiles(['routes/web.php' => $routes, 'routes/extra.php' => $required]);
+
+        if ($reported) {
+            $this->assertSame(['POST route without authentication middleware'], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    public function test_an_authenticating_variable_a_reference_from_the_including_file_rebinds_is_not_read(): void
+    {
+        $result = $this->analyzeFiles([
+            'routes/web.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$guarded = &\$spare;\nrequire __DIR__.'/accounts.php';\n",
+            'routes/accounts.php' => "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n\$guarded = Route::middleware('auth');\n\$spare = Route::middleware('verified');\n\$guarded->group(function () {\n    Route::post('/memberships', [MembershipController::class, 'store']);\n});\n\nrequire __DIR__.'/extra.php';\n",
+            'routes/extra.php' => "<?php\n\nRoute::get('/about', [PageController::class, 'about']);\n",
+        ]);
+
+        $this->assertSame(['POST route without authentication middleware'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function authenticatingVariableBesideARequireProvider(): array
+    {
+        $head = "<?php\n\nuse Illuminate\\Support\\Facades\\Route;\n\n";
+        $page = "<?php\n\nRoute::get('/about', [PageController::class, 'about']);\n";
+        $group = "\$members->group(function () {\n    Route::post('/memberships', [MembershipController::class, 'store']);\n});\n";
+        $require = "require __DIR__.'/extra.php';\n";
+
+        return [
+            'require after the group' => ["{$head}\$members = Route::middleware('auth');\n{$group}\n{$require}", $page, false],
+            'registrar without auth' => ["{$head}\$members = Route::middleware('verified');\n{$group}\n{$require}", $page, true],
+            'assigned after a require whose by-reference parameter outlives it' => ["{$head}{$require}\$members = Route::middleware('auth');\n\$holder->next();\n{$group}", "<?php\n\nfunction holdSlot(&\$slot) { yield 1; \$slot = \\Illuminate\\Support\\Facades\\Route::prefix('extra'); yield 2; }\n\$holder = holdSlot(\$members);\n\$holder->current();\n", true],
+            'assigned after a require that leaves a reference' => ["{$head}{$require}\$members = Route::middleware('auth');\n\$open = Route::middleware('verified');\n{$group}", "<?php\n\n\$members = &\$open;\n", true],
+            'grouped past the require' => ["{$head}\$members = Route::middleware('auth');\n{$require}{$group}", "<?php\n\n\$members = Route::middleware('verified');\n", true],
+            'imported by a closure that runs after the require strips it' => ["{$head}\$members = Route::middleware('auth');\napp()->booted(function () use (\$members) {\n    {$group}});\n{$require}", "<?php\n\n\$members->withoutMiddleware('auth');\n", true],
+        ];
+    }
 }

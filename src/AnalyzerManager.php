@@ -259,8 +259,8 @@ class AnalyzerManager
      * this faithfully undoes a provider overriding an existing alias/group, which is
      * the only mutation that occurs in a booted application.
      *
-     * @param  array<string, mixed>  $aliases
-     * @param  array<string, mixed>  $groups
+     * @param  array<mixed>  $aliases
+     * @param  array<mixed>  $groups
      */
     private function restoreRouterMiddleware(Router $router, array $aliases, array $groups): void
     {

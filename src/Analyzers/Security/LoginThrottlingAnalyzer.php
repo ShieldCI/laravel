@@ -473,22 +473,14 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                     }
 
                     // The login route registered on this line, if any (see firstLoginRoute()):
-                    // /login, /signin, /auth or /authenticate in any file, and /token or
-                    // /oauth on a POST in an API file
+                    // login or signin anywhere in the URI or auth as a whole word in any file,
+                    // and token or oauth on a POST in an API file. A throttled route credits
+                    // its controllers by the broader match that also takes auth inside a word,
+                    // so /oauth/session still covers the controller it names.
+                    $creditUri = $this->firstLoginRoute($routeCalls[$lineNumber + 1] ?? [], $isApiRoute, anyAuth: true);
                     $routeUri = $this->firstLoginRoute($routeCalls[$lineNumber + 1] ?? [], $isApiRoute);
 
-                    if ($routeUri !== null) {
-                        // Skip endpoints matched only on the broad 'auth'/'oauth'
-                        // substring whose action segment is a non-credential one
-                        // (token revocation / identity reads). The credential-keyword
-                        // guard ensures a real login/token route is never suppressed.
-                        $segments = explode('/', trim((string) strtok($routeUri, '?'), '/'));
-                        $lastSegment = strtolower((string) end($segments));
-                        $isCredentialUri = preg_match('/login|signin|authenticate|token/i', $routeUri) === 1;
-                        if (! $isCredentialUri && in_array($lastSegment, ['logout', 'signout', 'me'], true)) {
-                            continue;
-                        }
-
+                    if ($creditUri !== null) {
                         // A throttle the route, its group or its file applies covers the
                         // controllers the route names; one its controller registers on
                         // itself clears only the route.
@@ -497,13 +489,13 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
 
                         // The action's controller too, which a route written over more lines than
                         // controllersReferencedByRoute() reads names out of its reach
-                        if ($routeThrottled) {
+                        if ($routeThrottled && ! $this->isNonCredentialEndpoint($creditUri)) {
                             foreach ([...$this->controllersReferencedByRoute($lines, $lineNumber), ...$this->actionClasses($action)] as $controller) {
                                 $coveredControllers[$controller] = true;
                             }
                         }
 
-                        if (! $routeThrottled && ! $this->throttlesUnderHeldRuns($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $heldReadings, $action, $this->actionClasses($action))) {
+                        if ($routeUri !== null && ! $this->isNonCredentialEndpoint($creditUri) && ! $this->isNonCredentialEndpoint($routeUri) && ! $routeThrottled && ! $this->throttlesUnderHeldRuns($lineNumber + 1, $statementMiddleware, $groupMiddleware, $fileMiddleware, $heldReadings, $action, $this->actionClasses($action))) {
                             $routeType = $isApiRoute ? 'API authentication' : 'Login';
                             $issues[] = $this->createIssueWithSnippet(
                                 message: sprintf('%s route "%s" lacks rate limiting protection', $routeType, $routeUri),
@@ -533,18 +525,19 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
      * registers none. Findings are keyed by line, so a line reports one route: one
      * written as a Route::verb('...') call, an API file's POST and any() before its GET,
      * resource() and controller(), then the last one chained after another Route:: call,
-     * then any other, each other group in the order they are written. A line whose first
-     * login route is a logout, sign-out or identity read (see checkRouteFiles()) reports
-     * none.
+     * then any other, each other group in the order they are written. With $anyAuth, an
+     * auth keyword inside a word counts too (see isLoginRoute()). A line whose first login
+     * route, with or without $anyAuth, is a logout, sign-out or identity read (see
+     * checkRouteFiles()) reports none.
      *
      * @param  list<RouteCall>  $calls  The routes registered on the line (see routeMiddleware())
      */
-    private function firstLoginRoute(array $calls, bool $isApiRoute): ?string
+    private function firstLoginRoute(array $calls, bool $isApiRoute, bool $anyAuth = false): ?string
     {
         $first = null;
         $firstRank = null;
         foreach ($calls as $call) {
-            $verbs = array_values(array_filter($call['verbs'], fn (string $verb): bool => $this->isLoginRoute($verb, $call['uri'], $isApiRoute)));
+            $verbs = array_values(array_filter($call['verbs'], fn (string $verb): bool => $this->isLoginRoute($verb, $call['uri'], $isApiRoute, $anyAuth)));
             if ($verbs === []) {
                 continue;
             }
@@ -564,16 +557,36 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
+     * Whether a login route URI ends in a non-credential action (logout, signout, me)
+     * and has no credential keyword, as a token revocation or identity read does.
+     * The keyword guard keeps a real login or token route from being skipped.
+     */
+    private function isNonCredentialEndpoint(string $uri): bool
+    {
+        $segments = explode('/', trim((string) strtok($uri, '?'), '/'));
+        $lastSegment = strtolower((string) end($segments));
+
+        return preg_match('/login|signin|authenticate|token/i', $uri) !== 1
+            && in_array($lastSegment, ['logout', 'signout', 'me'], true);
+    }
+
+    /**
      * Whether a route with this verb and URI takes login credentials: in an API file,
-     * a POST/any/match URI with a login, auth or token keyword, or a
+     * a POST/any/match URI with a login, auth, token or oauth keyword, or a
      * GET/resource/controller URI with a login or auth one; in a web file, a
      * POST/any/match/resource/controller URI with a login or auth keyword. A
      * match() route is judged by each method it lists (see routeCallVerbs()), and a
      * controller() one is only ever Route::controller('...') given a string.
+     *
+     * A login or signin keyword counts anywhere in the URI, but an auth one only as a
+     * whole word between non-alphanumeric characters (auth, authenticate,
+     * authentication), so /auth/login and /auth-session count while /authors and
+     * /oauth/clients do not. With $anyAuth, auth counts anywhere too, the broader
+     * match a throttled route credits its controllers by (see checkRouteFiles()).
      */
-    private function isLoginRoute(string $verb, string $uri, bool $isApiRoute): bool
+    private function isLoginRoute(string $verb, string $uri, bool $isApiRoute, bool $anyAuth = false): bool
     {
-        $login = preg_match('/login|signin|auth|authenticate/', $uri) === 1;
+        $login = preg_match($anyAuth ? '/login|signin|auth/' : '/login|signin|(?<![A-Za-z0-9])auth(?:enticate|entication)?(?![A-Za-z0-9])/', $uri) === 1;
 
         if ($isApiRoute) {
             return (in_array($verb, ['post', 'any', 'match'], true) && ($login || preg_match('/token|oauth/', $uri) === 1))

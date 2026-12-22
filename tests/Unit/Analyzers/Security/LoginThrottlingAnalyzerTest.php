@@ -5363,6 +5363,112 @@ PHP;
     }
 
     /**
+     * @dataProvider routeWhoseUriOnlyContainsAuthProvider
+     */
+    #[DataProvider('routeWhoseUriOnlyContainsAuthProvider')]
+    public function test_route_whose_uri_only_contains_auth_inside_a_word_is_not_a_login_route(string $file, string $route): void
+    {
+        $result = $this->analyzeApp([
+            $file => "<?php\n\n{$route}\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function routeWhoseUriOnlyContainsAuthProvider(): array
+    {
+        return [
+            'web POST to a word starting with auth' => ['routes/web.php', "Route::post('/authorships', [AuthorshipController::class, 'store']);"],
+            'web resource on a word starting with auth' => ['routes/web.php', "Route::resource('authorships', AuthorshipController::class);"],
+            'web POST to a hyphenated word starting with auth' => ['routes/web.php', "Route::post('/author-notes', [AuthorNoteController::class, 'store']);"],
+            'api GET on a word starting with auth' => ['routes/api.php', "Route::get('/authorships', [AuthorshipController::class, 'index']);"],
+            'api GET under oauth' => ['routes/api.php', "Route::get('/oauth/clients', [ClientListController::class, 'index']);"],
+        ];
+    }
+
+    /**
+     * @dataProvider routeWhoseUriContainsAuthInsideAWordProvider
+     */
+    #[DataProvider('routeWhoseUriContainsAuthInsideAWordProvider')]
+    public function test_throttled_route_whose_uri_contains_auth_inside_a_word_still_covers_its_controller(string $uri): void
+    {
+        $result = $this->analyzeApp([
+            'app/Http/Controllers/AuthController.php' => $this->bareAuthController(),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\AuthController;\n\nRoute::post('{$uri}', [AuthController::class, 'login'])->middleware('throttle:6,1');\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @dataProvider routeWhoseUriContainsAuthInsideAWordProvider
+     */
+    #[DataProvider('routeWhoseUriContainsAuthInsideAWordProvider')]
+    public function test_unthrottled_route_whose_uri_contains_auth_inside_a_word_leaves_its_controller_reported(string $uri): void
+    {
+        $result = $this->analyzeApp([
+            'app/Http/Controllers/AuthController.php' => $this->bareAuthController(),
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\AuthController;\n\nRoute::post('{$uri}', [AuthController::class, 'login']);\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertSame(['Authentication method AuthController::login() lacks rate limiting'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function routeWhoseUriContainsAuthInsideAWordProvider(): array
+    {
+        return [
+            'under oauth' => ['/oauth/session'],
+            'a word starting with auth' => ['/authorships/claim'],
+        ];
+    }
+
+    public function test_route_sharing_a_line_with_a_non_credential_auth_route_keeps_masters_verdict(): void
+    {
+        $result = $this->analyzeApp([
+            'routes/web.php' => "<?php\n\nRoute::post('/oauth/logout', fn () => 1); Route::post('/login', fn () => 2);\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @dataProvider unthrottledLoginRouteProvider
+     */
+    #[DataProvider('unthrottledLoginRouteProvider')]
+    public function test_unthrottled_login_route_named_by_a_keyword_is_still_reported(string $file, string $route, string $message): void
+    {
+        $result = $this->analyzeApp([
+            $file => "<?php\n\n{$route}\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertSame([$message], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, string, string}>
+     */
+    public static function unthrottledLoginRouteProvider(): array
+    {
+        return [
+            'web login' => ['routes/web.php', "Route::post('/login', [SessionController::class, 'store']);", 'Login route "/login" lacks rate limiting protection'],
+            'web auth segment' => ['routes/web.php', "Route::post('/auth/login', [SessionController::class, 'store']);", 'Login route "/auth/login" lacks rate limiting protection'],
+            'web authenticate' => ['routes/web.php', "Route::post('/authenticate', [SessionController::class, 'store']);", 'Login route "/authenticate" lacks rate limiting protection'],
+            'web login inside a word' => ['routes/web.php', "Route::post('/staff-login', [SessionController::class, 'store']);", 'Login route "/staff-login" lacks rate limiting protection'],
+            'web auth before a hyphen' => ['routes/web.php', "Route::post('/auth-session', [SessionController::class, 'store']);", 'Login route "/auth-session" lacks rate limiting protection'],
+            'api POST oauth token' => ['routes/api.php', "Route::post('/oauth/token', [AccessTokenController::class, 'issueToken']);", 'API authentication route "/oauth/token" lacks rate limiting protection'],
+            'api POST auth' => ['routes/api.php', "Route::post('/auth', [SessionController::class, 'store']);", 'API authentication route "/auth" lacks rate limiting protection'],
+        ];
+    }
+
+    /**
      * @param  array<string, string>  $files
      */
     private function analyzeApp(array $files): ResultInterface
@@ -5388,6 +5494,11 @@ PHP;
     private function issueFiles(ResultInterface $result): array
     {
         return array_values(array_map(fn ($issue) => (string) $issue->location?->file, $result->getIssues()));
+    }
+
+    private function bareAuthController(): string
+    {
+        return "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass AuthController\n{\n    public function login()\n    {\n        return 1;\n    }\n}\n";
     }
 
     private function unthrottledWebLogin(): string

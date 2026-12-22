@@ -418,13 +418,12 @@ class Reporter implements ReporterInterface
      */
     private function getColoredStatusLabel(Status $status): string
     {
-        return match ($status->value) {
-            'passed' => $this->color('Passed', 'green'),
-            'failed' => $this->color('Failed', 'red'),
-            'warning' => $this->color('Warning', 'yellow'),
-            'skipped' => $this->color('Not Applicable', 'cyan'),
-            'error' => $this->color('Error', 'magenta'),
-            default => 'Unknown',
+        return match ($status) {
+            Status::Passed => $this->color('Passed', 'green'),
+            Status::Failed => $this->color('Failed', 'red'),
+            Status::Warning => $this->color('Warning', 'yellow'),
+            Status::Skipped => $this->color('Not Applicable', 'cyan'),
+            Status::Error => $this->color('Error', 'magenta'),
         };
     }
 

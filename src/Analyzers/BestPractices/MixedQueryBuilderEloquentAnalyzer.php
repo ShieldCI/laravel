@@ -15,6 +15,7 @@ use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\AnalyzersCore\Enums\Category;
 use ShieldCI\AnalyzersCore\Enums\Severity;
 use ShieldCI\AnalyzersCore\ValueObjects\AnalyzerMetadata;
+use ShieldCI\Concerns\ClassifiesFiles;
 use ShieldCI\Concerns\NamesDeclarations;
 use ShieldCI\Concerns\TracksImportedNames;
 use ShieldCI\Support\EloquentModelDetector;
@@ -29,6 +30,8 @@ use ShieldCI\Support\EloquentModelDetector;
  */
 class MixedQueryBuilderEloquentAnalyzer extends AbstractFileAnalyzer
 {
+    use ClassifiesFiles;
+
     /** @var array<string> Whitelisted classes allowed to mix Query Builder and Eloquent */
     private array $whitelist = [];
 
@@ -367,6 +370,13 @@ class MixedQueryBuilderEloquentAnalyzer extends AbstractFileAnalyzer
         $phpFiles = $this->getPhpFiles();
 
         foreach ($phpFiles as $file) {
+            // Seeders, factories and migrations run once against a table they scaffold, never
+            // in a request, so whichever API reads or fills it there bypasses no scope a user
+            // relies on.
+            if ($this->isDevelopmentFile($file)) {
+                continue;
+            }
+
             try {
                 $ast = $this->parser->parseFile($file);
                 if (empty($ast)) {

@@ -9,6 +9,7 @@ use PhpParser\Node;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ShieldCI\Analyzers\BestPractices\MixedQueryBuilderEloquentAnalyzer;
 use ShieldCI\AnalyzersCore\Contracts\AnalyzerInterface;
+use ShieldCI\AnalyzersCore\Contracts\ResultInterface;
 use ShieldCI\Tests\AnalyzerTestCase;
 
 class MixedQueryBuilderEloquentAnalyzerTest extends AnalyzerTestCase
@@ -4287,5 +4288,220 @@ PHP;
         $this->assertCount(1, $issues);
         $this->assertNotNull($issues[0]->location);
         $this->assertSame(12, $issues[0]->location->line);
+    }
+
+    /**
+     * A seeder, factory or migration fills or reads the table it scaffolds through whichever
+     * API is shortest, and never serves a request, so mixing there is not reported.
+     *
+     * @dataProvider developmentFileProvider
+     */
+    #[DataProvider('developmentFileProvider')]
+    public function test_skips_mixing_in_a_development_file(string $path, string $code): void
+    {
+        $result = $this->analyzeCourierProject([$path => $code]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function developmentFileProvider(): array
+    {
+        return [
+            'seeder' => ['database/seeders/CourierSeeder.php', <<<'PHP'
+<?php
+
+namespace Database\Seeders;
+
+use App\Models\Courier;
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+
+class CourierSeeder extends Seeder
+{
+    public function run(): void
+    {
+        DB::table('couriers')->delete();
+        Courier::create(['name' => 'Northbound']);
+    }
+}
+PHP],
+            'anonymous migration' => ['database/migrations/2025_02_03_000004_backfill_couriers.php', <<<'PHP'
+<?php
+
+use App\Models\Courier;
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration
+{
+    public function up(): void
+    {
+        DB::table('couriers')->delete();
+        Courier::create(['name' => 'Northbound']);
+    }
+};
+PHP],
+            'named migration' => ['database/migrations/2025_02_03_000005_rename_couriers.php', <<<'PHP'
+<?php
+
+use App\Models\Courier;
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Support\Facades\DB;
+
+class RenameCouriers extends Migration
+{
+    public function up(): void
+    {
+        $courier = Courier::where('name', 'Northbound')->first();
+        DB::table('couriers')->where('id', $courier->id)->update(['name' => 'Southbound']);
+    }
+}
+PHP],
+            'factory' => ['database/factories/CourierFactory.php', <<<'PHP'
+<?php
+
+namespace Database\Factories;
+
+use App\Models\Courier;
+use Illuminate\Database\Eloquent\Factories\Factory;
+use Illuminate\Support\Facades\DB;
+
+class CourierFactory extends Factory
+{
+    public function definition(): array
+    {
+        $rank = DB::table('couriers')->count();
+        $lead = Courier::where('rank', 1)->first();
+
+        return ['rank' => $rank + 1, 'lead_id' => $lead?->id];
+    }
+}
+PHP],
+            'seeder outside database' => ['app/Support/Seeding/CourierSeeder.php', <<<'PHP'
+<?php
+
+namespace App\Support\Seeding;
+
+use App\Models\Courier;
+use Illuminate\Database\Seeder;
+use Illuminate\Support\Facades\DB;
+
+class CourierSeeder extends Seeder
+{
+    public function run(): void
+    {
+        DB::table('couriers')->delete();
+        Courier::create(['name' => 'Northbound']);
+    }
+}
+PHP],
+        ];
+    }
+
+    public function test_still_reports_mixing_in_an_application_service(): void
+    {
+        $result = $this->analyzeCourierProject(['app/Services/CourierService.php' => <<<'PHP'
+<?php
+
+namespace App\Services;
+
+use App\Models\Courier;
+use Illuminate\Support\Facades\DB;
+
+class CourierService
+{
+    public function reset(): void
+    {
+        DB::table('couriers')->delete();
+        Courier::create(['name' => 'Northbound']);
+    }
+}
+PHP]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('uses both Eloquent and Query Builder for table "couriers"', $result);
+    }
+
+    public function test_still_reports_a_class_only_named_like_a_seeder(): void
+    {
+        // The name alone does not make a seeder: without Laravel's Seeder as its parent the
+        // class is application code.
+        $result = $this->analyzeCourierProject(['app/Services/CourierSeeder.php' => <<<'PHP'
+<?php
+
+namespace App\Services;
+
+use App\Models\Courier;
+use Illuminate\Support\Facades\DB;
+
+class CourierSeeder
+{
+    public function run(): void
+    {
+        DB::table('couriers')->delete();
+        Courier::create(['name' => 'Northbound']);
+    }
+}
+PHP]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('uses both Eloquent and Query Builder for table "couriers"', $result);
+    }
+
+    public function test_still_reports_mixing_in_a_test_file(): void
+    {
+        // Only development files are skipped; a test file keeps its findings.
+        $result = $this->analyzeCourierProject(['tests/Feature/CourierResetTest.php' => <<<'PHP'
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Courier;
+use Illuminate\Support\Facades\DB;
+
+class CourierResetTest
+{
+    public function test_reset(): void
+    {
+        DB::table('couriers')->delete();
+        Courier::create(['name' => 'Northbound']);
+    }
+}
+PHP]);
+
+        $this->assertFailed($result);
+        $this->assertHasIssueContaining('uses both Eloquent and Query Builder for table "couriers"', $result);
+    }
+
+    /**
+     * Analyze a project holding a Courier model under app/Models and the given files, scanning
+     * app/, database/ and tests/.
+     *
+     * @param  array<string, string>  $files
+     */
+    private function analyzeCourierProject(array $files): ResultInterface
+    {
+        $model = <<<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class Courier extends Model
+{
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['app/Models/Courier.php' => $model] + $files);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app', 'database', 'tests']);
+
+        return $analyzer->analyze();
     }
 }

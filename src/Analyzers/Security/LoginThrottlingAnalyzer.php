@@ -473,10 +473,12 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                     }
 
                     // The login route registered on this line, if any (see firstLoginRoute()):
-                    // login or signin anywhere in the URI or auth as a whole word in any file,
-                    // and token or oauth on a POST in an API file. A throttled route credits
-                    // its controllers by the broader match that also takes auth inside a word,
-                    // so /oauth/session still covers the controller it names.
+                    // never a GET. Any other verb counts with login or signin anywhere in the
+                    // URI or auth as a whole word; in an API file a POST also counts with oauth
+                    // in the URI or token as a whole segment. A throttled route credits its
+                    // controllers by a broader match (auth or token inside a word, and an API
+                    // file's GET), so /oauth/session and /tokens/create still cover the
+                    // controllers they name.
                     $creditUri = $this->firstLoginRoute($routeCalls[$lineNumber + 1] ?? [], $isApiRoute, anyAuth: true);
                     $routeUri = $this->firstLoginRoute($routeCalls[$lineNumber + 1] ?? [], $isApiRoute);
 
@@ -523,10 +525,11 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
     /**
      * The URI of the login route a line registers (see isLoginRoute()), or null when it
      * registers none. Findings are keyed by line, so a line reports one route: one
-     * written as a Route::verb('...') call, an API file's POST and any() before its GET,
-     * resource() and controller(), then the last one chained after another Route:: call,
-     * then any other, each other group in the order they are written. With $anyAuth, an
-     * auth keyword inside a word counts too (see isLoginRoute()). A line whose first login
+     * written as a Route::verb('...') call, an API file's POST and any() before its
+     * resource(), controller() and, with $anyAuth, GET, then the last one chained after
+     * another Route:: call, then any other, each other group in the order they are
+     * written. With $anyAuth, the broader match a throttled route credits its
+     * controllers by counts too (see isLoginRoute()). A line whose first login
      * route, with or without $anyAuth, is a logout, sign-out or identity read (see
      * checkRouteFiles()) reports none.
      *
@@ -571,26 +574,35 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
     }
 
     /**
-     * Whether a route with this verb and URI takes login credentials: in an API file,
-     * a POST/any/match URI with a login, auth, token or oauth keyword, or a
-     * GET/resource/controller URI with a login or auth one; in a web file, a
-     * POST/any/match/resource/controller URI with a login or auth keyword. A
-     * match() route is judged by each method it lists (see routeCallVerbs()), and a
-     * controller() one is only ever Route::controller('...') given a string.
+     * Whether a route with this verb and URI takes login credentials: a
+     * POST/any/match/resource/controller URI with a login or auth keyword, or in an
+     * API file also a POST/any/match URI with a token or oauth one. A GET carries no
+     * credentials, so it is never a login route. A match() route is judged by each
+     * method it lists (see routeCallVerbs()), and a controller() one is only ever
+     * Route::controller('...') given a string.
      *
      * A login or signin keyword counts anywhere in the URI, but an auth one only as a
      * whole word between non-alphanumeric characters (auth, authenticate,
      * authentication), so /auth/login and /auth-session count while /authors and
-     * /oauth/clients do not. With $anyAuth, auth counts anywhere too, the broader
-     * match a throttled route credits its controllers by (see checkRouteFiles()).
+     * /oauth/clients do not. A token keyword counts only as a whole path segment, so
+     * /token and /oauth/token count while /tokens/create and /fcm-token do not.
+     *
+     * With $anyAuth, the broader match a throttled route credits its controllers by
+     * (see checkRouteFiles()): auth and token count anywhere in the URI, and an API
+     * file's GET counts with a login or auth keyword, so a throttled route keeps
+     * covering the controllers it names.
      */
     private function isLoginRoute(string $verb, string $uri, bool $isApiRoute, bool $anyAuth = false): bool
     {
         $login = preg_match($anyAuth ? '/login|signin|auth/' : '/login|signin|(?<![A-Za-z0-9])auth(?:enticate|entication)?(?![A-Za-z0-9])/', $uri) === 1;
 
         if ($isApiRoute) {
-            return (in_array($verb, ['post', 'any', 'match'], true) && ($login || preg_match('/token|oauth/', $uri) === 1))
-                || (in_array($verb, ['get', 'resource', 'controller'], true) && $login);
+            $token = $anyAuth
+                ? preg_match('/token|oauth/', $uri) === 1
+                : preg_match('/oauth/', $uri) === 1 || preg_match('~(?:^|/)token(?:/|$)~', (string) strtok($uri, '?')) === 1;
+
+            return (in_array($verb, ['post', 'any', 'match'], true) && ($login || $token))
+                || (in_array($verb, $anyAuth ? ['get', 'resource', 'controller'] : ['resource', 'controller'], true) && $login);
         }
 
         return in_array($verb, ['post', 'any', 'match', 'resource', 'controller'], true) && $login;

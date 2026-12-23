@@ -146,6 +146,12 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
     private const CSRF_DIRECTIVE_PATTERN = '/(?<![\w@])(?i:@csrf)\b|<x-csrf\s*\/?>|csrf_field\(\)/';
 
     /**
+     * A FormData built from a form element, which carries the form's _token field. An empty
+     * new FormData() holds only what is appended to it, so it is not credited.
+     */
+    private const FORM_DATA_OF_FORM = '/\bnew\s+FormData\s*\(\s*[^\s)]/';
+
+    /**
      * A hidden token input written out by hand: an input named _token, whose other
      * attributes may hold a `>` inside a quoted value. The quote-aware alternative only
      * repeats possessive runs, stopping at an `n` that starts the token name, so a long
@@ -375,21 +381,22 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
 
         // Check Blade templates for forms without @csrf
         $bladeFiles = $this->getBladeFiles();
+        $jsFiles = $this->getJavaScriptFiles();
+        $jqueryCsrf = $this->ajaxSetupSendsCsrfHeader([...$bladeFiles, ...$jsFiles, ...$this->frontendEntryFiles($jsFiles)]);
         $slotForms = [];
         $forwards = [];
         $rendered = [];
         foreach ($bladeFiles as $file) {
             $this->checkBladeFormsForCsrf($file, $issues, $slotForms, $forwards, $rendered);
-            $this->checkAjaxRequestsForCsrf($file, $issues);
+            $this->checkAjaxRequestsForCsrf($file, $issues, $jqueryCsrf);
         }
 
         // Forms that render a view's slot are judged where the view is used
         $this->checkComponentCallersForCsrf($bladeFiles, $slotForms, $forwards, $rendered, $issues);
 
         // Check JavaScript files for AJAX without CSRF token
-        $jsFiles = $this->getJavaScriptFiles();
         foreach ($jsFiles as $file) {
-            $this->checkJavaScriptAjaxForCsrf($file, $issues);
+            $this->checkJavaScriptAjaxForCsrf($file, $issues, $jqueryCsrf);
         }
 
         // Check VerifyCsrfToken middleware for overly broad exceptions
@@ -1666,9 +1673,13 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * Scans until natural boundary (closing parenthesis + semicolon) instead of hardcoded line limit.
      * Uses parenthesis depth tracking to find the end of AJAX call.
      *
+     * A jQuery call is credited when $.ajaxSetup() sends a CSRF header ($jqueryCsrf).
+     * A body of new FormData(form), inline or through a variable assigned one in the same
+     * file, carries the form's _token field.
+     *
      * @param  array<int, Issue>  &$issues
      */
-    private function checkAjaxRequestsForCsrf(string $file, array &$issues): void
+    private function checkAjaxRequestsForCsrf(string $file, array &$issues, bool $jqueryCsrf): void
     {
         $content = FileParser::readFile($file);
         if ($content === null) {
@@ -1676,6 +1687,8 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
         }
 
         $lines = FileParser::getLines($file);
+        $formData = $this->formDataVariables($content);
+        $sendsFormData = ['fetch' => $this->formDataOptionPattern($formData, 'body'), 'jQuery' => $this->formDataOptionPattern($formData, 'data')];
 
         foreach ($lines as $lineNumber => $line) {
             if (! is_string($line)) {
@@ -1685,8 +1698,9 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
             // Check for jQuery AJAX with POST/PUT/PATCH/DELETE
             if (preg_match('/\$\.ajax\s*\(|fetch\s*\(/i', $line, $ajaxMatch)) {
                 $hasPostMethod = false;
-                $hasCsrfToken = false;
                 $ajaxType = str_contains($ajaxMatch[0], 'fetch') ? 'fetch' : 'jQuery';
+                $hasCsrfToken = $ajaxType === 'jQuery' && $jqueryCsrf;
+                $formDataOption = $sendsFormData[$ajaxType];
                 $parenDepth = 0;
                 $foundOpeningParen = false;
 
@@ -1710,7 +1724,9 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
                     }
 
                     // Check for CSRF token
-                    if (preg_match('/X-CSRF-TOKEN|_token|csrf|@csrf/i', $currentLine)) {
+                    if (preg_match('/X-CSRF-TOKEN|X-XSRF-TOKEN|_token|csrf|@csrf/i', $currentLine)
+                        || preg_match(self::FORM_DATA_OF_FORM, $currentLine)
+                        || ($formDataOption !== null && preg_match($formDataOption, $currentLine))) {
                         $hasCsrfToken = true;
                     }
 
@@ -1747,15 +1763,21 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
      * Check JavaScript files for AJAX without CSRF token.
      *
      * Only flags POST/PUT/PATCH/DELETE requests:
-     * - axios.post/put/patch/delete - method explicit in function name
      * - fetch(url, {method: 'POST'}) - checks for method property
      * - $.ajax({method: 'POST'}) - checks for method property
      *
      * GET requests (fetch(url) without method, or method: 'GET') are not flagged.
      *
+     * axios is not checked: it copies Laravel's XSRF-TOKEN cookie into the
+     * X-XSRF-TOKEN header on same-origin requests, which the CSRF middleware accepts.
+     *
+     * A jQuery call is credited when $.ajaxSetup() sends a CSRF header ($jqueryCsrf).
+     * A body of new FormData(form), inline or through a variable assigned one in the same
+     * file, carries the form's _token field.
+     *
      * @param  array<int, Issue>  &$issues
      */
-    private function checkJavaScriptAjaxForCsrf(string $file, array &$issues): void
+    private function checkJavaScriptAjaxForCsrf(string $file, array &$issues, bool $jqueryCsrf): void
     {
         $content = FileParser::readFile($file);
         if ($content === null) {
@@ -1763,32 +1785,32 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
         }
 
         $lines = FileParser::getLines($file);
+        $formData = $this->formDataVariables($content);
+        $sendsFormData = ['fetch' => $this->formDataOptionPattern($formData, 'body'), 'jQuery' => $this->formDataOptionPattern($formData, 'data')];
 
         foreach ($lines as $lineNumber => $line) {
             if (! is_string($line)) {
                 continue;
             }
 
-            // Check for fetch API or axios with POST methods
-            if (preg_match('/fetch\s*\(|axios\.(post|put|patch|delete)|\.ajax\s*\(/i', $line, $jsMatch)) {
+            // Check for fetch API or jQuery AJAX with POST methods
+            if (preg_match('/fetch\s*\(|\.ajax\s*\(/i', $line, $jsMatch)) {
                 $searchRange = min($lineNumber + 10, count($lines));
-                $hasCsrfToken = false;
                 $hasPostMethod = false;
-                $ajaxLibrary = str_contains($jsMatch[0], 'axios') ? 'axios' : (str_contains($jsMatch[0], 'fetch') ? 'fetch' : 'jQuery');
+                $ajaxLibrary = str_contains($jsMatch[0], 'fetch') ? 'fetch' : 'jQuery';
+                $hasCsrfToken = $ajaxLibrary === 'jQuery' && $jqueryCsrf;
+                $formDataOption = $sendsFormData[$ajaxLibrary];
 
-                // For axios.post/put/patch/delete, the method is explicit in the function name
-                if (preg_match('/axios\.(post|put|patch|delete)/i', $jsMatch[0])) {
-                    $hasPostMethod = true;
-                }
-
-                // For fetch() and $.ajax(), check if method is POST/PUT/PATCH/DELETE
+                // Check if method is POST/PUT/PATCH/DELETE
                 for ($i = $lineNumber; $i < $searchRange; $i++) {
                     // Check for method: 'POST' or method:'POST' (with or without quotes)
                     if (preg_match('/method\s*:\s*["\']?\s*(POST|PUT|PATCH|DELETE)\s*["\']?/i', $lines[$i])) {
                         $hasPostMethod = true;
                     }
 
-                    if (preg_match('/X-CSRF-TOKEN|csrf[-_]?token|_token/i', $lines[$i])) {
+                    if (preg_match('/X-CSRF-TOKEN|X-XSRF-TOKEN|csrf[-_]?token|_token/i', $lines[$i])
+                        || preg_match(self::FORM_DATA_OF_FORM, $lines[$i])
+                        || ($formDataOption !== null && preg_match($formDataOption, $lines[$i]))) {
                         $hasCsrfToken = true;
                     }
 
@@ -1816,6 +1838,106 @@ class CsrfAnalyzer extends AbstractFileAnalyzer
                 }
             }
         }
+    }
+
+    /**
+     * The variables a file assigns a FormData built from a form element, declared or bare.
+     *
+     * @return list<string>
+     */
+    private function formDataVariables(string $content): array
+    {
+        preg_match_all('/(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*new\s+FormData\s*\(\s*[^\s)]/', $content, $matches);
+
+        return array_values(array_unique($matches[1]));
+    }
+
+    /**
+     * A pattern for a request option ('body' for fetch, 'data' for jQuery) that sends one of
+     * those variables, including the shorthand { body } when the variable has the option's
+     * name; null when the file assigns none.
+     *
+     * @param  list<string>  $variables
+     */
+    private function formDataOptionPattern(array $variables, string $option): ?string
+    {
+        if ($variables === []) {
+            return null;
+        }
+
+        $names = implode('|', array_map(fn (string $name): string => preg_quote($name, '/'), $variables));
+        $pattern = '\b'.$option.'\s*:\s*(?:'.$names.')(?![\w$])';
+
+        if (in_array($option, $variables, true)) {
+            $pattern .= '|(?:^|[{,])\s*'.$option.'\s*(?:[,}]|$)';
+        }
+
+        return '/'.$pattern.'/';
+    }
+
+    /**
+     * The conventional frontend entry files outside the scanned paths, read only for the
+     * $.ajaxSetup() credit.
+     *
+     * The default paths cover resources/views but not resources/js, where Laravel's
+     * bootstrap.js sets up jQuery. Only these two files are read, never the whole folder,
+     * and excluded_paths still applies.
+     *
+     * @param  list<string>  $jsFiles
+     * @return list<string>
+     */
+    private function frontendEntryFiles(array $jsFiles): array
+    {
+        $scanned = array_map(fn (string $file): string => realpath($file) ?: $file, $jsFiles);
+        $files = [];
+
+        foreach (['bootstrap.js', 'app.js'] as $name) {
+            $path = $this->buildPath('resources', 'js', $name);
+            if (is_file($path) && ! in_array(realpath($path) ?: $path, $scanned, true) && ! $this->isExcluded($path)) {
+                $files[] = $path;
+            }
+        }
+
+        return $files;
+    }
+
+    /**
+     * Whether any scanned Blade or JavaScript file calls $.ajaxSetup() with a CSRF header.
+     *
+     * $.ajaxSetup() is page-global and usually sits in a layout or resources/js/bootstrap.js
+     * rather than in the view that makes the call, so one such call credits every jQuery
+     * $.ajax() request. It does not reach fetch().
+     *
+     * @param  list<string>  $files
+     */
+    private function ajaxSetupSendsCsrfHeader(array $files): bool
+    {
+        foreach ($files as $file) {
+            $content = FileParser::readFile($file);
+            if ($content === null || ! preg_match_all('/(?:\$|\bjQuery)\.ajaxSetup\s*\(/', $content, $matches, PREG_OFFSET_CAPTURE)) {
+                continue;
+            }
+
+            $length = strlen($content);
+            foreach ($matches[0] as [$call, $offset]) {
+                // The call's own argument list, up to its closing parenthesis
+                $start = $offset + strlen($call);
+                $depth = 1;
+                for ($i = $start; $i < $length && $depth > 0; $i++) {
+                    if ($content[$i] === '(') {
+                        $depth++;
+                    } elseif ($content[$i] === ')') {
+                        $depth--;
+                    }
+                }
+
+                if (preg_match('/X-(?:CSRF|XSRF)-TOKEN/i', substr($content, $start, $i - $start)) === 1) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**

@@ -1810,7 +1810,7 @@ JS;
         $this->assertPassed($result);
     }
 
-    public function test_warns_axios_post_without_csrf(): void
+    public function test_passes_axios_post_without_explicit_csrf_token(): void
     {
         $js = <<<'JS'
 axios.post('/api/posts', {
@@ -1827,8 +1827,7 @@ JS;
 
         $result = $analyzer->analyze();
 
-        $this->assertWarning($result);
-        $this->assertHasIssueContaining('JavaScript AJAX', $result);
+        $this->assertPassed($result);
     }
 
     public function test_passes_axios_with_csrf_header(): void
@@ -1874,7 +1873,7 @@ JS;
         $this->assertHasIssueContaining('JavaScript AJAX', $result);
     }
 
-    public function test_warns_axios_put_without_csrf(): void
+    public function test_passes_axios_put_without_explicit_csrf_token(): void
     {
         $js = <<<'JS'
 axios.put('/api/users/1', {
@@ -1890,11 +1889,10 @@ JS;
 
         $result = $analyzer->analyze();
 
-        $this->assertWarning($result);
-        $this->assertHasIssueContaining('JavaScript AJAX', $result);
+        $this->assertPassed($result);
     }
 
-    public function test_warns_axios_delete_without_csrf(): void
+    public function test_passes_axios_delete_without_explicit_csrf_token(): void
     {
         $js = <<<'JS'
 axios.delete('/api/posts/1');
@@ -1908,11 +1906,10 @@ JS;
 
         $result = $analyzer->analyze();
 
-        $this->assertWarning($result);
-        $this->assertHasIssueContaining('JavaScript AJAX', $result);
+        $this->assertPassed($result);
     }
 
-    public function test_warns_axios_patch_without_csrf(): void
+    public function test_passes_axios_patch_without_explicit_csrf_token(): void
     {
         $js = <<<'JS'
 axios.patch('/api/users/1', {
@@ -1928,8 +1925,7 @@ JS;
 
         $result = $analyzer->analyze();
 
-        $this->assertWarning($result);
-        $this->assertHasIssueContaining('JavaScript AJAX', $result);
+        $this->assertPassed($result);
     }
 
     public function test_passes_fetch_get_in_js(): void
@@ -1983,6 +1979,657 @@ JS;
         $result = $analyzer->analyze();
 
         $this->assertPassed($result);
+    }
+
+    public function test_passes_multi_line_axios_post_with_config_in_js(): void
+    {
+        $js = <<<'JS'
+export function saveWidget(widget) {
+    return axios.post(
+        '/widgets',
+        { label: widget.label, size: widget.size },
+        { headers: { Accept: 'application/json' } }
+    );
+}
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_fetch_post_with_xsrf_header_in_js(): void
+    {
+        $js = <<<'JS'
+fetch('/widgets', {
+    method: 'POST',
+    headers: { 'X-XSRF-TOKEN': readWidgetCookie() },
+    body: payload
+});
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_fetch_post_with_lowercase_xsrf_header_in_js(): void
+    {
+        $js = <<<'JS'
+fetch('/widgets', {
+    method: 'POST',
+    headers: { 'x-xsrf-token': readWidgetCookie() },
+    body: payload
+});
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_fetch_post_with_xsrf_header_in_blade(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+fetch('/widgets', {
+    method: 'POST',
+    headers: { 'X-XSRF-TOKEN': readWidgetCookie() },
+    body: payload
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_fetch_post_with_lowercase_xsrf_header_in_blade(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+fetch('/widgets', {
+    method: 'POST',
+    headers: { 'x-xsrf-token': readWidgetCookie() },
+    body: payload
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_fails_blade_fetch_post_without_token_with_high_severity(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+fetch('/widgets', {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    body: payload
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('AJAX request without CSRF token', $result);
+        $this->assertSame(Severity::High, $result->getIssues()[0]->severity);
+    }
+
+    public function test_warns_fetch_post_with_unrelated_header_in_js(): void
+    {
+        $js = <<<'JS'
+fetch('/widgets', {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+    body: payload
+});
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('JavaScript AJAX request may be missing CSRF token', $result);
+        $this->assertSame(Severity::Medium, $result->getIssues()[0]->severity);
+    }
+
+    public function test_passes_jquery_ajax_post_after_ajax_setup_csrf_header_in_same_blade(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+$.ajaxSetup({
+    headers: {
+        'X-CSRF-TOKEN': $('meta[name="csrf-token"]').attr('content')
+    }
+});
+
+$('#store').on('click', function () {
+    $.ajax({
+        url: '/widgets',
+        method: 'POST',
+        data: { label: $('#label').val() }
+    });
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_jquery_ajax_posts_when_bootstrap_js_sets_up_csrf_header(): void
+    {
+        $bootstrap = <<<'JS'
+window.$ = window.jQuery = jQuery;
+
+$.ajaxSetup({
+    headers: { 'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content }
+});
+JS;
+
+        $blade = <<<'BLADE'
+<script>
+$.ajax({
+    url: '/widgets',
+    method: 'POST',
+    data: { label: 'one' }
+});
+</script>
+BLADE;
+
+        $js = <<<'JS'
+$.ajax({
+    url: '/widgets/1',
+    method: 'DELETE'
+});
+JS;
+
+        $tempDir = $this->createTempDirectory([
+            'resources/js/bootstrap.js' => $bootstrap,
+            'resources/js/widgets.js' => $js,
+            'resources/views/widgets.blade.php' => $blade,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_jquery_ajax_post_when_ajax_setup_sends_xsrf_header(): void
+    {
+        $bootstrap = <<<'JS'
+$.ajaxSetup({
+    headers: { 'X-XSRF-TOKEN': readWidgetCookie() }
+});
+JS;
+
+        $js = <<<'JS'
+$.ajax({
+    url: '/widgets',
+    method: 'POST',
+    data: { label: 'one' }
+});
+JS;
+
+        $tempDir = $this->createTempDirectory([
+            'resources/js/bootstrap.js' => $bootstrap,
+            'resources/js/widgets.js' => $js,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_ajax_setup_csrf_header_does_not_credit_fetch(): void
+    {
+        $bootstrap = <<<'JS'
+$.ajaxSetup({
+    headers: { 'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content }
+});
+JS;
+
+        $blade = <<<'BLADE'
+<script>
+fetch('/widgets', {
+    method: 'POST',
+    body: payload
+});
+</script>
+BLADE;
+
+        $js = <<<'JS'
+fetch('/widgets/1', {
+    method: 'PATCH',
+    body: payload
+});
+JS;
+
+        $tempDir = $this->createTempDirectory([
+            'resources/js/bootstrap.js' => $bootstrap,
+            'resources/js/widgets.js' => $js,
+            'resources/views/widgets.blade.php' => $blade,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(2, $result);
+
+        $severities = [];
+        foreach ($result->getIssues() as $issue) {
+            $severities[$issue->message] = $issue->severity;
+        }
+
+        $this->assertSame(Severity::High, $severities['AJAX request without CSRF token'] ?? null);
+        $this->assertSame(Severity::Medium, $severities['JavaScript AJAX request may be missing CSRF token'] ?? null);
+    }
+
+    public function test_ajax_setup_without_csrf_header_credits_nothing(): void
+    {
+        $bootstrap = <<<'JS'
+$.ajaxSetup({
+    cache: false
+});
+JS;
+
+        $blade = <<<'BLADE'
+<script>
+$.ajax({
+    url: '/widgets',
+    method: 'POST',
+    data: { label: 'one' }
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory([
+            'resources/js/bootstrap.js' => $bootstrap,
+            'resources/views/widgets.blade.php' => $blade,
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('AJAX request without CSRF token', $result);
+    }
+
+    public function test_passes_blade_fetch_posting_form_data_of_a_form(): void
+    {
+        $blade = <<<'BLADE'
+<form id="widget" method="POST" action="/widgets">
+    @csrf
+    <input name="label">
+</form>
+<script>
+document.getElementById('widget').addEventListener('submit', (e) => {
+    e.preventDefault();
+    fetch(e.target.action, { method: 'POST', body: new FormData(e.target) });
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_js_fetch_posting_form_data_of_a_form(): void
+    {
+        $js = <<<'JS'
+document.getElementById('widget').addEventListener('submit', (e) => {
+    e.preventDefault();
+    fetch(e.target.action, { method: 'POST', body: new FormData(e.target) });
+});
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_fails_blade_fetch_posting_empty_form_data(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+const fd = new FormData();
+fd.append('label', 'one');
+fetch('/widgets', { method: 'POST', body: fd });
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertSame(Severity::High, $result->getIssues()[0]->severity);
+    }
+
+    public function test_warns_js_fetch_posting_empty_form_data(): void
+    {
+        $js = <<<'JS'
+const fd = new FormData();
+fd.append('label', 'one');
+fetch('/widgets', { method: 'POST', body: fd });
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertSame(Severity::Medium, $result->getIssues()[0]->severity);
+    }
+
+    public function test_passes_jquery_ajax_when_unscanned_bootstrap_js_sets_up_csrf_header(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/js/bootstrap.js' => $this->ajaxSetupWithCsrfHeader(),
+            'resources/views/widgets.blade.php' => $this->bladeJqueryPost(),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app', 'config', 'database', 'routes', 'resources/views']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_jquery_ajax_when_unscanned_app_js_sets_up_csrf_header(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/js/app.js' => $this->ajaxSetupWithCsrfHeader(),
+            'resources/views/widgets.blade.php' => $this->bladeJqueryPost(),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app', 'config', 'database', 'routes', 'resources/views']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_excluded_bootstrap_js_gives_no_ajax_setup_credit(): void
+    {
+        $tempDir = $this->createTempDirectory([
+            'resources/js/bootstrap.js' => $this->ajaxSetupWithCsrfHeader(),
+            'resources/views/widgets.blade.php' => $this->bladeJqueryPost(),
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['app', 'config', 'database', 'routes', 'resources/views']);
+        $analyzer->setExcludePatterns(['resources/js/bootstrap.js']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertSame(Severity::High, $result->getIssues()[0]->severity);
+    }
+
+    public function test_passes_blade_fetch_posting_form_data_variable(): void
+    {
+        $blade = <<<'BLADE'
+<form id="widget" method="POST" action="/widgets">
+    @csrf
+    <input name="label">
+</form>
+<script>
+const form = document.getElementById('widget');
+form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const payload = new FormData(form);
+    fetch(form.action, { method: 'POST', body: payload });
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_blade_fetch_posting_form_data_variable_as_shorthand_body(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+const form = document.getElementById('widget');
+form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const body = new FormData(form);
+    fetch(form.action, { method: 'POST', body });
+});
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_js_fetch_posting_form_data_assigned_without_declaration(): void
+    {
+        $js = <<<'JS'
+let payload;
+payload = new FormData(document.getElementById('widget'));
+fetch('/widgets', {
+    method: 'POST',
+    body: payload
+});
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_passes_js_jquery_ajax_posting_form_data_variable(): void
+    {
+        $js = <<<'JS'
+const payload = new FormData(document.getElementById('widget'));
+$.ajax({
+    url: '/widgets',
+    method: 'POST',
+    data: payload,
+    processData: false,
+    contentType: false
+});
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+    }
+
+    public function test_fails_blade_fetch_posting_a_different_variable_than_the_form_data(): void
+    {
+        $blade = <<<'BLADE'
+<script>
+const first = new FormData(document.getElementById('widget'));
+const second = JSON.stringify({ label: 'one' });
+fetch('/widgets', { method: 'POST', body: second });
+</script>
+BLADE;
+
+        $tempDir = $this->createTempDirectory(['resources/views/widgets.blade.php' => $blade]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertFailed($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertSame(Severity::High, $result->getIssues()[0]->severity);
+    }
+
+    public function test_warns_js_fetch_posting_a_different_variable_than_the_form_data(): void
+    {
+        $js = <<<'JS'
+const first = new FormData(document.getElementById('widget'));
+const second = JSON.stringify({ label: 'one' });
+fetch('/widgets', { method: 'POST', body: second });
+JS;
+
+        $tempDir = $this->createTempDirectory(['resources/js/widgets.js' => $js]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['resources']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertWarning($result);
+        $this->assertIssueCount(1, $result);
+        $this->assertSame(Severity::Medium, $result->getIssues()[0]->severity);
+    }
+
+    private function ajaxSetupWithCsrfHeader(): string
+    {
+        return <<<'JS'
+$.ajaxSetup({
+    headers: { 'X-CSRF-TOKEN': document.querySelector('meta[name="csrf-token"]').content }
+});
+JS;
+    }
+
+    private function bladeJqueryPost(): string
+    {
+        return <<<'BLADE'
+<script>
+$.ajax({
+    url: '/widgets',
+    method: 'POST',
+    data: { label: 'one' }
+});
+</script>
+BLADE;
     }
 
     // ==================== CSRF Middleware Exception Tests (9 tests) ====================

@@ -5465,6 +5465,96 @@ PHP;
             'web auth before a hyphen' => ['routes/web.php', "Route::post('/auth-session', [SessionController::class, 'store']);", 'Login route "/auth-session" lacks rate limiting protection'],
             'api POST oauth token' => ['routes/api.php', "Route::post('/oauth/token', [AccessTokenController::class, 'issueToken']);", 'API authentication route "/oauth/token" lacks rate limiting protection'],
             'api POST auth' => ['routes/api.php', "Route::post('/auth', [SessionController::class, 'store']);", 'API authentication route "/auth" lacks rate limiting protection'],
+            'api POST token' => ['routes/api.php', "Route::post('/token', [IssueTokenController::class, 'store']);", 'API authentication route "/token" lacks rate limiting protection'],
+            'api POST token under oauth' => ['routes/api.php', "Route::post('/oauth/token', [IssueTokenController::class, 'store']);", 'API authentication route "/oauth/token" lacks rate limiting protection'],
+            'api POST token under sanctum' => ['routes/api.php', "Route::post('/sanctum/token', [IssueTokenController::class, 'store']);", 'API authentication route "/sanctum/token" lacks rate limiting protection'],
+            'api POST token before another segment' => ['routes/api.php', "Route::post('/token/renew', [IssueTokenController::class, 'renew']);", 'API authentication route "/token/renew" lacks rate limiting protection'],
+            'api POST token after another segment' => ['routes/api.php', "Route::post('/handset/token', [IssueTokenController::class, 'store']);", 'API authentication route "/handset/token" lacks rate limiting protection'],
+            'api POST token without a leading slash' => ['routes/api.php', "Route::post('token', [IssueTokenController::class, 'store']);", 'API authentication route "token" lacks rate limiting protection'],
+            'api POST token before a query string' => ['routes/api.php', "Route::post('/token?grant=password', [IssueTokenController::class, 'store']);", 'API authentication route "/token?grant=password" lacks rate limiting protection'],
+            'api any on a token segment' => ['routes/api.php', "Route::any('/handset/token', [IssueTokenController::class, 'store']);", 'API authentication route "/handset/token" lacks rate limiting protection'],
+            'api POST auth login' => ['routes/api.php', "Route::post('/auth/login', [SessionController::class, 'store']);", 'API authentication route "/auth/login" lacks rate limiting protection'],
+            'api any on an auth login' => ['routes/api.php', "Route::any('/auth/login', [SessionController::class, 'store']);", 'API authentication route "/auth/login" lacks rate limiting protection'],
+            'api match listing POST beside GET' => ['routes/api.php', "Route::match(['GET', 'POST'], '/auth/login', [SessionController::class, 'store']);", 'API authentication route "/auth/login" lacks rate limiting protection'],
+            'api resource on auth' => ['routes/api.php', "Route::resource('auth', SessionController::class);", 'API authentication route "auth" lacks rate limiting protection'],
+            'api string controller on auth' => ['routes/api.php', "Route::controller('auth', 'SessionController');", 'API authentication route "auth" lacks rate limiting protection'],
+        ];
+    }
+
+    /**
+     * @dataProvider apiRouteThatTakesNoCredentialsProvider
+     */
+    #[DataProvider('apiRouteThatTakesNoCredentialsProvider')]
+    public function test_api_route_that_takes_no_credentials_is_not_a_login_route(string $route): void
+    {
+        $result = $this->analyzeApp([
+            'routes/api.php' => "<?php\n\n{$route}\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function apiRouteThatTakesNoCredentialsProvider(): array
+    {
+        return [
+            'POST under a plural tokens segment' => ["Route::post('/tokens/issue', function () { return 1; });"],
+            'POST to a hyphenated push token' => ["Route::post('/push-token', [PushTokenController::class, 'store'])->middleware('auth:sanctum');"],
+            'POST to a hyphenated device token' => ["Route::post('/handset-token', [HandsetTokenController::class, 'store']);"],
+            'POST to personal access tokens' => ["Route::post('/personal-access-tokens', [AccessTokenListController::class, 'store']);"],
+            'POST to a token route parameter' => ["Route::post('/invites/{token}/accept', [InviteController::class, 'accept']);"],
+            'any under a plural tokens segment' => ["Route::any('/tokens/rotate', [TokenRotationController::class, 'rotate']);"],
+            'match listing only POST under a plural tokens segment' => ["Route::match(['POST'], '/tokens/rotate', [TokenRotationController::class, 'rotate']);"],
+            'GET to a provider redirect under auth' => ["Route::get('/auth/{driver}/redirect', [SocialSessionController::class, 'redirect']);"],
+            'GET to a provider callback under auth' => ["Route::get('/auth/{driver}/callback', [SocialSessionController::class, 'callback']);"],
+            'GET to the signed-in user under auth' => ["Route::get('/auth/profile', [ProfileController::class, 'show']);"],
+            'GET to a provider callback under login' => ["Route::get('/login/{driver}/callback', [SocialSessionController::class, 'callback']);"],
+            'GET to signin' => ["Route::get('/signin', [SignInPageController::class, 'show']);"],
+            'match listing only GET' => ["Route::match(['GET'], '/auth/{driver}/redirect', [SocialSessionController::class, 'redirect']);"],
+            'match listing GET and HEAD' => ["Route::match(['get', 'head'], '/login/{driver}', [SocialSessionController::class, 'redirect']);"],
+        ];
+    }
+
+    /**
+     * @dataProvider throttledApiRouteThatTakesNoCredentialsProvider
+     */
+    #[DataProvider('throttledApiRouteThatTakesNoCredentialsProvider')]
+    public function test_throttled_api_route_that_takes_no_credentials_still_covers_its_controller(string $route): void
+    {
+        $result = $this->analyzeApp([
+            'app/Http/Controllers/AuthController.php' => $this->bareAuthController(),
+            'routes/api.php' => "<?php\n\nuse App\\Http\\Controllers\\AuthController;\n\n{$route}\n",
+        ]);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @dataProvider throttledApiRouteThatTakesNoCredentialsProvider
+     */
+    #[DataProvider('throttledApiRouteThatTakesNoCredentialsProvider')]
+    public function test_unthrottled_api_route_that_takes_no_credentials_leaves_its_controller_reported(string $route): void
+    {
+        $result = $this->analyzeApp([
+            'app/Http/Controllers/AuthController.php' => $this->bareAuthController(),
+            'routes/api.php' => "<?php\n\nuse App\\Http\\Controllers\\AuthController;\n\n".str_replace("->middleware('throttle:6,1')", '', $route)."\n",
+        ]);
+
+        $this->assertFailed($result);
+        $this->assertSame(['Authentication method AuthController::login() lacks rate limiting'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function throttledApiRouteThatTakesNoCredentialsProvider(): array
+    {
+        return [
+            'GET under auth' => ["Route::get('/auth/{driver}/callback', [AuthController::class, 'login'])->middleware('throttle:6,1');"],
+            'POST under a plural tokens segment' => ["Route::post('/tokens/issue', [AuthController::class, 'login'])->middleware('throttle:6,1');"],
+            'POST to a hyphenated push token' => ["Route::post('/push-token', [AuthController::class, 'login'])->middleware('throttle:6,1');"],
         ];
     }
 
@@ -8675,7 +8765,7 @@ PHP;
         return [
             'GET and HEAD in a web file' => ['routes/web.php', "['GET', 'HEAD']", null],
             'POST in an API file' => ['routes/api.php', "['POST']", 'API authentication route "/session/login" lacks rate limiting protection'],
-            'GET in an API file' => ['routes/api.php', "['GET']", 'API authentication route "/session/login" lacks rate limiting protection'],
+            'GET in an API file' => ['routes/api.php', "['GET']", null],
             'methods in a variable' => ['routes/web.php', '$methods', null],
             'a computed method' => ['routes/web.php', "[config('auth.method')]", null],
         ];
@@ -8760,7 +8850,7 @@ PHP;
             'two chained API routes on one line report the last' => ['routes/api.php', "<?php\n\nRoute::name('a')->post('/login', [SessionController::class, 'store']); Route::name('b')->post('/signin', [SignInController::class, 'store']);\n", ['API authentication route "/signin" lacks rate limiting protection']],
             'Auth::routes() beside a throttled route on the router' => ['routes/web.php', "<?php\n\nAuth::routes(); app('router')->middleware('throttle:5,1')->post('/x', [XController::class, 'store']);\n", ['Auth::routes() includes login endpoint without explicit rate limiting']],
             'a string controller beside a throttled route on the router' => ['routes/web.php', "<?php\n\nRoute::controller('auth', 'AuthController'); app('router')->middleware('throttle:5,1')->post('/x', [XController::class, 'store']);\n", ['Login route "auth" lacks rate limiting protection']],
-            'a lookup on the facade route collection' => ['routes/api.php', "<?php\n\nRoute::getRoutes()->get('auth/login');\n", ['API authentication route "auth/login" lacks rate limiting protection']],
+            'a lookup on the facade route collection' => ['routes/api.php', "<?php\n\nRoute::getRoutes()->get('auth/login');\n", []],
             'a route on the container router beside a written one' => ['routes/web.php', "<?php\n\nRoute::post('/session/login', [SessionController::class, 'store']); app('router')->middleware('throttle:5,1')->post('/x', [XController::class, 'store']);\n", ['Login route "/session/login" lacks rate limiting protection']],
         ];
     }

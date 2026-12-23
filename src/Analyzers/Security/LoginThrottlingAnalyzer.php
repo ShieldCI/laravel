@@ -690,8 +690,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                 $line = $call->name->getStartLine();
                 [$middleware, $excluded] = $this->chainMiddleware($call->var, $bootstrapParser);
                 $statements[$line] ??= ['middleware' => [], 'excluded' => []];
-                array_push($statements[$line]['middleware'], ...$middleware);
-                array_push($statements[$line]['excluded'], ...$excluded);
+                $this->recordActionMiddleware($call, $method, $line, $middleware, $excluded, $statements);
                 $this->recordRouteAction($call, $method, $line, $actions);
                 // A chain on the facade is read whatever its middleware, as it always was, and
                 // its URI as a plain string literal; its URI and action now by name too, and a
@@ -721,6 +720,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
             if ((in_array($method, self::ROUTE_VERBS, true) || $method === 'controller') && $this->registersOnFacade($call)) {
                 $line = $call->name->getStartLine();
                 $recorded = count($routes[$line] ?? []);
+                $this->recordActionMiddleware($call, $method, $line, [], [], $statements);
                 $this->recordRouteCall($call, $method, true, false, $source, $routes);
                 // A Route::controller('...') route is one the line reports too
                 if ($method === 'controller' && count($routes[$line] ?? []) > $recorded) {
@@ -762,8 +762,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
                 continue;
             }
             $statements[$line] ??= ['middleware' => [], 'excluded' => []];
-            array_push($statements[$line]['middleware'], ...$middleware);
-            array_push($statements[$line]['excluded'], ...$excluded);
+            $this->recordActionMiddleware($call, $method, $line, $middleware, $excluded, $statements);
             $this->recordRouteAction($call, $method, $line, $actions);
             $this->recordRouteCall($call, $method, false, false, $source, $routes);
         }
@@ -806,6 +805,62 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         }
 
         return $held;
+    }
+
+    /**
+     * Records the middleware a route verb call applies and excludes, under the line its verb
+     * is on: what the registrar chain before it gives ($chainMiddleware, $chainExcluded, see
+     * chainMiddleware()) and what its action array lists under 'middleware' and
+     * 'excluded_middleware', which Laravel's Route reads as its own. RouteRegistrar merges the
+     * action over the chain's attributes, so an action key replaces the chain's; a key whose
+     * value this cannot read (see middlewareUnread()) leaves the chain's in place too. Groups
+     * and a ->middleware(...) chained after the verb still add to both.
+     *
+     * The action is the verb's second argument, the third for match(), by position or by name
+     * (see routeArgument()), or a variable holding it (see heldValue()); a list such as
+     * [X::class, 'method'] has neither key. A resource route's second argument is its
+     * controller, not an action, so it is not read.
+     *
+     * @param  list<string>  $chainMiddleware
+     * @param  list<string>  $chainExcluded
+     * @param  array<int, array{middleware: list<string>, excluded: list<string>}>  $statements
+     */
+    private function recordActionMiddleware(Node\Expr\MethodCall|Node\Expr\StaticCall $call, string $verb, int $line, array $chainMiddleware, array $chainExcluded, array &$statements): void
+    {
+        $action = match ($verb) {
+            'match' => self::routeArgument($call, 2, 'action'),
+            'resource' => null,
+            default => self::routeArgument($call, 1, 'action'),
+        };
+        $attributes = $action !== null ? self::heldValue($action->value) : null;
+        $middleware = $this->actionAttributeMiddleware($attributes, 'middleware', $chainMiddleware);
+        $excluded = $this->actionAttributeMiddleware($attributes, 'excluded_middleware', $chainExcluded);
+        if ($middleware === [] && $excluded === []) {
+            return;
+        }
+
+        $statements[$line] ??= ['middleware' => [], 'excluded' => []];
+        array_push($statements[$line]['middleware'], ...$middleware);
+        array_push($statements[$line]['excluded'], ...$excluded);
+    }
+
+    /**
+     * The middleware a route's action lists under $key, 'middleware' or 'excluded_middleware',
+     * as resolved names, in place of the chain's: the chain's alone when the action is no
+     * array or has no such key, and kept beside the action's when its value names one this
+     * cannot read (see middlewareUnread()).
+     *
+     * @param  list<string>  $chain
+     * @return list<string>
+     */
+    private function actionAttributeMiddleware(?Node\Expr $attributes, string $key, array $chain): array
+    {
+        $value = $attributes instanceof Node\Expr\Array_ ? $this->arrayValue($attributes, $key) : null;
+        if ($value === null) {
+            return $chain;
+        }
+
+        return [...$this->middlewareUnread($value) ? $chain : [], ...$this->middlewareNamesIn($value)];
     }
 
     /**
@@ -1006,7 +1061,9 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
     /**
      * The controller method a route action calls: [X::class, 'method'], 'X@method',
      * an invokable X::class (__invoke), or a bare 'method' a Route::controller()
-     * group resolves, with no class. An X::class name is resolved against the
+     * group resolves, with no class, or under the 'uses' key of an action array of
+     * attributes, a string or an X::class only, as only a string there references a
+     * controller (see Router::actionReferencesController()). An X::class name is resolved against the
      * import table; an 'X@method' string is kept as written, as
      * controllersReferencedByRoute() keeps it.
      *
@@ -1015,6 +1072,12 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
     private function routeAction(Node\Expr $action): ?array
     {
         if ($action instanceof Node\Expr\Array_) {
+            // An action array of attributes names its controller under 'uses', which the router
+            // reads as one only when it is a string: 'X@method' or an invokable X::class
+            if (($uses = $this->arrayValue($action, 'uses')) !== null) {
+                return $uses instanceof Node\Scalar\String_ || $uses instanceof Node\Expr\ClassConstFetch ? $this->routeAction($uses) : null;
+            }
+
             $class = $action->items[0]->value ?? null;
             $method = $action->items[1]->value ?? null;
 

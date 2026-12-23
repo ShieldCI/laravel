@@ -223,8 +223,36 @@ class SilentFailureVisitor extends NodeVisitorAbstract
         private array $whitelistErrorSuppressionInstanceMethods = []
     ) {}
 
+    /**
+     * Mark checked error suppressions in the file's top-level statements.
+     *
+     * Statement lists nested in other nodes are marked when enterNode reaches
+     * their owner, which always happens before their ErrorSuppress nodes are visited.
+     *
+     * @param  array<Node>  $nodes
+     * @return array<Node>|null
+     */
+    public function beforeTraverse(array $nodes): ?array
+    {
+        $this->markCheckedErrorSuppressions($nodes);
+
+        return null;
+    }
+
     public function enterNode(Node $node): ?Node
     {
+        // Any node owning a statement list (function, method, closure, branch, loop, case, namespace)
+        if (property_exists($node, 'stmts') && is_array($node->stmts)) {
+            $this->markCheckedErrorSuppressions($node->stmts);
+        }
+
+        // A ternary on `@call()` or `$x = @call()` falls back on failure: `@call() ?: $default`
+        if ($node instanceof Node\Expr\Ternary) {
+            foreach ($this->getTernaryConditionSubjects($node, true) as $subject) {
+                $this->markInlineSuppression($subject);
+            }
+        }
+
         // Track current class name and whitelisted depth
         if ($node instanceof Node\Stmt\Class_) {
             $this->currentClass = $node->name?->toString();
@@ -351,6 +379,11 @@ class SilentFailureVisitor extends NodeVisitorAbstract
         if ($node instanceof Node\Expr\ErrorSuppress) {
             // Check if it's a whitelisted function call
             if ($this->isWhitelistedErrorSuppression($node->expr)) {
+                return null;
+            }
+
+            // The result is checked for failure, so the error is handled, not hidden
+            if ($node->getAttribute('shieldci_checked_suppression', false)) {
                 return null;
             }
 
@@ -545,6 +578,446 @@ class SilentFailureVisitor extends NodeVisitorAbstract
 
             return false; // Continue searching, don't short-circuit
         });
+    }
+
+    /**
+     * Mark ErrorSuppress nodes whose result is checked for failure, and whose failure is handled.
+     *
+     * Three shapes are credited: `$x = @call();` immediately followed by an if whose
+     * condition checks `$x` against false, a condition that checks the assignment
+     * itself, such as `if (($x = @call()) === false)`, and a condition that checks the
+     * call directly, such as `if (! @call())`. The check must be the next statement, so
+     * any code between the call and the check keeps the issue.
+     *
+     * The if or elseif body must hold a statement: it handles the failure for a failure
+     * check (`=== false`, `!`), and for a success check (`!== false`) it is the only
+     * code that reads the result, so the failure value is never used. A while condition
+     * credits a success check when the loop body is not empty, since leaving the loop
+     * is the failure path. A return or assignment of a ternary on `$x` right after
+     * `$x = @call();` is credited too, as a fallback for the failure value, and so is a
+     * returned `$x && ...` or a returned comparison of `@call()` with true or false.
+     *
+     * The assignment may also be the last statement of a branch of the preceding
+     * if/else, as in `if ($a) { $x = decode(); } else { $x = @call(); }`, or assign a
+     * ternary with `@call()` as one branch.
+     *
+     * @param  array<mixed>  $stmts
+     */
+    private function markCheckedErrorSuppressions(array $stmts): void
+    {
+        $stmts = array_values($stmts);
+
+        foreach ($stmts as $index => $stmt) {
+            $assignments = $this->getPrecedingAssignments($stmts[$index - 1] ?? null);
+
+            $ternary = $this->getStatementTernary($stmt);
+            if ($ternary !== null) {
+                foreach ($this->getTernaryConditionSubjects($ternary, false) as $subject) {
+                    $this->markAssignedVariableCheck($subject, $assignments);
+                }
+
+                continue;
+            }
+
+            if ($stmt instanceof Node\Stmt\Return_ && $stmt->expr !== null) {
+                $this->markReturnedCheck($stmt->expr, $assignments);
+
+                continue;
+            }
+
+            if ($stmt instanceof Node\Stmt\While_) {
+                if ($this->hasRealStatement($stmt->stmts)) {
+                    foreach ($this->getFailureChecks($stmt->cond) as $check) {
+                        if ($check['success']) {
+                            $this->markInlineSuppression($check['subject']);
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            if (! $stmt instanceof Node\Stmt\If_) {
+                continue;
+            }
+
+            $clauses = [[$stmt->cond, $stmt->stmts]];
+            foreach ($stmt->elseifs as $elseif) {
+                $clauses[] = [$elseif->cond, $elseif->stmts];
+            }
+
+            foreach ($clauses as $position => [$condition, $body]) {
+                if (! $this->hasRealStatement($body)) {
+                    continue;
+                }
+
+                foreach ($this->getFailureChecks($condition) as $check) {
+                    $this->markInlineSuppression($check['subject']);
+
+                    // The preceding assignment is checked only by the if's own condition, and only
+                    // by a check that runs every time: its call ran before any guard was evaluated
+                    if ($position === 0 && ! $check['inlineOnly']) {
+                        $this->markAssignedVariableCheck($check['subject'], $assignments);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Return the suppressed assignments a statement leaves for the next one to check.
+     *
+     * That is `$x = @call();` itself, or the last statement of each branch of an
+     * if/else, since every path through it ends there.
+     *
+     * @return array<array{variable: string, suppresses: array<Node\Expr\ErrorSuppress>}>
+     */
+    private function getPrecedingAssignments(mixed $previous): array
+    {
+        if ($previous instanceof Node\Stmt\Expression) {
+            $assignment = $this->getSuppressedAssignment($previous->expr);
+
+            return $assignment === null ? [] : [$assignment];
+        }
+
+        if (! $previous instanceof Node\Stmt\If_ || $previous->else === null) {
+            return [];
+        }
+
+        $branches = [$previous->stmts, $previous->else->stmts];
+        foreach ($previous->elseifs as $elseif) {
+            $branches[] = $elseif->stmts;
+        }
+
+        $assignments = [];
+        foreach ($branches as $branch) {
+            $last = end($branch);
+            if ($last instanceof Node\Stmt\Expression) {
+                $assignment = $this->getSuppressedAssignment($last->expr);
+                if ($assignment !== null) {
+                    $assignments[] = $assignment;
+                }
+            }
+        }
+
+        return $assignments;
+    }
+
+    /**
+     * Mark a preceding `$x = @call()` when the subject is a read of `$x`.
+     *
+     * @param  array<array{variable: string, suppresses: array<Node\Expr\ErrorSuppress>}>  $assignments
+     */
+    private function markAssignedVariableCheck(Node\Expr $subject, array $assignments): void
+    {
+        if (! $subject instanceof Node\Expr\Variable) {
+            return;
+        }
+
+        foreach ($assignments as $assignment) {
+            if ($subject->name === $assignment['variable']) {
+                $this->markSuppressions($assignment['suppresses']);
+            }
+        }
+    }
+
+    /**
+     * Credit a returned check: `return @call() === true;`, or `return $x && ...;`
+     * right after `$x = @call();`, where `$x` is read as truthy or checked against false.
+     *
+     * @param  array<array{variable: string, suppresses: array<Node\Expr\ErrorSuppress>}>  $assignments
+     */
+    private function markReturnedCheck(Node\Expr $expr, array $assignments): void
+    {
+        if ($expr instanceof Node\Expr\BinaryOp\Identical
+            || $expr instanceof Node\Expr\BinaryOp\Equal
+            || $expr instanceof Node\Expr\BinaryOp\NotIdentical
+            || $expr instanceof Node\Expr\BinaryOp\NotEqual) {
+            foreach ([[$expr->left, $expr->right], [$expr->right, $expr->left]] as [$side, $other]) {
+                if ($side instanceof Node\Expr\ErrorSuppress
+                    && $this->isCreditableSuppression($side)
+                    && $this->isBooleanConstant($other)) {
+                    $this->markSuppressions([$side]);
+                }
+            }
+
+            return;
+        }
+
+        if (! $expr instanceof Node\Expr\BinaryOp\BooleanAnd) {
+            return;
+        }
+
+        $this->markAssignedVariableCheck($expr->left, $assignments);
+        foreach ($this->getFailureChecks($expr->left) as $check) {
+            if ($check['success']) {
+                $this->markAssignedVariableCheck($check['subject'], $assignments);
+            }
+        }
+    }
+
+    /**
+     * @param  array<Node\Expr\ErrorSuppress>  $suppresses
+     */
+    private function markSuppressions(array $suppresses): void
+    {
+        foreach ($suppresses as $suppress) {
+            $suppress->setAttribute('shieldci_checked_suppression', true);
+        }
+    }
+
+    /**
+     * Return the ternary a statement returns or assigns, such as `return $x ? a : b;`.
+     */
+    private function getStatementTernary(mixed $stmt): ?Node\Expr\Ternary
+    {
+        if ($stmt instanceof Node\Stmt\Return_ && $stmt->expr instanceof Node\Expr\Ternary) {
+            return $stmt->expr;
+        }
+
+        if ($stmt instanceof Node\Stmt\Expression
+            && $stmt->expr instanceof Node\Expr\Assign
+            && $stmt->expr->expr instanceof Node\Expr\Ternary) {
+            return $stmt->expr->expr;
+        }
+
+        return null;
+    }
+
+    /**
+     * Return the expressions a ternary's condition tests: the condition itself as a
+     * truthiness test, and any expression it compares with false.
+     *
+     * Pass $inline as false when matching a preceding assignment, which leaves out
+     * checks that only credit a call made inside the condition.
+     *
+     * @return array<Node\Expr>
+     */
+    private function getTernaryConditionSubjects(Node\Expr\Ternary $ternary, bool $inline): array
+    {
+        $subjects = [$ternary->cond];
+        foreach ($this->getFailureChecks($ternary->cond) as $check) {
+            if ($inline || ! $check['inlineOnly']) {
+                $subjects[] = $check['subject'];
+            }
+        }
+
+        return $subjects;
+    }
+
+    /**
+     * Mark the suppression a condition checks in place: `@call()` or `$x = @call()`.
+     */
+    private function markInlineSuppression(Node\Expr $subject): void
+    {
+        if ($subject instanceof Node\Expr\ErrorSuppress && $this->isCreditableSuppression($subject)) {
+            $subject->setAttribute('shieldci_checked_suppression', true);
+
+            return;
+        }
+
+        $assignment = $this->getSuppressedAssignment($subject);
+        if ($assignment !== null) {
+            $this->markSuppressions($assignment['suppresses']);
+        }
+    }
+
+    /**
+     * Return the variable name and ErrorSuppress nodes of `$x = @call()`, or null for any other expression.
+     *
+     * The assigned value may also be a ternary with `@call()` as a branch, as in
+     * `$x = $cond ? $a : @call()`, since a check on `$x` covers either branch.
+     *
+     * @return array{variable: string, suppresses: array<Node\Expr\ErrorSuppress>}|null
+     */
+    private function getSuppressedAssignment(Node $expr): ?array
+    {
+        if (! $expr instanceof Node\Expr\Assign
+            || ! $expr->var instanceof Node\Expr\Variable
+            || ! is_string($expr->var->name)) {
+            return null;
+        }
+
+        $candidates = $expr->expr instanceof Node\Expr\Ternary
+            ? [$expr->expr->if, $expr->expr->else]
+            : [$expr->expr];
+
+        $suppresses = [];
+        foreach ($candidates as $candidate) {
+            if ($candidate instanceof Node\Expr\ErrorSuppress && $this->isCreditableSuppression($candidate)) {
+                $suppresses[] = $candidate;
+            }
+        }
+
+        return $suppresses === [] ? null : ['variable' => $expr->var->name, 'suppresses' => $suppresses];
+    }
+
+    /**
+     * Only a call named in the code can be credited: its return value reports the failure.
+     *
+     * A dynamic call is never credited, and a suppressed instantiation, variable, array
+     * or property read has no failure value to check.
+     */
+    private function isCreditableSuppression(Node\Expr\ErrorSuppress $node): bool
+    {
+        $expr = $node->expr;
+
+        if ($expr instanceof Node\Expr\NullsafeMethodCall) {
+            return $expr->name instanceof Node\Identifier;
+        }
+
+        if (! $expr instanceof Node\Expr\FuncCall
+            && ! $expr instanceof Node\Expr\MethodCall
+            && ! $expr instanceof Node\Expr\StaticCall) {
+            return false;
+        }
+
+        return ! $this->isDynamicCall($expr);
+    }
+
+    /**
+     * @param  array<Node\Stmt>  $stmts
+     */
+    private function hasRealStatement(array $stmts): bool
+    {
+        foreach ($stmts as $stmt) {
+            if (! $stmt instanceof Node\Stmt\Nop) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Return the expressions a condition compares with false, and the check's direction.
+     *
+     * A failure check (`=== false`, `== false`, `!`) is true when the call failed and
+     * still decides the branch through `||`. A success check (`!== false`, `!= false`,
+     * or a bare truthiness test such as `if ($x)`) is true when the call succeeded and
+     * still decides the branch through `&&`. The right operand of `&&` only runs once
+     * the left is true, so a failure check there decides the branch too, but only for a
+     * call made inside that operand: such a check is flagged inlineOnly. A type check
+     * (`is_array($x)`, `$x instanceof Foo`) is a success check, and a failure check
+     * when negated.
+     *
+     * @return array<array{subject: Node\Expr, success: bool, inlineOnly: bool}>
+     */
+    private function getFailureChecks(Node\Expr $condition): array
+    {
+        if ($condition instanceof Node\Expr\BinaryOp\BooleanOr || $condition instanceof Node\Expr\BinaryOp\BooleanAnd) {
+            $isAnd = $condition instanceof Node\Expr\BinaryOp\BooleanAnd;
+            $checks = [];
+
+            foreach ([[$condition->left, $condition->right, false], [$condition->right, $condition->left, true]] as [$operand, $other, $isRight]) {
+                // `$x === false && $raw !== serialize(false)` tells a failed unserialize() from a stored false
+                $decidesBranch = ! $isAnd || $this->isSerializedFalseComparison($other);
+                // The right operand of `&&` runs only once the left is true, so a call made inside it fails exactly
+                // when its failure check is true; a call made before the condition ran whatever the left side was
+                $guarded = $isAnd && $isRight && ! $decidesBranch;
+
+                foreach ($this->getFailureChecks($operand) as $check) {
+                    if ($check['success'] ? $isAnd : ($decidesBranch || $guarded)) {
+                        $check['inlineOnly'] = $check['inlineOnly'] || (! $check['success'] && $guarded);
+                        $checks[] = $check;
+                    }
+                }
+            }
+
+            return $checks;
+        }
+
+        if ($condition instanceof Node\Expr\BooleanNot) {
+            return [['subject' => $this->getTypeCheckSubject($condition->expr) ?? $condition->expr, 'success' => false, 'inlineOnly' => false]];
+        }
+
+        $typeChecked = $this->getTypeCheckSubject($condition);
+        if ($typeChecked !== null) {
+            return [['subject' => $typeChecked, 'success' => true, 'inlineOnly' => false]];
+        }
+
+        if ($condition instanceof Node\Expr\BinaryOp\Identical
+            || $condition instanceof Node\Expr\BinaryOp\Equal
+            || $condition instanceof Node\Expr\BinaryOp\NotIdentical
+            || $condition instanceof Node\Expr\BinaryOp\NotEqual) {
+            $success = $condition instanceof Node\Expr\BinaryOp\NotIdentical
+                || $condition instanceof Node\Expr\BinaryOp\NotEqual;
+
+            if ($this->isFalseConstant($condition->right)) {
+                return [['subject' => $condition->left, 'success' => $success, 'inlineOnly' => false]];
+            }
+            if ($this->isFalseConstant($condition->left)) {
+                return [['subject' => $condition->right, 'success' => $success, 'inlineOnly' => false]];
+            }
+        }
+
+        // A bare `@call()`, `$x = @call()` or `$x` is a truthiness test of the result
+        if ($condition instanceof Node\Expr\ErrorSuppress
+            || $condition instanceof Node\Expr\Assign
+            || $condition instanceof Node\Expr\Variable) {
+            return [['subject' => $condition, 'success' => true, 'inlineOnly' => false]];
+        }
+
+        return [];
+    }
+
+    /**
+     * Return the expression a type check tests: `$x` in `is_array($x)` or `$x instanceof Foo`.
+     */
+    private function getTypeCheckSubject(Node\Expr $expr): ?Node\Expr
+    {
+        if ($expr instanceof Node\Expr\Instanceof_) {
+            return $expr->expr;
+        }
+
+        if ($expr instanceof Node\Expr\FuncCall
+            && $expr->name instanceof Node\Name
+            && in_array($expr->name->toLowerString(), ['is_array', 'is_string', 'is_int', 'is_resource', 'is_object'], true)
+            && isset($expr->args[0])
+            && $expr->args[0] instanceof Node\Arg) {
+            return $expr->args[0]->value;
+        }
+
+        return null;
+    }
+
+    private function isFalseConstant(Node\Expr $expr): bool
+    {
+        return $expr instanceof Node\Expr\ConstFetch && $expr->name->toLowerString() === 'false';
+    }
+
+    private function isBooleanConstant(Node\Expr $expr): bool
+    {
+        return $expr instanceof Node\Expr\ConstFetch
+            && in_array($expr->name->toLowerString(), ['true', 'false'], true);
+    }
+
+    /**
+     * Check for a test that the input is not the serialized form of false: `!== serialize(false)` or `!= 'b:0;'`.
+     */
+    private function isSerializedFalseComparison(Node\Expr $expr): bool
+    {
+        if (! $expr instanceof Node\Expr\BinaryOp\NotIdentical
+            && ! $expr instanceof Node\Expr\BinaryOp\NotEqual) {
+            return false;
+        }
+
+        foreach ([$expr->left, $expr->right] as $side) {
+            if ($side instanceof Node\Scalar\String_ && $side->value === 'b:0;') {
+                return true;
+            }
+
+            if ($side instanceof Node\Expr\FuncCall
+                && $side->name instanceof Node\Name
+                && $side->name->toLowerString() === 'serialize'
+                && count($side->args) === 1
+                && $side->args[0] instanceof Node\Arg
+                && $this->isFalseConstant($side->args[0]->value)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function isLoggingOrReportingStatement(Node $stmt): bool
@@ -1093,22 +1566,17 @@ class SilentFailureVisitor extends NodeVisitorAbstract
             return Severity::High;
         }
 
-        // Dynamic function @$func() = High
-        if ($expr instanceof Node\Expr\FuncCall && ! $expr->name instanceof Node\Name) {
-            return Severity::High;
-        }
+        return $this->isDynamicCall($expr) ? Severity::High : Severity::Medium;
+    }
 
-        // Dynamic static @$class::method() = High
-        if ($expr instanceof Node\Expr\StaticCall && ! $expr->class instanceof Node\Name) {
-            return Severity::High;
-        }
-
-        // Dynamic instance @$obj->$method() = High
-        if ($expr instanceof Node\Expr\MethodCall && ! $expr->name instanceof Node\Identifier) {
-            return Severity::High;
-        }
-
-        return Severity::Medium;
+    /**
+     * Dynamic function @$func(), dynamic static @$class::method() or dynamic instance @$obj->$method().
+     */
+    private function isDynamicCall(Node\Expr $expr): bool
+    {
+        return ($expr instanceof Node\Expr\FuncCall && ! $expr->name instanceof Node\Name)
+            || ($expr instanceof Node\Expr\StaticCall && ! $expr->class instanceof Node\Name)
+            || ($expr instanceof Node\Expr\MethodCall && ! $expr->name instanceof Node\Identifier);
     }
 
     /**

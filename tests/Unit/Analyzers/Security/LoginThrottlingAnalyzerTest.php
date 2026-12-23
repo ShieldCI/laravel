@@ -10113,4 +10113,122 @@ PHP]));
             'a folder' => ['app/Legacy'],
         ];
     }
+
+    /**
+     * A route's action array names middleware Laravel's Route reads as the route's own (#605).
+     *
+     * @dataProvider actionArrayMiddlewareProvider
+     */
+    #[DataProvider('actionArrayMiddlewareProvider')]
+    public function test_action_array_middleware_throttles_the_route(string $routes): void
+    {
+        $result = $this->analyzeActionArrayRoutes($routes);
+
+        $this->assertPassed($result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function actionArrayMiddlewareProvider(): array
+    {
+        $use = "use Illuminate\\Support\\Facades\\Route;\n";
+
+        return [
+            'string value' => ["{$use}Route::post('/signin', ['middleware' => 'throttle:6,1', 'uses' => 'SessionController@store']);"],
+            'list value' => ["{$use}Route::post('/signin', ['middleware' => ['web', 'throttle:6,1'], 'uses' => 'SessionController@store']);"],
+            'uses before middleware' => ["{$use}Route::post('/signin', ['uses' => 'SessionController@store', 'middleware' => 'throttle:6,1']);"],
+            'uses as a callable array' => ["{$use}Route::post('/signin', ['middleware' => 'throttle:6,1', 'uses' => [SessionController::class, 'store']]);"],
+            'match' => ["{$use}Route::match(['post'], '/signin', ['middleware' => 'throttle:6,1', 'uses' => 'SessionController@store']);"],
+            'router variable' => ["\$router = app('router');\n\$router->post('/signin', ['middleware' => 'throttle:6,1', 'uses' => 'SessionController@store']);"],
+            'aliased facade' => ["use Illuminate\\Support\\Facades\\Route as R;\nR::post('/signin', ['middleware' => 'throttle:6,1', 'uses' => 'SessionController@store']);"],
+            'action exclusion replaces the chain exclusion in a throttled group' => ["{$use}Route::middleware('throttle:6,1')->group(function () {\n    Route::withoutMiddleware('throttle:6,1')->post('/signin', ['excluded_middleware' => 'auth', 'uses' => 'SessionController@store']);\n});"],
+            'group middleware merges with the action middleware' => ["{$use}Route::middleware('throttle:6,1')->group(function () {\n    Route::post('/signin', ['middleware' => 'web', 'uses' => 'SessionController@store']);\n});"],
+            'middleware chained after the verb adds to the action middleware' => ["{$use}Route::middleware('web')->post('/signin', ['middleware' => 'auth', 'uses' => 'SessionController@store'])->middleware('throttle:6,1');"],
+            'unreadable action middleware keeps the chain middleware' => ["{$use}Route::middleware('throttle:6,1')->post('/signin', ['middleware' => config('auth.signin_middleware'), 'uses' => 'SessionController@store']);"],
+            'action array held in a variable' => ["{$use}\$a = ['middleware' => 'throttle:6,1', 'uses' => 'A@b'];\nRoute::post('/signin', \$a);"],
+            'excluded middleware of another name in a throttled group' => ["{$use}Route::middleware('throttle:6,1')->group(function () {\n    Route::post('/signin', ['excluded_middleware' => 'throttle:10,1', 'uses' => 'SessionController@store']);\n});"],
+        ];
+    }
+
+    /**
+     * @dataProvider actionArrayWithoutThrottleProvider
+     */
+    #[DataProvider('actionArrayWithoutThrottleProvider')]
+    public function test_action_array_without_a_throttle_still_reports(string $routes): void
+    {
+        $result = $this->analyzeActionArrayRoutes($routes);
+
+        $this->assertSame(['Login route "/signin" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function actionArrayWithoutThrottleProvider(): array
+    {
+        $use = "use Illuminate\\Support\\Facades\\Route;\n";
+
+        return [
+            'plain action' => ["{$use}Route::post('/signin', 'SessionController@store');"],
+            'only uses' => ["{$use}Route::post('/signin', ['uses' => 'SessionController@store']);"],
+            'middleware without a throttle' => ["{$use}Route::post('/signin', ['middleware' => 'auth', 'uses' => 'SessionController@store']);"],
+            'excluded middleware in a throttled group' => ["{$use}Route::middleware('throttle:6,1')->group(function () {\n    Route::post('/signin', ['excluded_middleware' => 'throttle:6,1', 'uses' => 'SessionController@store']);\n});"],
+            'excluded middleware list in a throttled group' => ["{$use}Route::middleware('throttle:6,1')->group(function () {\n    Route::post('/signin', ['excluded_middleware' => ['auth', 'throttle:6,1'], 'uses' => 'SessionController@store']);\n});"],
+            'action middleware replaces the chain middleware' => ["{$use}Route::middleware('throttle:6,1')->post('/signin', ['middleware' => 'web', 'uses' => 'SessionController@store']);"],
+            'action middleware replaces the chain middleware of a held registrar' => ["{$use}\$guest = Route::middleware('throttle:6,1');\n\$guest->post('/signin', ['middleware' => 'web', 'uses' => 'SessionController@store']);"],
+            'action array held in a variable replaces the chain middleware' => ["{$use}\$a = ['middleware' => 'web', 'uses' => 'A@b'];\nRoute::middleware('throttle:6,1')->post('/signin', \$a);"],
+            'excluded middleware under a throttled router variable group' => ["\$router = app('router');\n\$router->group(['middleware' => 'throttle:6,1'], function (\$router) {\n    \$router->post('/signin', ['excluded_middleware' => 'throttle:6,1', 'uses' => 'SessionController@store']);\n});"],
+        ];
+    }
+
+    /**
+     * An action array's 'uses' key names the route's controller, as the plain forms do (#605).
+     *
+     * @dataProvider actionArrayUsesProvider
+     */
+    #[DataProvider('actionArrayUsesProvider')]
+    public function test_action_array_uses_names_the_controller(string $construct, string $action, bool $throttled): void
+    {
+        $controller = "<?php\n\nnamespace App\\Http\\Controllers;\n\nclass SessionController extends Controller\n{\n    {$construct}\n\n    public function store() {}\n}\n";
+
+        $result = $this->analyzeApp([
+            'app/Http/Controllers/SessionController.php' => $controller,
+            'routes/web.php' => "<?php\n\nuse App\\Http\\Controllers\\SessionController;\nuse Illuminate\\Support\\Facades\\Route;\n\nRoute::post('/signin', {$action});\n",
+        ]);
+
+        $this->assertSame($throttled ? [] : ['Login route "/signin" lacks rate limiting protection'], $this->issueMessages($result));
+    }
+
+    /**
+     * @return array<string, array{string, string, bool}>
+     */
+    public static function actionArrayUsesProvider(): array
+    {
+        $throttles = "public function __construct()\n    {\n        \$this->middleware('throttle:6,1');\n    }";
+        $plain = "public function __construct()\n    {\n        \$this->middleware('auth');\n    }";
+
+        return [
+            'plain callable array' => [$throttles, "[SessionController::class, 'store']", true],
+            'plain string' => [$throttles, "'App\\Http\\Controllers\\SessionController@store'", true],
+            'uses callable array, which references no controller' => [$throttles, "['uses' => [SessionController::class, 'store']]", false],
+            'uses string' => [$throttles, "['uses' => 'App\\Http\\Controllers\\SessionController@store']", true],
+            'uses beside middleware' => [$throttles, "['middleware' => 'web', 'uses' => 'App\\Http\\Controllers\\SessionController@store']", true],
+            'uses callable array without a throttle' => [$plain, "['uses' => [SessionController::class, 'store']]", false],
+            'uses string without a throttle' => [$plain, "['uses' => 'App\\Http\\Controllers\\SessionController@store']", false],
+        ];
+    }
+
+    private function analyzeActionArrayRoutes(string $routes): ResultInterface
+    {
+        $tempDir = $this->createTempDirectory([
+            'routes/web.php' => "<?php\n\n{$routes}\n",
+        ]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['routes']);
+
+        return $analyzer->analyze();
+    }
 }

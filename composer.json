@@ -89,6 +89,7 @@
         "preferred-install": "dist",
         "audit": {
             "ignore": {
+                "PKSA-tncg-n8t3-8p29": "Dev-only: laravel/serializable-closure 1.x, required by Laravel 9 and 10, pulled via orchestra/testbench for testing older Laravel versions",
                 "PKSA-dsy9-9bhh-pkx6": "Dev-only: laravel/pint formatter; every fixed release requires PHP 8.3, so blocking it leaves the PHP 8.1 and 8.2 jobs unable to install",
                 "PKSA-d5tc-s1qs-h781": "Dev-only: Laravel framework advisory pulled via orchestra/testbench for testing older Laravel versions",
                 "PKSA-m5cs-t1y6-qpcs": "Dev-only: Laravel framework advisory pulled via orchestra/testbench for testing older Laravel versions",

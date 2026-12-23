@@ -9244,6 +9244,87 @@ PHP;
         $this->assertPassed($result);
     }
 
+    /**
+     * $this->loadRoutesFrom(X) is require X (see ServiceProvider::loadRoutesFrom()), so each
+     * shape gets the verdict its require twin gets
+     *
+     * @dataProvider loadRoutesFromParityProvider
+     *
+     * @param  array<string, string>  $files
+     */
+    #[DataProvider('loadRoutesFromParityProvider')]
+    public function test_load_routes_from_in_a_provider_is_read_as_a_require(array $files, ?string $reported): void
+    {
+        $result = $this->analyzeApp($files);
+
+        if ($reported !== null) {
+            $this->assertSame([$reported], $this->issueMessages($result));
+        } else {
+            $this->assertPassed($result);
+        }
+    }
+
+    /**
+     * Each shape twice, once loading through require and once through loadRoutesFrom()
+     *
+     * @return array<string, array{array<string, string>, ?string}>
+     */
+    public static function loadRoutesFromParityProvider(): array
+    {
+        $partner = "<?php\n\nRoute::post('/session/login', [SessionController::class, 'store']);\n";
+        $prefixed = "<?php\n\nRoute::post('/login', [SessionController::class, 'store']);\n";
+        $token = "<?php\n\nRoute::post('/oauth/token', [TokenController::class, 'issue']);\n";
+        $login = 'Login route "/session/login" lacks rate limiting protection';
+        $apiGroup = "Route::middleware('api')->prefix('api')->group(function () {\n            {load}\n        });";
+        $bootstrap = "<?php\n\nuse Illuminate\\Foundation\\Application;\n\nreturn Application::configure(basePath: dirname(__DIR__))\n    ->withRouting(\n        web: __DIR__.'/../routes/web.php',\n    )\n    ->create();\n";
+        $kernel = "<?php\n\nnamespace App\\Http;\n\nuse Illuminate\\Foundation\\Http\\Kernel as HttpKernel;\n\nclass Kernel extends HttpKernel\n{\n    protected \$middlewareGroups = [\n        'web' => [\n            \\Illuminate\\Session\\Middleware\\StartSession::class,\n        ],\n        'api' => [\n            \\Illuminate\\Routing\\Middleware\\SubstituteBindings::class,\n        ],\n    ];\n}\n";
+        $routeProvider = "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Foundation\\Support\\Providers\\RouteServiceProvider as ServiceProvider;\nuse Illuminate\\Support\\Facades\\Route;\n\nclass RouteServiceProvider extends ServiceProvider\n{\n    public function boot(): void\n    {\n        \$this->routes(function () {\n            Route::middleware('web')->group(base_path('routes/web.php'));\n\n            {boot}\n        });\n    }\n}\n";
+        $base = "base_path('routes/partner.php')";
+        $l11 = fn (string $boot, string $routes = '') => [
+            'bootstrap/app.php' => $bootstrap,
+            'app/Providers/AppServiceProvider.php' => self::bootingProvider('AppServiceProvider', $boot),
+            'routes/web.php' => '<?php',
+            'routes/partner.php' => $routes !== '' ? $routes : $partner,
+        ];
+        $l10 = fn (string $boot, string $routes) => [
+            'app/Http/Kernel.php' => $kernel,
+            'app/Providers/RouteServiceProvider.php' => str_replace('{boot}', $boot, $routeProvider),
+            'routes/web.php' => '<?php',
+            'routes/partner.php' => $routes,
+        ];
+
+        $shapes = [
+            'throttled group in AppServiceProvider' => [$l11("Route::middleware(['web', 'throttle:5,1'])->group(function () {\n            {load}\n        });"), $base, null],
+            'throttled group in RouteServiceProvider' => [[
+                'app/Http/Kernel.php' => $kernel,
+                'app/Providers/RouteServiceProvider.php' => str_replace('{boot}', "Route::middleware(['web', 'throttle:5,1'])->group(function () {\n                {load}\n            });", $routeProvider),
+                'routes/web.php' => '<?php',
+                'routes/partner.php' => $partner,
+            ], $base, null],
+            'throttled group loading a __DIR__ path' => [$l11("Route::middleware(['web', 'throttle:5,1'])->group(function () {\n            {load}\n        });"), "__DIR__.'/../../routes/partner.php'", null],
+            'throttled group through array attributes' => [$l11("Route::group(['middleware' => ['web', 'throttle:5,1']], function () {\n            {load}\n        });"), $base, null],
+            'throttled prefixed group' => [$l11("Route::prefix('session')->middleware(['web', 'throttle:5,1'])->group(function () {\n            {load}\n        });", $prefixed), $base, null],
+            'throttled group in a booted callback' => [$l11("\$this->app->booted(function () {\n            Route::middleware(['web', 'throttle:5,1'])->group(function () {\n                {load}\n            });\n        });"), $base, null],
+            'group without a throttle' => [$l11("Route::middleware('web')->group(function () {\n            {load}\n        });"), $base, $login],
+            'load outside any group' => [$l11('{load}'), $base, $login],
+            'throttled group and a second load outside it' => [$l11("Route::middleware(['web', 'throttle:5,1'])->group(function () {\n            {load}\n        });\n        {load}"), $base, null],
+            'group excluding the throttle inside a throttled group' => [$l11("Route::middleware(['web', 'throttle:5,1'])->group(function () {\n            Route::withoutMiddleware('throttle:5,1')->group(function () {\n                {load}\n            });\n        });"), $base, $login],
+            'api group loading a token route in AppServiceProvider' => [$l11($apiGroup, $token), $base, 'API authentication route "/oauth/token" lacks rate limiting protection'],
+            'api group loading a login route in AppServiceProvider' => [$l11($apiGroup), $base, 'API authentication route "/session/login" lacks rate limiting protection'],
+            'api group loading a token route in RouteServiceProvider' => [$l10($apiGroup, $token), $base, 'API authentication route "/oauth/token" lacks rate limiting protection'],
+            'api group loading a login route in RouteServiceProvider' => [$l10($apiGroup, $partner), $base, 'API authentication route "/session/login" lacks rate limiting protection'],
+        ];
+
+        $cases = [];
+        foreach ($shapes as $shape => [$files, $path, $reported]) {
+            foreach (['require' => "require {$path};", 'loadRoutesFrom' => "\$this->loadRoutesFrom({$path});"] as $form => $load) {
+                $cases["{$shape}, {$form}"] = [array_map(fn (string $contents): string => str_replace('{load}', $load, $contents), $files), $reported];
+            }
+        }
+
+        return $cases;
+    }
+
     private static function bootingProvider(string $class, string $boot): string
     {
         return "<?php\n\nnamespace App\\Providers;\n\nuse Illuminate\\Support\\Facades\\Route;\nuse Illuminate\\Support\\ServiceProvider;\n\nclass {$class} extends ServiceProvider\n{\n    public function boot(): void\n    {\n        {$boot}\n    }\n}\n";

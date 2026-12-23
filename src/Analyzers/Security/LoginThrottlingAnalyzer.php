@@ -391,7 +391,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         // registration reaches gets the 'web' group's middleware: being in the web group
         // says nothing about whether it is throttled.
         $bootstrapParser = new BootstrapRouteParser($this->getBasePath(), $this->parser, $this->middlewareNameThrottles(...));
-        $apiFiles = array_fill_keys($bootstrapParser->getApiRegisteredRouteFiles(), true);
+        $apiFiles = array_fill_keys($bootstrapParser->getApiRegisteredRouteFiles(routesFrom: true), true);
         $fileGroups = $this->fileGroupMiddleware($bootstrapParser, $apiFiles);
 
         try {
@@ -1090,7 +1090,7 @@ class LoginThrottlingAnalyzer extends AbstractFileAnalyzer
         $scopeFree = [];
         $unknown = [];
         $external = [];
-        foreach ($bootstrapParser->getGroupRegisteredRouteFiles(routeFiles: false) as $registration) {
+        foreach ($bootstrapParser->getGroupRegisteredRouteFiles(routeFiles: false, routesFrom: true) as $registration) {
             $external[$registration['file']] = true;
             $this->followLoads($registration['file'], $this->registrationGroup($registration['source'], $registration['calls'], $bootstrapParser), [], $loads, $groups, $scopeFree, $unknown);
         }

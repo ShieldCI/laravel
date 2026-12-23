@@ -226,16 +226,18 @@ class BootstrapRouteParser
     /**
      * Returns absolute paths of route files registered under the 'api' middleware group
      * through external registration (require from api.php, or bootstrap/app.php, or app/Providers).
+     * With $routesFrom, a $this->loadRoutesFrom(...) inside a provider's group registers its
+     * file as a require there does (see {@see self::providerGroupRegistrations()}).
      *
      * @return array<string>
      */
-    public function getApiRegisteredRouteFiles(): array
+    public function getApiRegisteredRouteFiles(bool $routesFrom = false): array
     {
         return array_values(array_unique(array_merge(
             $this->getFilesRequiredFromApiPhp(),
             $this->getFilesRegisteredWithApiMiddlewareInBootstrap(),
             $this->getFilesFromWithRoutingApiArg(),
-            $this->getFilesRegisteredWithApiMiddlewareInProvidersDir(),
+            $this->getFilesRegisteredWithApiMiddlewareInProvidersDir($routesFrom),
         )));
     }
 
@@ -322,23 +324,29 @@ class BootstrapRouteParser
      * middleware from, as {@see self::groupRegistrations()} reads them. Read from
      * bootstrap/app.php, app/Providers/*.php and, unless $routeFiles is false, the route
      * files, so the caller can resolve the groups' middleware against the imports of the
-     * file that declares them.
+     * file that declares them. With $routesFrom, a $this->loadRoutesFrom(...) inside a group
+     * in app/Providers/*.php registers its file as a require there does, as
+     * ServiceProvider::loadRoutesFrom() requires it, in the order the walk reads them.
      *
      * @return array<int, array{file: string, source: string, calls: non-empty-list<MethodCall|StaticCall>}>
      *
      * @internal An implementation detail of csrf-protection and login-throttling, outside this package's backward-compatibility promise.
      */
-    public function getGroupRegisteredRouteFiles(bool $routeFiles = true): array
+    public function getGroupRegisteredRouteFiles(bool $routeFiles = true, bool $routesFrom = false): array
     {
+        $providers = $this->phpFilesUnder('app/Providers');
         $sources = [
             $this->basePath.'/bootstrap/app.php',
             ...($routeFiles ? $this->phpFilesUnder('routes') : []),
-            ...$this->phpFilesUnder('app/Providers'),
+            ...$providers,
         ];
 
         $found = [];
         foreach ($sources as $source) {
-            foreach ($this->groupRegistrations($source) as $registration) {
+            $registrations = $routesFrom && in_array($source, $providers, true)
+                ? $this->providerGroupRegistrations($source)
+                : $this->groupRegistrations($source);
+            foreach ($registrations as $registration) {
                 $found[] = ['file' => $registration['file'], 'source' => $source, 'calls' => $registration['calls']];
             }
         }
@@ -1111,17 +1119,18 @@ class BootstrapRouteParser
      *
      * @return array<string>
      */
-    private function getFilesRegisteredWithApiMiddlewareInProvidersDir(): array
+    private function getFilesRegisteredWithApiMiddlewareInProvidersDir(bool $routesFrom = false): array
     {
-        return $this->getFilesRegisteredWithMiddlewareInProvidersDir('api');
+        return $this->getFilesRegisteredWithMiddlewareInProvidersDir('api', $routesFrom);
     }
 
     /**
-     * Scans all PHP files in app/Providers/ for groups that carry the given middleware name.
+     * Scans all PHP files in app/Providers/ for groups that carry the given middleware name,
+     * with $routesFrom reading their loadRoutesFrom() calls as {@see self::filesGroupsApply()} does.
      *
      * @return array<string>
      */
-    private function getFilesRegisteredWithMiddlewareInProvidersDir(string $middlewareName): array
+    private function getFilesRegisteredWithMiddlewareInProvidersDir(string $middlewareName, bool $routesFrom = false): array
     {
         $providersDir = $this->basePath.'/app/Providers';
         if (! is_dir($providersDir)) {
@@ -1130,7 +1139,7 @@ class BootstrapRouteParser
 
         $found = [];
         foreach (glob($providersDir.'/*.php') ?: [] as $file) {
-            $found = array_merge($found, $this->getFilesRegisteredWithMiddlewareInFile($file, $middlewareName));
+            $found = array_merge($found, $this->getFilesRegisteredWithMiddlewareInFile($file, $middlewareName, $routesFrom));
         }
 
         return $found;
@@ -1143,11 +1152,12 @@ class BootstrapRouteParser
      *
      * @return array<string>
      */
-    private function getFilesRegisteredWithMiddlewareInFile(string $filePath, string $middlewareName): array
+    private function getFilesRegisteredWithMiddlewareInFile(string $filePath, string $middlewareName, bool $routesFrom = false): array
     {
         return $this->filesGroupsApply(
             $filePath,
             fn (Node\Expr $entry): bool => $entry instanceof String_ && $entry->value === $middlewareName,
+            $routesFrom,
         );
     }
 
@@ -1156,15 +1166,17 @@ class BootstrapRouteParser
      * a group enclosing the load names a matching middleware in the last ->middleware(...)
      * call on its chain, or in its 'middleware' attribute. Laravel merges the middleware
      * down nested groups. A group that excludes a matching middleware through
-     * ->withoutMiddleware(...) or its 'excluded_middleware' attribute drops the file.
+     * ->withoutMiddleware(...) or its 'excluded_middleware' attribute drops the file. With
+     * $routesFrom, $filePath is a service provider whose loadRoutesFrom() calls are read as
+     * requires (see {@see self::providerGroupRegistrations()}).
      *
      * @param  Closure(Node\Expr): bool  $judge
      * @return array<string>
      */
-    private function filesGroupsApply(string $filePath, Closure $judge): array
+    private function filesGroupsApply(string $filePath, Closure $judge, bool $routesFrom = false): array
     {
         $found = [];
-        foreach ($this->groupRegistrations($filePath) as $registration) {
+        foreach ($routesFrom ? $this->providerGroupRegistrations($filePath) : $this->groupRegistrations($filePath) as $registration) {
             $applied = false;
             foreach ($registration['calls'] as $call) {
                 if ($this->anyEntry($this->groupEntries($call, 'withoutmiddleware', 'excluded_middleware'), $judge)) {
@@ -1333,6 +1345,29 @@ class BootstrapRouteParser
     {
         $registrations = [];
         foreach ($this->routeFileLoads($source) as $load) {
+            if ($load['calls'] !== []) {
+                $registrations[] = ['file' => $load['file'], 'calls' => $load['calls']];
+            }
+        }
+
+        return $registrations;
+    }
+
+    /**
+     * The registrations {@see self::groupRegistrations()} reads in a service provider, with
+     * each $this->loadRoutesFrom(...) inside a group read as a require there, in the order
+     * the walk meets them.
+     *
+     * @return list<array{file: string, calls: non-empty-list<MethodCall|StaticCall>}>
+     */
+    private function providerGroupRegistrations(string $source): array
+    {
+        $walk = $this->walkFile($source);
+        $loads = [...$walk['loads'], ...$walk['routesFrom']];
+        usort($loads, fn (array $a, array $b): int => $a['node']->getStartFilePos() <=> $b['node']->getStartFilePos());
+
+        $registrations = [];
+        foreach ($loads as $load) {
             if ($load['calls'] !== []) {
                 $registrations[] = ['file' => $load['file'], 'calls' => $load['calls']];
             }
@@ -2038,7 +2073,8 @@ class BootstrapRouteParser
         }
 
         // ServiceProvider::loadRoutesFrom() requires the file where it is called, kept apart
-        // from the loads so only getExternalRouteFileLoads() reads it
+        // from the loads so only getExternalRouteFileLoads() and, when asked to,
+        // getGroupRegisteredRouteFiles() and getApiRegisteredRouteFiles() read it
         if ($dir !== null && $this->isLoadRoutesFrom($node)) {
             $first = $this->firstArgument($node);
             $path = $first !== null ? $this->groupRouteFile($first, $dir) : null;

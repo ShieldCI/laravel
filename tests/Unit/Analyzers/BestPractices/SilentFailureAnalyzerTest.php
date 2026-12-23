@@ -3969,4 +3969,359 @@ PHP;
             'a string prefix of the base path' => ['proj'],
         ];
     }
+
+    /**
+     * @dataProvider checkedErrorSuppressionProvider
+     */
+    #[DataProvider('checkedErrorSuppressionProvider')]
+    public function test_error_suppression_whose_result_is_checked_for_failure_is_not_reported(string $body): void
+    {
+        $tempDir = $this->createTempDirectory(['Services/Decoder.php' => $this->decoderClass($body)]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+        $this->assertIssueCount(0, $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function checkedErrorSuppressionProvider(): array
+    {
+        return [
+            'next if compares identical to false' => ['$raw = @gzinflate($blob); if ($raw === false) { return null; }'],
+            'next if compares false identical to variable' => ['$raw = @gzinflate($blob); if (false === $raw) { return null; }'],
+            'next if negates the variable' => ['$raw = @gzinflate($blob); if (! $raw) { return null; }'],
+            'next if compares loosely equal to false' => ['$raw = @gzinflate($blob); if ($raw == false) { return null; }'],
+            'next if compares not identical to false with an else' => ['$raw = @gzinflate($blob); if ($raw !== false) { return $raw; } else { return null; }'],
+            'next if compares loosely not equal to false with an else' => ['$raw = @gzinflate($blob); if (false != $raw) { return $raw; } else { return null; }'],
+            'next if checks false with uppercase constant' => ['$raw = @gzinflate($blob); if ($raw === FALSE) { return null; }'],
+            'next if checks false in an or chain' => ['$raw = @gzinflate($blob); if ($raw === false || $raw === \'\') { return null; }'],
+            'inline assignment compared to false' => ['if (($raw = @gzinflate($blob)) === false) { return null; }'],
+            'inline assignment with false on the left' => ['if (false === ($raw = @gzinflate($blob))) { return null; }'],
+            'inline assignment negated' => ['if (! $raw = @gzinflate($blob)) { return null; }'],
+            'inline assignment compared not identical to false with an else' => ['if (($raw = @gzinflate($blob)) !== false) { return $raw; } else { return null; }'],
+            'success check in an and chain with an else' => ['$raw = @gzinflate($blob); if ($raw !== false && is_string($raw)) { return $raw; } else { return null; }'],
+            'call negated in the if condition' => ['if (! @gzinflate($blob)) { return null; } return 1;'],
+            'call compared identical to false' => ['if (@gzinflate($blob) === false) { throw new \\RuntimeException(); } return 1;'],
+            'false compared identical to call' => ['if (false === @gzinflate($blob)) { throw new \\RuntimeException(); } return 1;'],
+            'method call checked' => ['$raw = @$this->inflate($blob); if ($raw === false) { return null; } return $raw;'],
+            'static call checked' => ['$raw = @Codec::inflate($blob); if ($raw === false) { return null; } return $raw;'],
+            'nullsafe method call checked' => ['$raw = @$this->codec?->inflate($blob); if ($raw === false) { return null; } return $raw;'],
+            'success check without an else' => ['$raw = @gzinflate($blob); if ($raw !== false) { return $raw; } return null;'],
+            'success check with an empty else' => ['$raw = @gzinflate($blob); if ($raw !== false) { return $raw; } else { } return null;'],
+            'success check guarding a loop' => ['$parents = @class_parents($blob); if ($parents !== false) { foreach ($parents as $parent) { $this->raw = $parent; } } return 1;'],
+            'success check in an and chain without an else' => ['$data = @unserialize($blob); if ($data !== false && is_array($data)) { return $data; } return [];'],
+            'call as an elvis condition' => ['return @gzinflate($blob) ?: $blob;'],
+            'call as an elvis condition with a constant fallback' => ['$out = @stream_socket_client($blob) ?: STDOUT; return $out;'],
+            'call as a full ternary condition' => ['return @gzinflate($blob) ? 1 : 0;'],
+            'inline assignment as an elvis condition' => ['return ($raw = @gzinflate($blob)) ?: $blob;'],
+            'variable as the condition of a returned ternary' => ['$socket = @stream_socket_client($blob); return $socket ? new Reader($socket) : null;'],
+            'assigned in the else branch and checked after the if' => ['if ($blob === \'\') { $data = json_decode($blob); } else { $data = @unserialize($blob); } if ($data !== false && is_array($data)) { return $data; } return [];'],
+            'assigned in the if branch and checked after the if' => ['if ($this->raw) { $data = @gzinflate($blob); } else { $data = false; } if ($data === false) { return null; } return $data;'],
+            'ternary branch assigned and checked' => ['$size = is_object($blob) ? $blob->size() : @getimagesize($blob); if (! $size) { return false; } return $size;'],
+            'unserialize idiom with serialize false' => ['$data = @unserialize($blob); if ($data === false && $blob !== serialize(false)) { throw new \\RuntimeException(); } return $data;'],
+            'unserialize idiom with the serialized false literal' => ['$data = @unserialize($blob); if ($data === false && \'b:0;\' != $blob) { throw new \\RuntimeException(); } return $data;'],
+            'returned comparison with true' => ['return @rename($blob, $blob) === true;'],
+            'returned comparison with false on the left' => ['return false !== @rename($blob, $blob);'],
+            'returned and chain on the variable' => ['$hash = @hash_file(\'md5\', $blob); return $hash && strlen($hash) > 0;'],
+            'returned and chain with a success check' => ['$hash = @hash_file(\'md5\', $blob); return $hash !== false && strlen($hash) > 0;'],
+            'variable read as truthy by the next if' => ['$size = @getimagesize($blob); if ($size) { return $size[0]; } return null;'],
+            'call read as truthy by the if' => ['if (@rename($blob, $blob)) { return true; } throw new \\RuntimeException();'],
+            'inline assignment read as truthy by the if' => ['if ($size = @getimagesize($blob)) { return $size[0]; } return null;'],
+            'variable read as truthy in an and chain' => ['$size = @getimagesize($blob); if ($size && $size[0] > 0) { return $size[0]; } return null;'],
+            'negated type check after the assignment' => ['$data = @unserialize($blob); if (! is_array($data)) { return []; } return $data;'],
+            'negated type check with an uppercase function name' => ['$data = @unserialize($blob); if (! IS_STRING($data)) { return \'\'; } return $data;'],
+            'negated instanceof check after the assignment' => ['$reader = @unserialize($blob); if (! $reader instanceof Reader) { throw new \\RuntimeException(); } return $reader;'],
+            'type check as a success check' => ['$data = @unserialize($blob); if (is_array($data)) { return $data; } return [];'],
+            'instanceof as a success check' => ['$reader = @unserialize($blob); if ($reader instanceof Reader) { return $reader; } return null;'],
+            'call failure check on the right of an and chain' => ['if ($blob !== $this->raw && ! @copy($blob, $this->raw)) { throw new \\RuntimeException(); } return 1;'],
+            'inline assignment failure check on the right of an and chain' => ['if ($blob !== \'\' && ($raw = @gzinflate($blob)) === false) { return null; } return 1;'],
+            'variable checked in an assigned ternary' => ['$raw = @gzinflate($blob); $out = $raw === false ? $blob : $raw; return $out;'],
+            'while condition reads until false' => ['$lines = 0; while (($line = @fgets($blob)) !== false) { $lines++; } return $lines;'],
+            'inline assignment in an elseif condition' => ['if ($blob === \'\') { return null; } elseif (($raw = @gzinflate($blob)) === false) { return null; } return $raw;'],
+            'checked inside an else branch' => ['if ($blob === \'\') { return null; } else { $raw = @gzinflate($blob); if ($raw === false) { return null; } } return $raw;'],
+        ];
+    }
+
+    /**
+     * @dataProvider uncheckedErrorSuppressionProvider
+     */
+    #[DataProvider('uncheckedErrorSuppressionProvider')]
+    public function test_error_suppression_whose_result_is_not_checked_for_failure_is_reported(string $body): void
+    {
+        $tempDir = $this->createTempDirectory(['Services/Decoder.php' => $this->decoderClass($body)]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Error suppression operator (@) hides errors', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function uncheckedErrorSuppressionProvider(): array
+    {
+        return [
+            'bare call statement' => ['@gzinflate($blob);'],
+            'assigned and returned' => ['$raw = @gzinflate($blob); return $raw;'],
+            'check is not the next statement' => ['$raw = @gzinflate($blob); $size = strlen($blob); if ($raw === false) { return null; }'],
+            'next if compares to null' => ['$raw = @gzinflate($blob); if ($raw === null) { return null; }'],
+            'next if checks a different variable' => ['$raw = @gzinflate($blob); if ($blob === false) { return null; }'],
+            'next if compares to another value' => ['$raw = @gzinflate($blob); if ($raw === \'\') { return null; }'],
+            'next if checks false only in an and chain' => ['$raw = @gzinflate($blob); if ($raw === false && $blob !== \'\') { return null; }'],
+            'assigned to a property' => ['$this->raw = @gzinflate($blob); if ($this->raw === false) { return null; }'],
+            'inline assignment compared to null' => ['if (($raw = @gzinflate($blob)) === null) { return null; }'],
+            'empty failure branch' => ['$raw = @gzinflate($blob); if ($raw === false) { } return $raw;'],
+            'comment-only failure branch' => ['$raw = @gzinflate($blob); if ($raw === false) { /* ignore */ } return $raw;'],
+            'success check with an empty if body' => ['$raw = @gzinflate($blob); if ($raw !== false) { } return $raw;'],
+            'instantiation checked' => ['$reader = @new Reader($blob); if (! $reader) { return null; } return $reader;'],
+            'returned suppressed call' => ['return @gzinflate($blob);'],
+            'returned ternary on a different variable' => ['$raw = @gzinflate($blob); return $blob ? $raw : null;'],
+            'failure check on the call in an and chain' => ['if (! @rename($blob, $blob) && ! is_file($blob)) { throw new \\RuntimeException(); } return 1;'],
+            'or throw after the assignment' => ['$raw = @gzinflate($blob) or throw new \\RuntimeException(); return $raw;'],
+            'assigned in a branch followed by another statement' => ['if ($blob === \'\') { $data = null; } else { $data = @unserialize($blob); $this->raw = 1; } if ($data === false) { return null; } return $data;'],
+            'assigned in the branch of an if without an else' => ['$data = null; if ($blob) { $data = @unserialize($blob); } if ($data === false) { return null; } return $data;'],
+            'ternary branch assigned and not checked' => ['$size = is_object($blob) ? $blob->size() : @getimagesize($blob); return $size;'],
+            'returned comparison with another value' => ['return @gzinflate($blob) === $blob;'],
+            'returned or chain on the variable' => ['$hash = @hash_file(\'md5\', $blob); return $hash || $blob;'],
+            'and chain with an unrelated serialize comparison' => ['$data = @unserialize($blob); if ($data === false && $blob !== serialize(true)) { throw new \\RuntimeException(); } return $data;'],
+            'truthy check with an empty if body' => ['$size = @getimagesize($blob); if ($size) { } return $size;'],
+            'truthy check on a different variable' => ['$size = @getimagesize($blob); if ($blob) { return $size; } return null;'],
+            'truthy check in an or chain' => ['$size = @getimagesize($blob); if ($size || $blob) { return $size; } return null;'],
+            'and chain with an identical serialize comparison' => ['$data = @unserialize($blob); if ($data === false && $blob === serialize(false)) { return false; } return $data;'],
+            'negated type check on a different variable' => ['$data = @unserialize($blob); if (! is_array($blob)) { return []; } return $data;'],
+            'negated type check with an empty body' => ['$data = @unserialize($blob); if (! is_array($data)) { } return $data;'],
+            'negated type predicate outside the list' => ['$data = @unserialize($blob); if (! is_numeric($data)) { return 0; } return $data;'],
+            'variable failure check on the right of an and chain' => ['$raw = @gzinflate($blob); if ($blob !== \'\' && $raw === false) { return null; } return $raw;'],
+            'variable failure check guarded by a property' => ['$raw = @gzinflate($blob); if ($this->raw && $raw === false) { return null; } return $raw;'],
+            'negated type check guarded by a property' => ['$data = @unserialize($blob); if ($this->raw && ! is_array($data)) { throw new \\RuntimeException(); } return $data;'],
+            'empty elseif failure branch' => ['if ($blob === \'\') { return null; } elseif (($raw = @gzinflate($blob)) === false) { } return $raw;'],
+            'success check in an or chain' => ['$raw = @gzinflate($blob); if ($raw !== false || $blob) { return strlen($raw); } return 0;'],
+            'array fetch compared to false' => ['$raw = @$blob[\'k\']; if ($raw === false) { return null; } return $raw;'],
+            'while condition with an empty body' => ['while (($line = @fgets($blob)) !== false) { } return 1;'],
+            'suppression nested inside the assigned expression' => ['$raw = trim(@gzinflate($blob)); if ($raw === false) { return null; }'],
+        ];
+    }
+
+    /**
+     * @dataProvider checkedDynamicErrorSuppressionProvider
+     */
+    #[DataProvider('checkedDynamicErrorSuppressionProvider')]
+    public function test_checked_dynamic_error_suppression_is_still_reported(string $body): void
+    {
+        $tempDir = $this->createTempDirectory(['Services/Decoder.php' => $this->decoderClass($body)]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Dynamic error suppression', $result);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function checkedDynamicErrorSuppressionProvider(): array
+    {
+        return [
+            'checked by the next if' => ['$inflate = \'gzinflate\'; $raw = @$inflate($blob); if ($raw === false) { return null; } return $raw;'],
+            'elvis condition' => ['$inflate = \'gzinflate\'; return @$inflate($blob) ?: $blob;'],
+        ];
+    }
+
+    public function test_second_suppressed_call_inside_a_credited_and_chain_is_still_reported(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class Checksums
+{
+    public function same($left, $right)
+    {
+        $digest = @hash_file('md5', $left);
+
+        return $digest && hash_equals($digest, (string) @hash_file('md5', $right));
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['Services/Checksums.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $issues = $result->getIssues();
+        $this->assertCount(1, $issues);
+        $this->assertNotNull($issues[0]->location);
+        $this->assertSame(11, $issues[0]->location->line);
+    }
+
+    public function test_checked_dynamic_nullsafe_error_suppression_is_still_reported(): void
+    {
+        $tempDir = $this->createTempDirectory(['Services/Decoder.php' => $this->decoderClass('$method = \'inflate\'; $raw = @$this->codec?->$method($blob); if ($raw === false) { return null; } return $raw;')]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+    }
+
+    public function test_checked_error_suppression_inside_catch_is_not_reported(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class Decoder
+{
+    public function decode($blob)
+    {
+        try {
+            return $this->primary($blob);
+        } catch (\RuntimeException $e) {
+            $raw = @gzinflate($blob);
+            if ($raw === false) {
+                throw $e;
+            }
+
+            return $raw;
+        }
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['Services/Decoder.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+        $this->assertIssueCount(0, $result);
+    }
+
+    public function test_unchecked_error_suppression_inside_catch_is_still_reported(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+namespace App\Services;
+
+class Decoder
+{
+    public function decode($blob)
+    {
+        try {
+            return $this->primary($blob);
+        } catch (\RuntimeException $e) {
+            $raw = @gzinflate($blob);
+
+            throw $e;
+        }
+    }
+}
+PHP;
+
+        $tempDir = $this->createTempDirectory(['Services/Decoder.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('double silencing', $result);
+    }
+
+    public function test_checked_error_suppression_in_a_top_level_script_is_not_reported(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+$raw = @gzinflate($argv[1]);
+if ($raw === false) {
+    exit(1);
+}
+
+echo $raw;
+PHP;
+
+        $tempDir = $this->createTempDirectory(['scripts/inflate.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertPassed($result);
+        $this->assertIssueCount(0, $result);
+    }
+
+    public function test_unchecked_error_suppression_in_a_top_level_script_is_still_reported(): void
+    {
+        $code = <<<'PHP'
+<?php
+
+$raw = @gzinflate($argv[1]);
+
+echo $raw;
+PHP;
+
+        $tempDir = $this->createTempDirectory(['scripts/inflate.php' => $code]);
+
+        $analyzer = $this->createAnalyzer();
+        $analyzer->setBasePath($tempDir);
+        $analyzer->setPaths(['.']);
+
+        $result = $analyzer->analyze();
+
+        $this->assertIssueCount(1, $result);
+        $this->assertHasIssueContaining('Error suppression operator (@) hides errors', $result);
+    }
+
+    private function decoderClass(string $body): string
+    {
+        return <<<PHP
+<?php
+
+namespace App\\Services;
+
+class Decoder
+{
+    private \$raw;
+
+    public function decode(\$blob)
+    {
+        {$body}
+    }
+}
+PHP;
+    }
 }

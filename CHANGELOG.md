@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.34.0
+
+### Changed
+- `login-throttling` names a route `loadRoutesFrom()` loads in an `api` group an API authentication route, so its High finding rehashes and fails a default `fail_on: high` build (#1047)
+
+### Fixed
+- `authentication-authorization`, `csrf-protection` and `login-throttling` credit a registrar or path held in a variable when a `require` comes only after the group using it (#1024)
+- `csrf-protection` no longer reports axios write calls, which send the XSRF token on their own (#1043)
+- `csrf-protection` credits an `X-XSRF-TOKEN` header, a `$.ajaxSetup()` CSRF header and a `FormData` built from a form (#1043)
+- `csrf-protection` reports a `$except` list with several catch-all entries, or a repeated broad pattern, once instead of once per entry (#1030)
+- `debug-mode`, `method-length` and `missing-database-transactions` skip a `test/` directory at the project root, as they skip `tests/` (#1014)
+- `debug-mode`, `eloquent-n-plus-one`, `method-length`, `missing-database-transactions` and `missing-docblock` resolve `..` in a `paths` entry before classifying its files, so `database/migrations/../../app` is analyzed, which fails a default `fail_on: high` build (#1014)
+- `login-throttling` credits a throttle in a route's action array `middleware` key, and reads its `uses` key as the controller (#1048)
+- `login-throttling` reports a login route whose action array `middleware` replaces a chained throttle, or whose `excluded_middleware` drops a group's, which fails a default `fail_on: high` build (#1048)
+- `login-throttling` credits a `loadRoutesFrom()` call inside a throttled provider group as it credits a `require` of the file (#1047)
+- `login-throttling` matches `auth` in a route URI only as a whole word, so `/authors` or a GET `/oauth/clients` is not a login route (#1042)
+- `login-throttling` never reads an API GET route, or `token` inside a longer path segment, as a login route, such as a Socialite callback or `/personal-access-tokens` (#1045)
+- `login-throttling` credits a closure held in a variable and run in a throttled group inside the same loop body (#1019)
+- `mixed-query-builder-eloquent` skips seeders, factories and migrations, so a seeder that clears a table with `DB::table()` and refills it through its model is not reported (#1046)
+- `silent-failure` no longer reports an `@` call whose result is checked for failure, such as `$image = @imagecreatefromstring($bytes)` followed by `if ($image === false)` (#1049)
+
 ## v1.33.0
 
 ### Changed
